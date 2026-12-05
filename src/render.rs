@@ -1,0 +1,521 @@
+//! Builds the overlaid spectrogram image on a background thread.
+
+use crate::config::{ColorScheme, Envelope, StretchMode};
+use crate::source::SampleSource;
+use crate::spectrum::{self, Column, ColumnCache};
+use crossbeam_channel::{Receiver, Sender};
+use eframe::egui::{self, Color32, ColorImage};
+use rayon::prelude::*;
+use std::sync::Arc;
+
+/// Lowest frequency on the logarithmic axis.
+pub const LOG_FMIN: f64 = 40.0;
+/// Envelope range in dB below full scale.
+pub const ENV_RANGE_DB: f32 = 60.0;
+
+/// Everything that decides what the picture looks like.
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    /// Timeline position (seconds of the first track) at the centre line.
+    pub pos: f64,
+    /// compare2's `b2_delay`: the second track is read at `pos + offset`.
+    pub offset: f64,
+    /// Seconds per column (one physical pixel).
+    pub step: f64,
+    pub mode: StretchMode,
+    /// Output fps / input fps.
+    pub ratio: f64,
+    pub fmax: f64,
+    pub log_freq: bool,
+    pub window_ms: f32,
+    pub brightness: f32,
+    pub envelope: Envelope,
+    /// Colours of the two tracks.
+    pub scheme: ColorScheme,
+    /// Light theme: white background, tinted colours.
+    pub light: bool,
+    /// Low frequencies at the top of the spectrogram part.
+    pub low_at_top: bool,
+    /// Level meter bars grow downward from the top edge.
+    pub meter_down: bool,
+    /// Level meter rows come first (above the spectrogram).
+    pub meter_on_top: bool,
+    /// Visible part of the frequency axis in normalised axis space (0 = low end, 1 = fmax).
+    pub u_lo: f64,
+    pub u_hi: f64,
+}
+
+impl View {
+    /// Source time of `track` shown at timeline time `t`.
+    pub fn source_time(&self, track: usize, t: f64) -> f64 {
+        if track == 0 {
+            return t;
+        }
+        match self.mode {
+            StretchMode::Untouched => t + self.offset,
+            _ => (t + self.offset) * self.ratio,
+        }
+    }
+
+    /// How many source samples go into one FFT window, relative to its length.
+    pub fn squeeze(&self, track: usize) -> f64 {
+        if track == 1 && self.mode == StretchMode::Resample { self.ratio } else { 1.0 }
+    }
+
+    /// Timeline time of column `c` out of `cols`.
+    pub fn column_time(&self, c: usize, cols: usize) -> f64 {
+        self.pos + (c as f64 - (cols / 2) as f64) * self.step
+    }
+
+    /// Frequency at a vertical position, 0 = top, 1 = bottom.
+    pub fn freq_at(&self, v: f64) -> f64 {
+        let s = if self.low_at_top { v } else { 1.0 - v };
+        let u = self.u_lo + (self.u_hi - self.u_lo) * s;
+        if self.log_freq {
+            LOG_FMIN * (self.fmax / LOG_FMIN).powf(u)
+        } else {
+            self.fmax * u
+        }
+    }
+
+    /// Inverse of [`Self::freq_at`].
+    pub fn freq_to_v(&self, f: f64) -> f64 {
+        let u = if self.log_freq {
+            (f / LOG_FMIN).ln() / (self.fmax / LOG_FMIN).ln()
+        } else {
+            f / self.fmax
+        };
+        let s = (u - self.u_lo) / (self.u_hi - self.u_lo);
+        if self.low_at_top { s } else { 1.0 - s }
+    }
+}
+
+pub type Tracks = [Option<Arc<dyn SampleSource>>; 2];
+
+pub struct Request {
+    pub generation: u64,
+    pub cols: usize,
+    pub spec_rows: usize,
+    pub env_rows: usize,
+    pub view: View,
+    pub tracks: Tracks,
+}
+
+pub struct Output {
+    pub generation: u64,
+    pub image: ColorImage,
+    /// False while some columns are still waiting for decoded audio.
+    pub complete: bool,
+}
+
+pub struct Renderer {
+    tx: Sender<Request>,
+    rx: Receiver<Output>,
+}
+
+impl Renderer {
+    pub fn new(ctx: &egui::Context, cache: Arc<ColumnCache>) -> Self {
+        let (tx, req_rx) = crossbeam_channel::unbounded::<Request>();
+        let (out_tx, rx) = crossbeam_channel::unbounded();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("renderer".into())
+            .spawn(move || {
+                while let Ok(mut req) = req_rx.recv() {
+                    while let Ok(newer) = req_rx.try_recv() {
+                        req = newer;
+                    }
+                    let out = render(&cache, &req);
+                    if out_tx.send(out).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            })
+            .expect("spawn renderer");
+        Self { tx, rx }
+    }
+
+    pub fn submit(&self, req: Request) {
+        let _ = self.tx.send(req);
+    }
+
+    /// Latest finished image, if any arrived since the last call.
+    pub fn poll(&self) -> Option<Output> {
+        self.rx.try_iter().last()
+    }
+}
+
+/// Which bins make up one row of the picture.
+#[derive(Clone, Copy)]
+enum RowBins {
+    None,
+    /// Interpolate between `lo` and `lo + 1`.
+    Lerp(u32, f32),
+    /// Several bins fall into this row: take the loudest.
+    Max(u32, u32),
+}
+
+fn row_map(view: &View, rows: usize, n: usize, rate: u32) -> Vec<RowBins> {
+    let bin_hz = rate as f64 / n as f64;
+    let nbins = n / 2;
+    (0..rows)
+        .map(|y| {
+            let f_mid = view.freq_at((y as f64 + 0.5) / rows as f64);
+            if f_mid >= rate as f64 / 2.0 || f_mid < 0.0 {
+                return RowBins::None;
+            }
+            let fa = view.freq_at(y as f64 / rows as f64);
+            let fb = view.freq_at((y + 1) as f64 / rows as f64);
+            let (b_lo, b_hi) = (fa.min(fb) / bin_hz, fa.max(fb) / bin_hz);
+            if b_hi - b_lo > 1.0 {
+                let lo = (b_lo.round() as usize).min(nbins - 1);
+                let hi = (b_hi.round() as usize).clamp(lo + 1, nbins);
+                RowBins::Max(lo as u32, hi as u32)
+            } else {
+                let b = f_mid / bin_hz;
+                let lo = (b.floor() as usize).min(nbins - 2);
+                RowBins::Lerp(lo as u32, (b - lo as f64) as f32)
+            }
+        })
+        .collect()
+}
+
+fn sample(col: &Column, map: RowBins) -> f32 {
+    if col.bins.is_empty() {
+        return 0.0;
+    }
+    match map {
+        RowBins::None => 0.0,
+        RowBins::Lerp(lo, a) => {
+            let lo = lo as usize;
+            // Bins the column lacks count as silent.
+            let at = |i: usize| col.bins.get(i).copied().unwrap_or(0.0);
+            at(lo) + (at(lo + 1) - at(lo)) * a
+        }
+        RowBins::Max(lo, hi) => {
+            let hi = (hi as usize).min(col.bins.len());
+            col.bins.get(lo as usize..hi).map_or(0.0, |b| b.iter().copied().fold(0.0, f32::max))
+        }
+    }
+}
+
+enum Slot {
+    Missing,
+    Pending,
+    Ready(Arc<Column>),
+}
+
+const RED_L: Color32 = Color32::from_rgb(255, 0, 0);
+const YELLOW_L: Color32 = Color32::from_rgb(255, 255, 0);
+const GREEN_L: Color32 = Color32::from_rgb(0, 255, 0);
+
+/// Track 1 colour of the pitchcompare scheme (orange).
+const PC_C1: Color32 = Color32::from_rgb(255, 140, 0);
+/// Track 2 colour of the pitchcompare scheme (blue).
+const PC_C2: Color32 = Color32::from_rgb(0, 115, 255);
+
+impl ColorScheme {
+    /// Colours identifying track 1 and track 2 (label squares, menu samples) in this scheme.
+    pub fn track_colors(&self, _light: bool) -> (Color32, Color32) {
+        match self {
+            ColorScheme::HdaudioTools => (crate::icons::TRACK1, crate::icons::TRACK2),
+            ColorScheme::Pitchcompare => (PC_C1, PC_C2),
+        }
+    }
+}
+
+/// Dark theme spectrogram background (darker than the egui panels).
+pub const DARK_BG: Color32 = Color32::from_rgb(20, 20, 24);
+/// Dark theme background while columns are still being computed.
+const DARK_PENDING: Color32 = Color32::from_rgb(20, 20, 46);
+/// Dark theme envelope band background.
+const DARK_ENV_BG: Color32 = DARK_BG;
+
+/// Dark theme spectrogram pixel: (v1, v2, 0) over the dark background, which shows through where silent.
+fn dark_pixel(v1: u8, v2: u8, pending: bool) -> Color32 {
+    let bg = if pending { DARK_PENDING } else { DARK_BG };
+    let k = 1.0 - v1.max(v2) as f32 / 255.0;
+    let ch = |c: u8, b: u8| (c as f32 + b as f32 * k).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(ch(v1, bg.r()), ch(v2, bg.g()), ch(0, bg.b()))
+}
+
+/// Colour of the pitchcompare scheme where both tracks match, dark theme (also the level meter's overlap).
+const PC_BOTH_DARK: Color32 = Color32::from_rgb(215, 215, 215);
+/// Colour of the pitchcompare scheme where both tracks match, light theme (also the level meter's overlap).
+const PC_BOTH_LIGHT: Color32 = Color32::from_rgb(45, 45, 45);
+
+/// Pitchcompare scheme pixel: palette C1 -> both -> C2 by v2/(v1+v2), blended from the background by max(v1, v2).
+fn pc_pixel(v1: u8, v2: u8, bg: Color32, both: Color32) -> Color32 {
+    if v1 == 0 && v2 == 0 {
+        return bg;
+    }
+    let t = v2 as f32 / (v1 as f32 + v2 as f32);
+    let (from, to, f) = if t < 0.5 { (PC_C1, both, t * 2.0) } else { (both, PC_C2, (t - 0.5) * 2.0) };
+    let a = v1.max(v2) as f32 / 255.0;
+    let ch = |p: u8, q: u8, b: u8| {
+        let pal = p as f32 + (q as f32 - p as f32) * f;
+        (b as f32 + (pal - b as f32) * a).round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(ch(from.r(), to.r(), bg.r()), ch(from.g(), to.g(), bg.g()), ch(from.b(), to.b(), bg.b()))
+}
+
+/// Dark theme pixel of the pitchcompare scheme.
+fn dark_pixel_pc(v1: u8, v2: u8, pending: bool) -> Color32 {
+    pc_pixel(v1, v2, if pending { DARK_PENDING } else { DARK_BG }, PC_BOTH_DARK)
+}
+
+/// Light theme pixel of the pitchcompare scheme.
+fn light_pixel_pc(v1: u8, v2: u8, pending: bool) -> Color32 {
+    let bg = if pending { Color32::from_rgb(232, 236, 250) } else { Color32::WHITE };
+    pc_pixel(v1, v2, bg, PC_BOTH_LIGHT)
+}
+
+/// Light theme spectrogram pixel from the two track values.
+fn light_pixel(v1: u8, v2: u8, pending: bool) -> Color32 {
+    let m = v1.max(v2);
+    if m == 0 {
+        return if pending { Color32::from_rgb(232, 236, 250) } else { Color32::WHITE };
+    }
+    let t = v2 as f32 / (v1 as f32 + v2 as f32);
+    let (from, to, f) = if t < 0.5 { (RED_L, YELLOW_L, t * 2.0) } else { (YELLOW_L, GREEN_L, (t - 0.5) * 2.0) };
+    let mix = |a: u8, b: u8| a as f32 + (b as f32 - a as f32) * f;
+    let a = m as f32 / 255.0;
+    let ch = |a_: u8, b_: u8| (255.0 - a * (255.0 - mix(a_, b_))).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(ch(from.r(), to.r()), ch(from.g(), to.g()), ch(from.b(), to.b()))
+}
+
+/// A colour at the 215/255 brightness of the dark level meter fills.
+fn scale_215(c: Color32) -> Color32 {
+    let s = |v: u8| (v as f32 * 215.0 / 255.0).round() as u8;
+    Color32::from_rgb(s(c.r()), s(c.g()), s(c.b()))
+}
+
+fn render(cache: &ColumnCache, req: &Request) -> Output {
+    let view = &req.view;
+    let cols = req.cols.max(1);
+    let rows = req.spec_rows + req.env_rows;
+
+    let mut slots: [Vec<Slot>; 2] = [Vec::new(), Vec::new()];
+    let mut maps: [Vec<RowBins>; 2] = [Vec::new(), Vec::new()];
+    for (track, src) in req.tracks.iter().enumerate() {
+        let Some(src) = src else {
+            slots[track] = (0..cols).map(|_| Slot::Missing).collect();
+            continue;
+        };
+        src.cancel_queued();
+        let rate = src.rate();
+        let n = spectrum::fft_size(rate, view.window_ms);
+        let squeeze = view.squeeze(track);
+        maps[track] = row_map(view, req.spec_rows, n, rate);
+        slots[track] = (0..cols)
+            .into_par_iter()
+            .map(|c| {
+                let t = view.source_time(track, view.column_time(c, cols));
+                match cache.get(src.as_ref(), t * rate as f64, n, squeeze, false) {
+                    Some(col) => Slot::Ready(col),
+                    None => Slot::Pending,
+                }
+            })
+            .collect();
+    }
+    let complete = slots.iter().flatten().all(|s| !matches!(s, Slot::Pending));
+
+    let mut pixels = vec![Color32::BLACK; cols * rows];
+    let brightness = view.brightness;
+    let light = view.light;
+    let env_rows = req.env_rows;
+    let env_level = |slot: &Slot| -> f32 {
+        let Slot::Ready(col) = slot else { return 0.0 };
+        let db = match view.envelope {
+            Envelope::Rms => col.rms_db,
+            Envelope::Peak => col.peak_db,
+            Envelope::Off => return 0.0,
+        };
+        ((db + ENV_RANGE_DB) / ENV_RANGE_DB).clamp(0.0, 1.0) * env_rows as f32
+    };
+    let levels: [Vec<f32>; 2] = [slots[0].iter().map(env_level).collect(), slots[1].iter().map(env_level).collect()];
+
+    let spec_first = !view.meter_on_top;
+    pixels.par_chunks_mut(cols).enumerate().for_each(|(y, line)| {
+        let in_spec = if spec_first { y < req.spec_rows } else { y >= env_rows };
+        if in_spec {
+            let y = if spec_first { y } else { y - env_rows };
+            let m0 = maps[0].get(y).copied().unwrap_or(RowBins::None);
+            let m1 = maps[1].get(y).copied().unwrap_or(RowBins::None);
+            for (c, px) in line.iter_mut().enumerate() {
+                let mut pending = false;
+                let mut value = |slot: &Slot, map: RowBins| match slot {
+                    Slot::Ready(col) => (sample(col, map) * brightness).min(255.0) as u8,
+                    Slot::Pending => {
+                        pending = true;
+                        0
+                    }
+                    Slot::Missing => 0,
+                };
+                let r = value(&slots[0][c], m0);
+                let g = value(&slots[1][c], m1);
+                *px = match (view.scheme, light) {
+                    (ColorScheme::HdaudioTools, true) => light_pixel(r, g, pending),
+                    (ColorScheme::HdaudioTools, false) => dark_pixel(r, g, pending),
+                    (ColorScheme::Pitchcompare, true) => light_pixel_pc(r, g, pending),
+                    (ColorScheme::Pitchcompare, false) => dark_pixel_pc(r, g, pending),
+                };
+            }
+        } else {
+            let ey = if spec_first { y - req.spec_rows } else { y };
+            // Distance of this row from the edge the bars grow from.
+            let dist = if view.meter_down { (ey + 1) as f32 } else { (env_rows - ey) as f32 };
+            for (c, px) in line.iter_mut().enumerate() {
+                let r = if levels[0][c] >= dist { 215 } else { 0 };
+                let g = if levels[1][c] >= dist { 215 } else { 0 };
+                *px = if view.scheme == ColorScheme::Pitchcompare {
+                    match (r != 0, g != 0, light) {
+                        (false, false, true) => Color32::from_rgb(246, 246, 249),
+                        (false, false, false) => DARK_ENV_BG,
+                        (true, false, true) => PC_C1,
+                        (false, true, true) => PC_C2,
+                        (true, true, true) => PC_BOTH_LIGHT,
+                        (true, false, false) => scale_215(PC_C1),
+                        (false, true, false) => scale_215(PC_C2),
+                        (true, true, false) => PC_BOTH_DARK,
+                    }
+                } else if light {
+                    match (r != 0, g != 0) {
+                        (false, false) => Color32::from_rgb(246, 246, 249),
+                        (true, false) => RED_L,
+                        (false, true) => GREEN_L,
+                        (true, true) => YELLOW_L,
+                    }
+                } else if r == 0 && g == 0 {
+                    DARK_ENV_BG
+                } else {
+                    Color32::from_rgb(r, g, 0)
+                };
+            }
+        }
+    });
+
+    Output {
+        generation: req.generation,
+        image: ColorImage::new([cols, rows.max(1)], if rows == 0 { vec![Color32::BLACK; cols] } else { pixels }),
+        complete,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore]
+    fn render_speed() {
+        let Some(tracks) = crate::testutil::load_tracks() else { return };
+        let cache = ColumnCache::default();
+        let view = View {
+            pos: 60.0,
+            offset: 0.0,
+            step: 0.010,
+            mode: StretchMode::Resample,
+            ratio: (24000.0 / 1001.0) / 25.0,
+            fmax: 8000.0,
+            log_freq: false,
+            window_ms: 43.0,
+            brightness: 32.0,
+            envelope: Envelope::Rms,
+            scheme: ColorScheme::HdaudioTools,
+            light: false,
+            low_at_top: true,
+            meter_down: false,
+            meter_on_top: false,
+            u_lo: 0.0,
+            u_hi: 1.0,
+        };
+        let req = Request { generation: 1, cols: 1600, spec_rows: 700, env_rows: 90, view, tracks };
+        let cold_start = Instant::now();
+        let mut out = render(&cache, &req);
+        let cold = cold_start.elapsed();
+        assert_eq!(out.image.resolution(), [1600, 790]);
+        println!("cold render: {cold:.2?} (complete={})", out.complete);
+        let wait = Instant::now();
+        while !out.complete {
+            assert!(wait.elapsed() < Duration::from_secs(60), "never completed");
+            std::thread::sleep(Duration::from_millis(50));
+            out = render(&cache, &req);
+        }
+        let warm_start = Instant::now();
+        let out = render(&cache, &req);
+        let warm = warm_start.elapsed();
+        assert_eq!(out.image.resolution(), [1600, 790]);
+        assert!(out.complete);
+        println!("warm render: {warm:.2?}");
+    }
+    #[test]
+    #[ignore]
+    fn scroll_stability() {
+        let Some(tracks) = crate::testutil::load_tracks() else { return };
+        let cache = ColumnCache::default();
+        let base = 60.0;
+        let (cols, spec_rows) = (800usize, 400usize);
+        println!("{:>10} {:>14} {:>14} {:>14}", "shift", "g/r 6-8k", "g/r 2-6k", "yellow 2-6k");
+        let mut hi_ratios = Vec::new();
+        let mut yellow = Vec::new();
+        for k in 0..8 {
+            let view = View {
+                // Eighths of a 16 kHz sample: the fraction track 1 used to interpolate at.
+                pos: base + k as f64 / 8.0 / 16000.0,
+                offset: 0.0,
+                step: 0.010 * 4.0,
+                mode: StretchMode::Resample,
+                ratio: (24000.0 / 1001.0) / 25.0,
+                fmax: 8000.0,
+                log_freq: false,
+                window_ms: 43.0,
+                brightness: 32.0,
+                envelope: Envelope::Rms,
+                scheme: ColorScheme::HdaudioTools,
+                light: false,
+                low_at_top: true,
+                meter_down: false,
+                meter_on_top: false,
+                u_lo: 0.0,
+                u_hi: 1.0,
+            };
+            let req = Request { generation: 1, cols, spec_rows, env_rows: 0, view, tracks: tracks.clone() };
+            let out = render(&cache, &req);
+            assert!(out.complete);
+            let stats = |y0: usize, y1: usize| {
+                let (mut sr, mut sg, mut lit, mut yel) = (0f64, 0f64, 0usize, 0usize);
+                for y in y0..y1 {
+                    for x in 0..cols {
+                        let p = out.image.pixels()[y * cols + x];
+                        let (r, g) = (p.r() as f64, p.g() as f64);
+                        if r.max(g) >= 40.0 {
+                            lit += 1;
+                            sr += r;
+                            sg += g;
+                            if r.min(g) / r.max(g) >= 0.6 {
+                                yel += 1;
+                            }
+                        }
+                    }
+                }
+                (sg / sr.max(1.0), yel as f64 / lit.max(1) as f64)
+            };
+            // Low frequencies are at the top: 6-8 kHz are the bottom quarter, 2-6 kHz the rows above.
+            let (hi, _) = stats(spec_rows * 3 / 4, spec_rows);
+            let (mid, yf) = stats(spec_rows / 4, spec_rows * 3 / 4);
+            println!("{:>7}/8 s {hi:>14.4} {mid:>14.4} {yf:>14.4}", k);
+            hi_ratios.push(hi);
+            yellow.push(yf);
+        }
+        let max = hi_ratios.iter().cloned().fold(f64::MIN, f64::max);
+        let min = hi_ratios.iter().cloned().fold(f64::MAX, f64::min);
+        println!("6-8k g/r max/min = {:.4}", max / min);
+        assert!(max / min < 1.05, "6-8 kHz colour balance varies: {}", max / min);
+        let ymax = yellow.iter().cloned().fold(f64::MIN, f64::max);
+        let ymin = yellow.iter().cloned().fold(f64::MAX, f64::min);
+        assert!(ymin >= 0.99, "yellow fraction varies: {ymin}..{ymax}");
+    }
+}

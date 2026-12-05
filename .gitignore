@@ -1,0 +1,5 @@
+/target
+/.claude/
+config.toml
+*.s16
+/test/

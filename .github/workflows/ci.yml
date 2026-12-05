@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir -p dist/pitchcompare
+          cp target/release/pitchcompare README.md dist/pitchcompare/
+          tar -C dist -czf pitchcompare-linux-x86_64.tar.gz pitchcompare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pitchcompare-linux-x86_64
+          path: pitchcompare-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/pitchcompare | Out-Null
+          Copy-Item target/release/pitchcompare.exe, README.md dist/pitchcompare/
+          Compress-Archive -Path dist/pitchcompare -DestinationPath pitchcompare-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pitchcompare-windows-x86_64
+          path: pitchcompare-windows-x86_64.zip
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build both architectures
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+      - name: Create universal binary
+        run: |
+          mkdir -p universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/pitchcompare \
+            target/x86_64-apple-darwin/release/pitchcompare \
+            -output universal/pitchcompare
+          lipo -info universal/pitchcompare
+      # macOS 26 icon: actool compiles the Icon Composer package into Assets.car
+      # (found through CFBundleIconName) and an AppIcon.icns from the same artwork
+      # for older macOS (CFBundleIconFile).
+      - name: Compile the app icon
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode-26*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$xcode" ] && sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          mkdir -p icon-out
+          xcrun actool assets/AppIcon.icon --compile icon-out \
+            --output-format human-readable-text --notices --warnings --errors \
+            --output-partial-info-plist icon-out/partial.plist \
+            --app-icon AppIcon --include-all-app-icons \
+            --enable-on-demand-resources NO --development-region en \
+            --target-device mac --minimum-deployment-target 11.0 --platform macosx
+          ls -la icon-out
+          cat icon-out/partial.plist
+          test -s icon-out/Assets.car || { echo "::error::actool made no Assets.car"; exit 1; }
+          if [ ! -s icon-out/AppIcon.icns ]; then
+            echo "::warning::actool made no AppIcon.icns, building one from assets/icon-512.png"
+            ICONSET=AppIcon.iconset
+            mkdir -p "$ICONSET"
+            SRC=assets/icon-512.png
+            for s in 16 32 128 256 512; do sips -z $s $s "$SRC" --out "$ICONSET/icon_${s}x${s}.png"; done
+            for s in 16 32 128 256; do d=$((s * 2)); sips -z $d $d "$SRC" --out "$ICONSET/icon_${s}x${s}@2x.png"; done
+            cp "$SRC" "$ICONSET/icon_512x512@2x.png"
+            iconutil -c icns "$ICONSET" -o icon-out/AppIcon.icns
+          fi
+      # The compiled icon on its own, to commit under assets/macos/ so the
+      # compile step can later be replaced by a copy.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pitchcompare-macos-icon
+          path: |
+            icon-out/Assets.car
+            icon-out/AppIcon.icns
+            icon-out/partial.plist
+          if-no-files-found: error
+      - name: Create app bundle
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          APP=dist/pitchcompare.app
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp universal/pitchcompare "$APP/Contents/MacOS/pitchcompare"
+          chmod +x "$APP/Contents/MacOS/pitchcompare"
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>pitchcompare</string>
+            <key>CFBundleDisplayName</key><string>pitchcompare</string>
+            <key>CFBundleIdentifier</key><string>io.github.pcrlnd.pitchcompare</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleExecutable</key><string>pitchcompare</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundleIconName</key><string>AppIcon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+          </dict>
+          </plist>
+          EOF
+          cp icon-out/Assets.car icon-out/AppIcon.icns "$APP/Contents/Resources/"
+          test -s "$APP/Contents/Resources/Assets.car" || { echo "::error::Assets.car missing from the app"; exit 1; }
+          test -s "$APP/Contents/Resources/AppIcon.icns" || { echo "::error::AppIcon.icns missing from the app"; exit 1; }
+          [ "$(plutil -extract CFBundleIconName raw -o - "$APP/Contents/Info.plist")" = AppIcon ] || { echo "::error::CFBundleIconName is not AppIcon"; exit 1; }
+      - name: Package
+        run: |
+          cp README.md dist/
+          ditto -c -k --keepParent dist/pitchcompare.app pitchcompare-macos-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pitchcompare-macos-universal
+          path: pitchcompare-macos-universal.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/pitchcompare-linux-x86_64.tar.gz
+            artifacts/pitchcompare-windows-x86_64.zip
+            artifacts/pitchcompare-macos-universal.zip
