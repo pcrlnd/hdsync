@@ -77,7 +77,7 @@ If your tool applies the delay before stretching, multiply it by the speed facto
 
 ## Requirements
 
-ffmpeg and ffprobe. They are looked up next to the program, then in PATH, or you can set `ffmpeg_path` in `config.toml`.
+ffmpeg and ffprobe. They are looked up next to the program, then in PATH, or you can set `ffmpeg_path` in `config.toml`. The folder can also be chosen in Decoding > ffmpeg folder….
 
 ## Configuration
 
@@ -106,7 +106,7 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `low_frequencies_at_top` | Low frequencies at the top of the spectrogram | `false` |
 | `meter_grows_down` | Level meter bars grow downward from the top edge | `false` |
 | `meter_on_top` | Level meter above the spectrogram | `false` |
-| `ffmpeg_path` | Path to ffmpeg; empty means next to the program, then PATH | `""` |
+| `ffmpeg_path` | Path to ffmpeg; empty means next to the program, then PATH (also set by Decoding > ffmpeg folder…) | `""` |
 | `last_dir` | Last folder used in the open dialog | `""` |
 | `window_width` | Window width | `1400.0` |
 | `window_height` | Window height | `820.0` |

@@ -1,3 +1,10 @@
+# pitchcompare 0.3.0 - 2026.12.06.:
+- Decoding -> ffmpeg folder...: pick the folder with ffmpeg and ffprobe in a dialog (checked before it is used); Find ffmpeg automatically goes back to the automatic search
+- Help -> Changelog: program name, version, date and `code` are colored
+- Help -> About: the ffmpeg, config and icon lines are normal size
+- macOS: the app is ad-hoc signed as a whole bundle, so macOS 26 can use its light, dark, clear and tinted icons
+- GitHub Actions moved to Node 24 versions
+
 # pitchcompare 0.2.0 - 2026.12.06.:
 - self-update: at startup the program checks GitHub for a newer version; if there is one, a "New update available!" button appears next to Help
   - it opens the changes since your version, with Update and Cancel

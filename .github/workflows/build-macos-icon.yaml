@@ -10,7 +10,7 @@ jobs:
   icon:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Select Xcode 26
         run: |
@@ -51,7 +51,7 @@ jobs:
           git add assets/macos/Assets.car assets/macos/AppIcon.icns
           if git diff --cached --quiet; then echo "The compiled icon is unchanged."; else git commit -m "Update the compiled macOS icon"; git push; fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pitchcompare-macos-icon
           path: build/icon

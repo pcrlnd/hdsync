@@ -217,10 +217,33 @@ fn markdown_line(text: &str, ui: &egui::Ui) -> LayoutJob {
         if part.is_empty() {
             continue;
         }
-        let font = if i % 2 == 1 { mono.clone() } else { body.clone() };
-        job.append(part, 0.0, egui::TextFormat::simple(font, color));
+        let (font, col) = if i % 2 == 1 { (mono.clone(), icons::AMBER) } else { (body.clone(), color) };
+        job.append(part, 0.0, egui::TextFormat::simple(font, col));
     }
     job
+}
+
+/// Heading `<name> <version> - <date>` as one coloured strong layout job, or None if it does not match.
+fn heading_job(text: &str, ui: &egui::Ui) -> Option<LayoutJob> {
+    let (left, date) = text.split_once(" - ")?;
+    let (name, version) = left.trim().split_once(' ')?;
+    let (name, version, date) = (name.trim(), version.trim(), date.trim());
+    if name.is_empty() || version.is_empty() || date.is_empty() {
+        return None;
+    }
+    let mut font = egui::TextStyle::Heading.resolve(ui.style());
+    font.size = 16.0;
+    let mut job = LayoutJob::default();
+    for (part, col) in [
+        (name, icons::ORANGE),
+        (" ", ui.visuals().strong_text_color()),
+        (version, icons::SKY),
+        (" - ", ui.visuals().strong_text_color()),
+        (date, icons::VIOLET),
+    ] {
+        job.append(part, 0.0, egui::TextFormat::simple(font.clone(), col));
+    }
+    Some(job)
 }
 
 /// Minimal markdown rendering for the changelog: headings, bullets, nested bullets, code spans.
@@ -235,7 +258,11 @@ fn changelog_ui(ui: &mut egui::Ui, text: &str) {
                 ui.add_space(12.0);
             }
             first_heading = false;
-            ui.label(RichText::new(h.trim_end().trim_end_matches(':')).size(16.0).strong());
+            let h = h.trim_end().trim_end_matches(':');
+            match heading_job(h, ui) {
+                Some(job) => ui.label(job),
+                None => ui.label(RichText::new(h).size(16.0).strong()),
+            };
             ui.add_space(4.0);
             continue;
         }
@@ -436,7 +463,7 @@ impl PitchApp {
             }
         }
         if app.tools.is_none() {
-            app.error("ffmpeg and ffprobe were not found. Put them next to pitchcompare or in your PATH.");
+            app.error("ffmpeg and ffprobe were not found. Put them next to pitchcompare or in your PATH, or choose their folder in Decoding > ffmpeg folder…");
         }
         app
     }
@@ -878,6 +905,7 @@ impl PitchApp {
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let (tc1, tc2) = self.cfg.color_scheme.track_colors(!ui.visuals().dark_mode);
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button((icon(icons::FOLDER_OPEN, icons::AMBER), "File"), |ui| {
@@ -1005,6 +1033,34 @@ impl PitchApp {
                     ui.close();
                 }
                 ui.label(RichText::new(source::cache_dir().display().to_string()).small().weak());
+                ui.separator();
+                if ui.button(rich(icons::FOLDER_OPEN, icons::LIME, "ffmpeg folder…", ui)).clicked() {
+                    let mut dialog = rfd::FileDialog::new();
+                    let current = Path::new(self.cfg.ffmpeg_path.trim());
+                    if !self.cfg.ffmpeg_path.trim().is_empty() && current.is_dir() {
+                        dialog = dialog.set_directory(current);
+                    }
+                    if let Some(dir) = dialog.pick_folder() {
+                        self.choose_ffmpeg_dir(&ctx, dir);
+                    }
+                    ui.close();
+                }
+                let auto = ui.add_enabled(
+                    !self.cfg.ffmpeg_path.is_empty(),
+                    egui::Button::new(rich(icons::ROTATE_CCW, icons::CYAN, "Find ffmpeg automatically", ui)),
+                );
+                if auto.clicked() {
+                    self.cfg.ffmpeg_path.clear();
+                    self.tools = ffmpeg::locate("");
+                    match self.tools.as_ref().and_then(|t| t.ffmpeg.parent()).map(|d| d.display().to_string()) {
+                        Some(d) => self.info(format!("Using ffmpeg from {d}")),
+                        None => self.error("ffmpeg and ffprobe were not found"),
+                    }
+                    self.save_config(&ctx, true);
+                    ui.close();
+                }
+                let in_use = self.tools.as_ref().map_or("ffmpeg: not found".to_owned(), |t| t.ffmpeg.display().to_string());
+                ui.label(RichText::new(in_use).small().weak());
             });
 
             ui.menu_button((icon(icons::CIRCLE_HELP, icons::BLUE), "Help"), |ui| {
@@ -1169,7 +1225,7 @@ impl PitchApp {
                         if self.tools.is_none() {
                             ui.add_space(16.0);
                             ui.label(RichText::new(format!("{}  ffmpeg and ffprobe were not found", icons::TRIANGLE_ALERT)).color(icons::ORANGE));
-                            ui.label(RichText::new("Put them next to pitchcompare, add them to PATH, or set ffmpeg_path in config.toml.").small().weak());
+                            ui.label(RichText::new("Put them next to pitchcompare, add them to PATH, or choose their folder in Decoding > ffmpeg folder…").small().weak());
                         }
                     });
                 });
@@ -1817,10 +1873,10 @@ impl PitchApp {
                         ui.hyperlink_to(repo.trim_start_matches("https://"), repo);
                         ui.add_space(6.0);
                         let ff = self.tools.as_ref().map_or("not found".to_owned(), |t| t.ffmpeg.display().to_string());
-                        ui.label(RichText::new(format!("ffmpeg: {ff}")).small().weak());
+                        ui.label(RichText::new(format!("ffmpeg: {ff}")).weak());
                         let cfg = crate::config::path().map_or("-".to_owned(), |p| p.display().to_string());
-                        ui.label(RichText::new(format!("config: {cfg}")).small().weak());
-                        ui.label(RichText::new("Icons: Lucide (ISC license)").small().weak());
+                        ui.label(RichText::new(format!("config: {cfg}")).weak());
+                        ui.label(RichText::new("Icons: Lucide (ISC license)").weak());
                     });
                 });
             self.show_about = open;
@@ -1999,6 +2055,20 @@ impl PitchApp {
             if self.picker.is_some() {
                 break;
             }
+        }
+    }
+
+    /// Uses the ffmpeg in `dir` if it and ffprobe really are there; otherwise changes nothing.
+    fn choose_ffmpeg_dir(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        let found = ffmpeg::locate(&dir.to_string_lossy()).filter(|t| t.ffmpeg.parent() == Some(dir.as_path()));
+        match found {
+            Some(tools) => {
+                self.cfg.ffmpeg_path = dir.to_string_lossy().into_owned();
+                self.tools = Some(tools);
+                self.save_config(ctx, true);
+                self.info(format!("Using ffmpeg from {}", dir.display()));
+            }
+            None => self.error(format!("No working ffmpeg and ffprobe in {}", dir.display())),
         }
     }
 
