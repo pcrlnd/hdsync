@@ -4,6 +4,8 @@
 
 Compare the pitch and speed of two audio tracks on an overlaid spectrogram.
 
+![img](assets/image.png)
+
 ## What it is for
 
 pitchcompare helps you check whether a dub or any second audio track was resampled (for example a PAL speed-up, where pitch and speed change together) or time-stretched (speed changes, pitch is kept) relative to the original. It draws the spectrograms of both tracks on top of each other:
