@@ -54,7 +54,7 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 | Home / End, 0 | Go to the start / end |
 | 1 ... 9 | Go to 10% ... 90% |
 | Shift+0 | Reset the delay |
-| + / - | Zoom the time axis |
+| + / - | Zoom the time axis (around the mouse pointer when it is over the comparison) |
 | Ctrl + / Ctrl - | Brighter / darker |
 | R | Cycle resample, time-stretch, untouched |
 | S | Search the delay (one column precision) |
@@ -64,7 +64,7 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 | Ctrl+O / Ctrl+Shift+O | Open the original / second track |
 | F1 | Show the shortcut list |
 
-Mouse: drag moves the timeline, Shift+drag moves the second track, the mouse wheel moves the timeline, Shift+wheel zooms the time axis (pinch zoom on trackpads also works). In the overview bar, drag to scroll the timeline and click to jump to that time. Drag the divider between the spectrogram and the level meter to resize them.
+Mouse: drag moves the timeline, Shift+drag moves the second track, the mouse wheel moves the timeline, Shift+wheel zooms the time axis, centred on the mouse pointer (pinch zoom on trackpads also works). In the overview bar, drag to scroll the timeline and click to jump to that time. Drag the divider between the spectrogram and the level meter to resize them.
 
 The arrow keys follow the compare2 convention: the picture moves in the direction of the arrow.
 

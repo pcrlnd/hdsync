@@ -1,3 +1,7 @@
+# pitchcompare 0.4.0 - 2026.12.06.:
+- zooming with `Shift` + mouse wheel, pinch or the `+` / `-` keys keeps the point under the mouse pointer in place (the Zoom buttons zoom around the position line)
+- the `F1` shortcut list also shows the mouse controls: wheel, `Shift` + wheel, drag, the overview bar, the frequency scrollbar and the divider
+
 # pitchcompare 0.3.0 - 2026.12.06.:
 - Decoding -> ffmpeg folder...: pick the folder with ffmpeg and ffprobe in a dialog (checked before it is used); Find ffmpeg automatically goes back to the automatic search
 - Help -> Changelog: program name, version, date and `code` are colored

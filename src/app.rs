@@ -117,6 +117,7 @@ pub struct PitchApp {
     logo: Option<TextureHandle>,
     applied_theme: Option<Theme>,
     zoom_accum: f32,
+    last_area: Option<(Rect, usize)>,
 }
 
 enum ChangelogState {
@@ -447,6 +448,7 @@ impl PitchApp {
             logo,
             applied_theme: None,
             zoom_accum: 0.0,
+            last_area: None,
         };
         app.update_ratio();
         update::cleanup_leftovers();
@@ -805,9 +807,9 @@ impl PitchApp {
                     self.pos = len * 0.1 * (d + 1) as f64;
                 }
             } else if is(Key::Plus) || is(Key::Equals) {
-                if ctrl { self.brighter() } else { self.zoom(1) }
+                if ctrl { self.brighter() } else { self.key_zoom(ctx, 1) }
             } else if is(Key::Minus) {
-                if ctrl { self.darker() } else { self.zoom(-1) }
+                if ctrl { self.darker() } else { self.key_zoom(ctx, -1) }
             } else if is(Key::R) && !ctrl {
                 self.cfg.stretch_mode = self.cfg.stretch_mode.next();
             } else if is(Key::S) {
@@ -842,8 +844,36 @@ impl PitchApp {
         };
     }
 
+    fn key_zoom(&mut self, ctx: &egui::Context, by: i32) {
+        let ppp = ctx.pixels_per_point();
+        let hit = self.last_area.and_then(|(area, cols)| {
+            let p = ctx.input(|i| i.pointer.latest_pos())?;
+            area.contains(p).then_some((((p.x - area.left()) * ppp) as f64, cols))
+        });
+        match hit {
+            Some((col, cols)) => self.zoom_at(by, Some(col), cols),
+            None => self.zoom(by),
+        }
+    }
+
     fn zoom(&mut self, by: i32) {
         self.cfg.zoom = (self.cfg.zoom + by).clamp(-8, 8);
+    }
+
+    /// Zoom so that the time under column `anchor_col` stays under it
+    /// (same mapping as `View::column_time`). No anchor means the centre.
+    fn zoom_at(&mut self, by: i32, anchor_col: Option<f64>, cols: usize) {
+        let old = self.cfg.zoom;
+        let old_step = self.step();
+        self.zoom(by);
+        if let Some(col) = anchor_col {
+            if self.cfg.zoom != old {
+                let half = (cols / 2) as f64;
+                let t = self.pos + (col - half) * old_step;
+                self.pos = t - (col - half) * self.step();
+                self.clamp_pos();
+            }
+        }
     }
 
     // ---------------------------------------------------------------- menu bar
@@ -1258,6 +1288,7 @@ impl PitchApp {
             ),
         );
         let cols = ((area.width() * ppp).floor() as usize).max(1);
+        self.last_area = Some((area, cols));
         if self.start_view {
             self.start_view = false;
             let lead = (cols as f64 * 0.05).round();
@@ -1393,14 +1424,15 @@ impl PitchApp {
                 }
                 (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift, notches)
             });
+            let anchor = response.hover_pos().map(|p| ((p.x - area.left()) * ppp) as f64);
             if zoom != 1.0 {
                 self.zoom_accum += zoom.ln();
                 while self.zoom_accum > 0.12 {
-                    self.zoom(1);
+                    self.zoom_at(1, anchor, cols);
                     self.zoom_accum -= 0.12;
                 }
                 while self.zoom_accum < -0.12 {
-                    self.zoom(-1);
+                    self.zoom_at(-1, anchor, cols);
                     self.zoom_accum += 0.12;
                 }
             } else if shift {
@@ -1408,11 +1440,11 @@ impl PitchApp {
                 if notches != 0.0 {
                     self.zoom_accum += notches;
                     while self.zoom_accum >= 1.0 {
-                        self.zoom(1);
+                        self.zoom_at(1, anchor, cols);
                         self.zoom_accum -= 1.0;
                     }
                     while self.zoom_accum <= -1.0 {
-                        self.zoom(-1);
+                        self.zoom_at(-1, anchor, cols);
                         self.zoom_accum += 1.0;
                     }
                 }
@@ -1836,20 +1868,53 @@ impl PitchApp {
 
         if self.show_shortcuts {
             let mut open = true;
+            // A resizable Window keeps its width/height at the default size and never grows
+            // to fit a ScrollArea, so measure the content and pass the size explicitly.
+            let (mono, body) = (egui::TextStyle::Monospace.resolve(&ctx.global_style()), egui::TextStyle::Body.resolve(&ctx.global_style()));
+            let style = ctx.global_style();
+            let item_gap = style.spacing.item_spacing.y;
+            let (mut key_w, mut what_w, mut content_h) = (0.0f32, 0.0f32, 0.0f32);
+            ctx.fonts_mut(|f| {
+                for (keys, what) in SHORTCUTS {
+                    let mut keys_h = 0.0;
+                    for (i, k) in keys.iter().enumerate() {
+                        let g = f.layout_no_wrap((*k).to_owned(), mono.clone(), Color32::WHITE);
+                        key_w = key_w.max(g.size().x);
+                        keys_h += g.size().y + if i > 0 { item_gap } else { 0.0 };
+                    }
+                    let g = f.layout_no_wrap((*what).to_owned(), body.clone(), Color32::WHITE);
+                    what_w = what_w.max(g.size().x);
+                    content_h += keys_h.max(g.size().y) + 4.0;
+                }
+            });
+            let margin = style.spacing.window_margin.sum();
+            let title_h = style.spacing.interact_size.y + item_gap + 4.0;
+            let bar = style.spacing.scroll.bar_width + style.spacing.scroll.bar_inner_margin + style.spacing.scroll.bar_outer_margin;
+            let want_w = (key_w + what_w + 18.0 + margin.x + bar + 8.0).ceil();
+            let want_h = (content_h + margin.y + title_h + bar + 8.0).ceil().min((ctx.content_rect().height() * 0.85).floor());
             egui::Window::new(RichText::new(format!("{}  Keyboard shortcuts", icons::KEYBOARD)))
                 .collapsible(false)
-                .resizable(false)
+                .resizable(true)
+                .default_size([want_w, want_h])
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    egui::Grid::new("keys").num_columns(2).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
-                        for (k, what) in SHORTCUTS {
-                            ui.label(RichText::new(*k).monospace().strong());
-                            ui.label(*what);
-                            ui.end_row();
-                        }
+                    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                        egui::Grid::new("keys").num_columns(2).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
+                            for (keys, what) in SHORTCUTS {
+                                // ui.vertical fills the whole cell and lays out from the top, so
+                                // the description lines up with the first key line.
+                                ui.vertical(|ui| {
+                                    for k in *keys {
+                                        ui.add(egui::Label::new(RichText::new(*k).monospace().strong()).extend());
+                                    }
+                                });
+                                ui.vertical(|ui| {
+                                    ui.add(egui::Label::new(*what).extend());
+                                });
+                                ui.end_row();
+                            }
+                        });
                     });
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Mouse: drag to move, Shift+drag moves the second track, wheel scrolls, Shift+wheel zooms.").small().weak());
                 });
             self.show_shortcuts = open;
         }
@@ -2091,24 +2156,31 @@ impl PitchApp {
     }
 }
 
-const SHORTCUTS: &[(&str, &str)] = &[
-    ("Left / Right", "Move by one column (picture moves with the arrow)"),
-    ("Up / Down", "Move by 50 columns"),
-    ("PgUp / PgDn", "Move by 500 columns"),
-    ("[ / ]", "Move by 10000 columns"),
-    ("Shift + the above", "Move only the second track (1 / 10 / 512 / 1000 columns)"),
-    ("Home / End, 0", "Go to the start / end"),
-    ("1 ... 9", "Go to 10% ... 90%"),
-    ("Shift+0", "Reset the delay"),
-    ("+ / -", "Zoom the time axis"),
-    ("Ctrl + / Ctrl -", "Brighter / darker"),
-    ("R", "Cycle resample, time-stretch, untouched"),
-    ("S", "Search the delay (one column precision)"),
-    ("Shift+S", "Search the delay to 1 ms"),
-    ("Ctrl+S", "Search the delay to 1 sample"),
-    ("E", "Cycle the level meter: RMS, peak, off"),
-    ("Ctrl+O / Ctrl+Shift+O", "Open the original / second track"),
-    ("F1", "Show this list"),
+const SHORTCUTS: &[(&[&str], &str)] = &[
+    (&["Mouse wheel", "Drag", "Drag in the overview bar"], "Move the timeline"),
+    (&["Left / Right"], "Move by one column (picture moves with the arrow)"),
+    (&["Up / Down"], "Move by 50 columns"),
+    (&["PgUp / PgDn"], "Move by 500 columns"),
+    (&["[ / ]"], "Move by 10000 columns"),
+    (
+        &["Shift + the keys above", "Shift + drag"],
+        "Move only the second track (keys: 1 / 10 / 512 / 1000 columns)",
+    ),
+    (&["Click in the overview bar"], "Jump to that time"),
+    (&["Home / End, 0"], "Go to the start / end"),
+    (&["1 ... 9"], "Go to 10% ... 90%"),
+    (&["Shift+0"], "Reset the delay"),
+    (&["+ / -", "Shift + wheel / pinch"], "Zoom the time axis around the mouse pointer"),
+    (&["Ctrl + / Ctrl -"], "Brighter / darker"),
+    (&["R"], "Cycle resample, time-stretch, untouched"),
+    (&["S"], "Search the delay (one column precision)"),
+    (&["Shift+S"], "Search the delay to 1 ms"),
+    (&["Ctrl+S"], "Search the delay to 1 sample"),
+    (&["E"], "Cycle the level meter: RMS, peak, off"),
+    (&["Ctrl+O / Ctrl+Shift+O"], "Open the original / second track"),
+    (&["Wheel on the frequency scrollbar"], "Scroll the frequency range"),
+    (&["Drag the divider"], "Resize the spectrogram and the level meter"),
+    (&["F1"], "Show this list"),
 ];
 
 fn fps_editor(ui: &mut egui::Ui, id: &str, caption: &str, text: &mut String, hint: &str) -> bool {
