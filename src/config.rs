@@ -12,6 +12,49 @@ pub enum Theme {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontChoice {
+    /// Bundled Inter and JetBrains Mono.
+    #[serde(rename = "inter-jetbrains")]
+    InterJetBrains,
+    /// Bundled IBM Plex Sans and IBM Plex Mono.
+    #[serde(rename = "ibm-plex")]
+    Plex,
+    /// Bundled Geist and Geist Mono.
+    #[serde(rename = "geist")]
+    Geist,
+    /// Bundled Fira Sans and Fira Code.
+    #[serde(rename = "fira")]
+    Fira,
+    /// egui's built-in fonts (Ubuntu and Hack).
+    Egui,
+    /// The system's UI and monospace fonts.
+    System,
+}
+
+impl FontChoice {
+    /// All choices in menu order.
+    pub const ALL: [FontChoice; 6] = [
+        Self::InterJetBrains,
+        Self::Plex,
+        Self::Geist,
+        Self::Fira,
+        Self::Egui,
+        Self::System,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fira => "Fira Sans + Fira Code",
+            Self::Plex => "IBM Plex Sans + IBM Plex Mono",
+            Self::InterJetBrains => "Inter + JetBrains Mono",
+            Self::Geist => "Geist + Geist Mono",
+            Self::Egui => "egui default",
+            Self::System => "System default",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DecodeMode {
     /// Decode a mono mixdown (see `upfront_rate`) of the whole file once, cached in the temp folder.
@@ -86,6 +129,9 @@ pub enum ColorScheme {
 #[serde(default)]
 pub struct Config {
     pub theme: Theme,
+    /// UI scaling in percent: 80 to 150 in steps of 10.
+    pub ui_scale: u32,
+    pub font: FontChoice,
     pub decode_mode: DecodeMode,
     /// Sample rate of the upfront mixdown: 16000, 32000 or 48000 (anything else falls back to 16000).
     pub upfront_rate: u32,
@@ -108,6 +154,8 @@ pub struct Config {
     /// Position of the visible frequency window as a fraction of the scrollable range, 0..=1 (0 = low end).
     pub freq_scroll: f64,
     pub fft_window_ms: f32,
+    /// Draw the menu and button icons in colour (false: in the text colour).
+    pub icon_colors: bool,
     /// Draw the position line at the centre of the comparison area.
     pub show_position_line: bool,
     /// Draw the two dashed lines marking the range searched by the S key.
@@ -131,6 +179,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: Theme::System,
+            ui_scale: 100,
+            font: FontChoice::InterJetBrains,
             decode_mode: DecodeMode::Upfront,
             upfront_rate: 16_000,
             stretch_mode: StretchMode::Resample,
@@ -145,6 +195,7 @@ impl Default for Config {
             freq_zoom: 0,
             freq_scroll: 0.0,
             fft_window_ms: 43.0,
+            icon_colors: true,
             show_position_line: true,
             show_search_range: true,
             meter_fraction: 0.15,
@@ -175,6 +226,7 @@ impl Config {
                     if ![16_000, 32_000, 48_000].contains(&c.upfront_rate) {
                         c.upfront_rate = 16_000;
                     }
+                    c.ui_scale = ((c.ui_scale + 5) / 10 * 10).clamp(80, 150);
                     c.freq_zoom = c.freq_zoom.clamp(0, 10);
                     c.freq_scroll = if c.freq_scroll.is_finite() { c.freq_scroll.clamp(0.0, 1.0) } else { 0.0 };
                     c

@@ -1,3 +1,15 @@
+# pitchcompare 0.5.0 - 2026.12.06.:
+- macOS: the Dock icon follows the light, dark, clear and tinted icon styles while the program runs (it no longer replaces the app icon with a fixed dark picture)
+- selected text can be copied with `Ctrl+C`
+- the `F1` shortcut list shows the keys in the normal font instead of monospace, and says "Move by 1 column" instead of "one column"
+- Help -> Changelog: `code` text is no longer bigger than the text around it, and sits on the same baseline with any font
+- the movement keys use the same steps with and without `Shift`: 1 / 10 / 100 / 1000 columns (`Left` / `Right`, `Up` / `Down`, `PgUp` / `PgDn`, `[` / `]`); before, the timeline moved by 1 / 50 / 500 / 10000 and the second track by 1 / 10 / 512 / 1000
+- `Shift` + `[` / `]` works on layouts where the brackets need `AltGr`, such as Hungarian (`Shift+AltGr+F` / `Shift+AltGr+G`)
+- View -> Scaling: 80% to 150% in 10% steps
+- View -> Font: Inter + JetBrains Mono (the new default), IBM Plex Sans + IBM Plex Mono, Geist + Geist Mono, Fira Sans + Fira Code, egui default or System default (e.g. Segoe UI and Consolas on Windows)
+- View -> Icon colors: the menu and button icons can be drawn in the text color instead of their own colors
+- the arrow between the from and to frame rates is vertically centered
+
 # pitchcompare 0.4.0 - 2026.12.06.:
 - zooming with `Shift` + mouse wheel, pinch or the `+` / `-` keys keeps the point under the mouse pointer in place (the Zoom buttons zoom around the position line)
 - the `F1` shortcut list also shows the mouse controls: wheel, `Shift` + wheel, drag, the overview bar, the frequency scrollbar and the divider

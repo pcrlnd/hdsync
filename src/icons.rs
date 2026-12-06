@@ -2,6 +2,8 @@
 #![allow(dead_code)] // not every Lucide glyph is used yet
 
 use eframe::egui::{Color32, FontData, FontDefinitions, FontFamily, RichText};
+use crate::config::FontChoice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub const FOLDER_OPEN: &str = "\u{e247}";
@@ -46,6 +48,8 @@ pub const GIT_COMPARE: &str = "\u{e553}";
 pub const SCROLL_TEXT: &str = "\u{e45f}";
 pub const CIRCLE_X: &str = "\u{e084}";
 pub const SLIDERS: &str = "\u{e29a}";
+pub const TYPE: &str = "\u{e198}";
+pub const PAINTBRUSH: &str = "\u{e2e7}";
 
 // A bright palette. Each icon keeps its colour in both themes,
 // so the shades are picked to read on dark and on light backgrounds.
@@ -69,14 +73,67 @@ pub const SLATE: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
 pub const TRACK1: Color32 = Color32::from_rgb(0xFF, 0x3B, 0x3B);
 pub const TRACK2: Color32 = Color32::from_rgb(0x2E, 0xE6, 0x2E);
 
+static ICON_COLORS: AtomicBool = AtomicBool::new(true);
+
+pub fn set_icon_colors(on: bool) {
+    ICON_COLORS.store(on, Ordering::Relaxed);
+}
+
+/// `color` when icon colours are on, otherwise `text_color`.
+pub fn icon_color(color: Color32, text_color: Color32) -> Color32 {
+    if ICON_COLORS.load(Ordering::Relaxed) { color } else { text_color }
+}
+
 pub fn icon(glyph: &str, color: Color32) -> RichText {
-    RichText::new(glyph).color(color)
+    if ICON_COLORS.load(Ordering::Relaxed) {
+        RichText::new(glyph).color(color)
+    } else {
+        RichText::new(glyph)
+    }
 }
 
 /// Registers the Lucide font as a fallback for the proportional and monospace
 /// families, so icon codepoints (Private Use Area) render inside normal text.
-pub fn install_fonts(ctx: &eframe::egui::Context) {
+/// With `FontChoice::System` the system UI and monospace fonts go in front of egui's
+/// own fonts. Returns a message if a system font could not be found.
+pub fn install_fonts(ctx: &eframe::egui::Context, choice: FontChoice) -> Option<String> {
     let mut fonts = FontDefinitions::default();
+    let mut problem = None;
+    match choice {
+        FontChoice::Egui => {}
+        FontChoice::System => {
+            let (ui_font, mono_font) = system_fonts();
+            for (name, data, family) in [
+                ("system-ui", ui_font, FontFamily::Proportional),
+                ("system-mono", mono_font, FontFamily::Monospace),
+            ] {
+                match data {
+                    Some(data) => prepend_font(&mut fonts, name, data, family),
+                    None => problem = Some("System font not found, using egui's font".to_owned()),
+                }
+            }
+        }
+        FontChoice::Fira => install_pair(
+            &mut fonts,
+            FontData::from_static(include_bytes!("../assets/fonts/FiraSans-Regular.ttf")),
+            FontData::from_static(include_bytes!("../assets/fonts/FiraCode-Regular.ttf")),
+        ),
+        FontChoice::Plex => install_pair(
+            &mut fonts,
+            FontData::from_static(include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf")),
+            FontData::from_static(include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")),
+        ),
+        FontChoice::InterJetBrains => install_pair(
+            &mut fonts,
+            FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+            FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")),
+        ),
+        FontChoice::Geist => install_pair(
+            &mut fonts,
+            FontData::from_static(include_bytes!("../assets/fonts/Geist-Regular.ttf")),
+            FontData::from_static(include_bytes!("../assets/fonts/GeistMono-Regular.ttf")),
+        ),
+    }
     let mut data = FontData::from_static(include_bytes!("../assets/fonts/lucide.ttf"));
     // Lucide glyphs fill 0..1 em above the baseline; this moves their centre to ~0.36 em, the middle of Ubuntu's cap height and of the text row.
     data.tweak.y_offset_factor = 0.16;
@@ -90,4 +147,41 @@ pub fn install_fonts(ctx: &eframe::egui::Context) {
             .push("lucide".to_owned());
     }
     ctx.set_fonts(fonts);
+    problem
+}
+
+/// Puts a font at the front of a family, keeping egui's fonts as fallbacks.
+fn prepend_font(fonts: &mut FontDefinitions, name: &str, data: FontData, family: FontFamily) {
+    fonts.font_data.insert(name.to_owned(), Arc::new(data));
+    fonts.families.entry(family).or_default().insert(0, name.to_owned());
+}
+
+/// Puts a bundled sans font and monospace font in front of egui's fonts.
+fn install_pair(fonts: &mut FontDefinitions, sans: FontData, mono: FontData) {
+    prepend_font(fonts, "bundled-sans", sans, FontFamily::Proportional);
+    prepend_font(fonts, "bundled-mono", mono, FontFamily::Monospace);
+}
+
+/// The system's UI font and monospace font (normal weight, style and width), if found.
+fn system_fonts() -> (Option<FontData>, Option<FontData>) {
+    use fontique::{Collection, CollectionOptions, GenericFamily, QueryFamily, QueryStatus, SourceCache, SourceCacheOptions};
+    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: true });
+    let mut source_cache = SourceCache::new(SourceCacheOptions::default());
+    let mut first = |generic: GenericFamily| {
+        let mut query = collection.query(&mut source_cache);
+        query.set_families([QueryFamily::Generic(generic)]);
+        query.set_attributes(fontique::Attributes::default());
+        let mut found = None;
+        query.matches_with(|font| {
+            found = Some(font.clone());
+            QueryStatus::Stop
+        });
+        found.map(|font| {
+            let (blob, _id) = font.blob.into_raw_parts();
+            FontData::from_blob(blob, font.index)
+        })
+    };
+    let ui = first(GenericFamily::SystemUi).or_else(|| first(GenericFamily::SansSerif));
+    let mono = first(GenericFamily::Monospace);
+    (ui, mono)
 }

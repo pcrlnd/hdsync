@@ -37,6 +37,7 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 - Permanent status bar at the bottom: messages (or a shortcut hint), the decoding mode and the search activity.
 - View > Reset to defaults restores all settings except the ffmpeg path, the last folder and the window size.
 - Dark, Light and System themes. The comparison area follows the theme: the light theme uses the same red, green and yellow on a white background, and the dark theme uses a dark grey background.
+- View > Scaling (80% to 150%) and View > Font (Inter + JetBrains Mono by default, IBM Plex Sans + Mono, Geist + Geist Mono, Fira Sans + Fira Code, egui's built-in fonts or the system default fonts). View > Icon colors turns the icon colours off.
 - The position line and the search range lines can be hidden in the View menu.
 - Zoom and brightness controls (minus and plus buttons) below the overview bar. The row also has 4k, 8k, 16k and 24k frequency presets that show 0 to 4, 8, 16 or 24 kHz at once; in upfront mode, a preset above half the current upfront rate switches the rate up automatically (never down) and re-decodes the files.
 - Two comparison colour schemes, chosen in View > Comparison colors. hdaudio-tools: track 1 red, track 2 green, yellow where they match. pitchcompare: track 1 orange, track 2 blue, and neutral grey (the same as the level meter's overlap) where the tracks match. The pitchcompare scheme is colour-blind friendly.
@@ -46,11 +47,11 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 
 | Key | Action |
 | --- | --- |
-| Left / Right | Move by one column (picture moves with the arrow) |
-| Up / Down | Move by 50 columns |
-| PgUp / PgDn | Move by 500 columns |
-| [ / ] | Move by 10000 columns |
-| Shift + the above | Move only the second track (1 / 10 / 512 / 1000 columns) |
+| Left / Right | Move by 1 column (picture moves with the arrow) |
+| Up / Down | Move by 10 columns |
+| PgUp / PgDn | Move by 100 columns |
+| [ / ] | Move by 1000 columns |
+| Shift + the above | Move only the second track (same steps) |
 | Home / End, 0 | Go to the start / end |
 | 1 ... 9 | Go to 10% ... 90% |
 | Shift+0 | Reset the delay |
@@ -67,6 +68,8 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 Mouse: drag moves the timeline, Shift+drag moves the second track, the mouse wheel moves the timeline, Shift+wheel zooms the time axis, centred on the mouse pointer (pinch zoom on trackpads also works). In the overview bar, drag to scroll the timeline and click to jump to that time. Drag the divider between the spectrogram and the level meter to resize them.
 
 The arrow keys follow the compare2 convention: the picture moves in the direction of the arrow.
+
+On layouts where [ and ] need AltGr (for example Hungarian: AltGr+F and AltGr+G), Shift+AltGr+F and Shift+AltGr+G move the second track. The keys right of P (the [ and ] positions on a US keyboard) also work, with or without Shift.
 
 ## Reading the delay value
 
@@ -88,6 +91,9 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | Key | Description | Default |
 | --- | --- | --- |
 | `theme` | `system`, `dark` or `light` | `system` |
+| `ui_scale` | UI scaling in percent: 80 to 150 in steps of 10 | `100` |
+| `font` | `inter-jetbrains`, `ibm-plex`, `geist`, `fira` (bundled font pairs), `egui` (Ubuntu and Hack) or `system` (the system's UI and monospace fonts) | `inter-jetbrains` |
+| `icon_colors` | Draw the menu and button icons in colour | `true` |
 | `decode_mode` | `upfront` or `on-demand` | `upfront` |
 | `stretch_mode` | `resample`, `time-stretch` or `untouched` | `resample` |
 | `input_fps` | Frame rate the second track was made for | `"25"` |
@@ -135,3 +141,4 @@ On Linux no GTK is needed: file dialogs use the XDG desktop portal, with zenity 
 
 - Inspired by compare2 from hdaudio-tools by A'rpi.
 - Icons: [Lucide](https://lucide.dev) (ISC license, see `assets/fonts/LUCIDE-LICENSE.txt`).
+- Fonts: Fira Sans, Fira Code, IBM Plex, Inter, JetBrains Mono, Geist (SIL Open Font License, see `assets/fonts/*-OFL.txt`).

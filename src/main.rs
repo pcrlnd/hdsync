@@ -17,12 +17,17 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     let cfg = config::Config::load();
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("pitchcompare {}", app::VERSION))
         .with_app_id("pitchcompare")
         .with_inner_size([cfg.window_width.max(640.0), cfg.window_height.max(400.0)])
         .with_min_inner_size([640.0, 400.0])
         .with_drag_and_drop(true);
+    // On macOS the icon comes from the app bundle (Assets.car / AppIcon.icns).
+    // Setting it here would replace the adaptive light/dark/clear/tinted icon
+    // in the Dock with this fixed PNG.
+    #[cfg(not(target_os = "macos"))]
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")) {
         viewport = viewport.with_icon(icon);
     }

@@ -1,4 +1,4 @@
-use crate::config::{ColorScheme, Config, DecodeMode, Envelope, StretchMode, Theme};
+use crate::config::{ColorScheme, Config, DecodeMode, Envelope, FontChoice, StretchMode, Theme};
 use crate::ffmpeg::{self, AudioStream, Tools};
 use crate::icons::{self, icon};
 use crate::render::{self, Renderer, Request, View};
@@ -81,6 +81,11 @@ struct DebugState {
 }
 
 pub struct PitchApp {
+    /// Physical keys that type `[` (true) or `]` (false) together with
+    /// AltGr/Option on the user's layout (e.g. F and G on Hungarian). Learned
+    /// from key events; Shift+AltGr+key does not type a bracket, so it is
+    /// matched by the physical key.
+    bracket_keys: Vec<(Key, bool)>,
     #[cfg(debug_assertions)]
     debug: DebugState,
     ctx: egui::Context,
@@ -116,6 +121,8 @@ pub struct PitchApp {
     update: UpdateState,
     logo: Option<TextureHandle>,
     applied_theme: Option<Theme>,
+    applied_scale: u32,
+    applied_font: FontChoice,
     zoom_accum: f32,
     last_area: Option<(Rect, usize)>,
 }
@@ -208,18 +215,62 @@ fn fetch_changelog() -> Result<String, String> {
     resp.body_mut().read_to_string().map_err(|e| e.to_string())
 }
 
+/// Fonts and the ready-made format for `code` spans in the changelog.
+struct CodeStyle {
+    body: egui::FontId,
+    mono: egui::FontId,
+    /// Line height that puts the code baseline on the body baseline, if one exists.
+    line_height: Option<f32>,
+}
+
+impl CodeStyle {
+    fn new(ui: &egui::Ui, font: FontChoice) -> Self {
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let mut mono = egui::TextStyle::Monospace.resolve(ui.style());
+        // Hack (monospace) looks bigger than Ubuntu-Light at the same size, so shrink it.
+        // The system fonts already have matching x-heights. For the bundled pairs the factor is
+        // x-height(sans) / x-height(mono), from OS/2 sxHeight / unitsPerEm: Fira 0.527/0.5265,
+        // Plex 0.516/0.516, Inter 0.5459/JetBrains 0.55, Geist 0.53/0.53.
+        mono.size = body.size
+            * match font {
+                FontChoice::Egui => 0.9,
+                FontChoice::System => 1.0,
+                FontChoice::Fira => 1.0,
+                FontChoice::Plex => 1.0,
+                FontChoice::InterJetBrains => 0.99,
+                FontChoice::Geist => 1.0,
+            };
+        // Ascent (baseline offset in a row) and row height of a font.
+        let measure = |f: &mut egui::epaint::text::FontsView<'_>, id: &egui::FontId| {
+            let galley = f.layout_no_wrap("x".to_owned(), id.clone(), Color32::WHITE);
+            let asc = galley.rows.first().and_then(|r| r.row.glyphs.first()).map_or(0.0, |g| g.pos.y);
+            (asc, f.row_height(id))
+        };
+        let ((asc_b, h_b), (asc_m, h_m)) = ui.ctx().fonts_mut(|f| (measure(f, &body), measure(f, &mono)));
+        // With valign BOTTOM the line boxes are aligned at the bottom; this line height
+        // makes the baselines coincide.
+        let l = 2.0 * (asc_m - asc_b + h_b) - h_m;
+        let line_height = (l > 0.0 && l <= h_b).then_some(l);
+        Self { body, mono, line_height }
+    }
+}
+
 /// Builds one wrapping layout job for a line, with `code` spans in monospace.
-fn markdown_line(text: &str, ui: &egui::Ui) -> LayoutJob {
-    let body = egui::TextStyle::Body.resolve(ui.style());
-    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+fn markdown_line(text: &str, ui: &egui::Ui, style: &CodeStyle) -> LayoutJob {
     let color = ui.visuals().text_color();
     let mut job = LayoutJob::default();
     for (i, part) in text.split('`').enumerate() {
         if part.is_empty() {
             continue;
         }
-        let (font, col) = if i % 2 == 1 { (mono.clone(), icons::AMBER) } else { (body.clone(), color) };
-        job.append(part, 0.0, egui::TextFormat::simple(font, col));
+        let code = i % 2 == 1;
+        let (font, col) = if code { (style.mono.clone(), icons::AMBER) } else { (style.body.clone(), color) };
+        let mut format = egui::TextFormat::simple(font, col);
+        format.valign = egui::Align::BOTTOM;
+        if code {
+            format.line_height = style.line_height;
+        }
+        job.append(part, 0.0, format);
     }
     job
 }
@@ -248,7 +299,8 @@ fn heading_job(text: &str, ui: &egui::Ui) -> Option<LayoutJob> {
 }
 
 /// Minimal markdown rendering for the changelog: headings, bullets, nested bullets, code spans.
-fn changelog_ui(ui: &mut egui::Ui, text: &str) {
+fn changelog_ui(ui: &mut egui::Ui, text: &str, font: FontChoice) {
+    let style = CodeStyle::new(ui, font);
     let mut first_heading = true;
     for line in text.lines() {
         if line.trim().is_empty() {
@@ -280,7 +332,7 @@ fn changelog_ui(ui: &mut egui::Ui, text: &str) {
             if is_bullet {
                 ui.label("\u{2022}");
             }
-            ui.add(egui::Label::new(markdown_line(text, ui)).wrap());
+            ui.add(egui::Label::new(markdown_line(text, ui, &style)).wrap());
         });
     }
 }
@@ -288,7 +340,7 @@ fn changelog_ui(ui: &mut egui::Ui, text: &str) {
 fn rich(glyph: &str, color: Color32, text: &str, ui: &egui::Ui) -> WidgetText {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let mut job = LayoutJob::default();
-    job.append(glyph, 0.0, egui::TextFormat::simple(font.clone(), color));
+    job.append(glyph, 0.0, egui::TextFormat::simple(font.clone(), icons::icon_color(color, ui.visuals().text_color())));
     job.append(&format!("  {text}"), 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
     job.into()
 }
@@ -297,7 +349,7 @@ fn rich_after(text: &str, glyph: &str, color: Color32, ui: &egui::Ui) -> WidgetT
     let font = egui::TextStyle::Button.resolve(ui.style());
     let mut job = LayoutJob::default();
     job.append(text, 0.0, egui::TextFormat::simple(font.clone(), ui.visuals().text_color()));
-    job.append(glyph, 3.0, egui::TextFormat::simple(font, color));
+    job.append(glyph, 3.0, egui::TextFormat::simple(font, icons::icon_color(color, ui.visuals().text_color())));
     job.into()
 }
 
@@ -393,9 +445,10 @@ fn trim_num(v: f64) -> String {
 
 impl PitchApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        icons::install_fonts(&cc.egui_ctx);
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let cfg = Config::load();
+        let font_problem = icons::install_fonts(&cc.egui_ctx, cfg.font);
+        cc.egui_ctx.set_zoom_factor(cfg.ui_scale as f32 / 100.0);
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let tools = ffmpeg::locate(&cfg.ffmpeg_path);
         let cache = Arc::new(ColumnCache::default());
         let logo = image::load_from_memory(include_bytes!("../assets/icon-256.png")).ok().map(|img| {
@@ -407,7 +460,9 @@ impl PitchApp {
                 TextureOptions::LINEAR,
             )
         });
+        let (cfg_scale, cfg_font) = (cfg.ui_scale, cfg.font);
         let mut app = Self {
+            bracket_keys: vec![(Key::F, true), (Key::G, false)],
             #[cfg(debug_assertions)]
             debug: DebugState {
                 started: Instant::now(),
@@ -447,9 +502,14 @@ impl PitchApp {
             update: UpdateState::Idle,
             logo,
             applied_theme: None,
+            applied_scale: cfg_scale,
+            applied_font: cfg_font,
             zoom_accum: 0.0,
             last_area: None,
         };
+        if let Some(problem) = font_problem {
+            app.error(problem);
+        }
         app.update_ratio();
         update::cleanup_leftovers();
         app.start_changelog_fetch();
@@ -773,6 +833,26 @@ impl PitchApp {
             let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = ev else { continue };
             let is = |k: Key| key == k || physical_key == Some(k);
             let shift = modifiers.shift;
+            if modifiers.alt {
+                if let Some(p) = physical_key {
+                    if p != Key::OpenBracket && p != Key::CloseBracket {
+                        let open = match key {
+                            Key::OpenBracket | Key::OpenCurlyBracket => Some(true),
+                            Key::CloseBracket | Key::CloseCurlyBracket => Some(false),
+                            _ => None,
+                        };
+                        if let Some(open) = open {
+                            self.bracket_keys.retain(|(k, _)| *k != p);
+                            self.bracket_keys.push((p, open));
+                        }
+                    }
+                }
+            }
+            let altgr_bracket: Option<bool> = if shift && modifiers.alt {
+                physical_key.and_then(|p| self.bracket_keys.iter().find(|(k, _)| *k == p).map(|&(_, open)| open))
+            } else {
+                None
+            };
             let ctrl = modifiers.ctrl || modifiers.command;
             let digit = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9]
                 .iter()
@@ -784,17 +864,17 @@ impl PitchApp {
             } else if is(Key::ArrowRight) {
                 if shift { self.offset -= st } else { self.pos -= st }
             } else if is(Key::ArrowUp) {
-                if shift { self.offset -= 10.0 * st } else { self.pos -= 50.0 * st }
+                if shift { self.offset -= 10.0 * st } else { self.pos -= 10.0 * st }
             } else if is(Key::ArrowDown) {
-                if shift { self.offset += 10.0 * st } else { self.pos += 50.0 * st }
+                if shift { self.offset += 10.0 * st } else { self.pos += 10.0 * st }
             } else if is(Key::PageUp) {
-                if shift { self.offset -= 512.0 * st } else { self.pos -= 500.0 * st }
+                if shift { self.offset -= 100.0 * st } else { self.pos -= 100.0 * st }
             } else if is(Key::PageDown) {
-                if shift { self.offset += 512.0 * st } else { self.pos += 500.0 * st }
-            } else if is(Key::OpenBracket) || key == Key::OpenCurlyBracket {
-                if shift { self.offset -= 1000.0 * st } else { self.pos -= 10000.0 * st }
-            } else if is(Key::CloseBracket) || key == Key::CloseCurlyBracket {
-                if shift { self.offset += 1000.0 * st } else { self.pos += 10000.0 * st }
+                if shift { self.offset += 100.0 * st } else { self.pos += 100.0 * st }
+            } else if is(Key::OpenBracket) || key == Key::OpenCurlyBracket || altgr_bracket == Some(true) {
+                if shift { self.offset -= 1000.0 * st } else { self.pos -= 1000.0 * st }
+            } else if is(Key::CloseBracket) || key == Key::CloseCurlyBracket || altgr_bracket == Some(false) {
+                if shift { self.offset += 1000.0 * st } else { self.pos += 1000.0 * st }
             } else if is(Key::Home) {
                 self.pos = 0.0;
                 self.start_view = true;
@@ -986,6 +1066,17 @@ impl PitchApp {
                         ui.radio_value(&mut self.cfg.color_scheme, scheme, job);
                     }
                 });
+                ui.menu_button(rich(icons::ZOOM_IN, icons::SKY, "Scaling", ui), |ui| {
+                    for pct in (80..=150).step_by(10) {
+                        ui.radio_value(&mut self.cfg.ui_scale, pct, format!("{pct}%"));
+                    }
+                });
+                ui.menu_button(rich(icons::TYPE, icons::TEAL, "Font", ui), |ui| {
+                    for font in FontChoice::ALL {
+                        ui.radio_value(&mut self.cfg.font, font, font.label());
+                    }
+                });
+                ui.checkbox(&mut self.cfg.icon_colors, rich(icons::PAINTBRUSH, icons::PINK, "Icon colors", ui));
                 ui.menu_button(rich(icons::CHART_COLUMN, icons::GREEN, "Level meter (E)", ui), |ui| {
                     for e in [Envelope::Rms, Envelope::Peak, Envelope::Off] {
                         ui.radio_value(&mut self.cfg.envelope, e, e.label());
@@ -1173,10 +1264,22 @@ impl PitchApp {
 
         let changed_in = fps_editor(ui, "in", "from", &mut self.cfg.input_fps, "Frame rate the second track was made for");
         let font = egui::TextStyle::Button.resolve(ui.style());
-        let galley = ui.painter().layout_no_wrap(icons::ARROW_RIGHT.to_owned(), font.clone(), icons::ORANGE);
-        let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
-        // Centre on the x-height of the lowercase "from"/"to" around it, not on the cap height.
-        ui.painter().galley(rect.min + Vec2::new(0.0, (font.size * 0.15).round()), galley, icons::ORANGE);
+        let arrow_color = icons::icon_color(icons::ORANGE, ui.visuals().text_color());
+        // Lucide arrow-right drawn as lines (24x24 viewBox), so it is centred on the row with any font.
+        let s = font.size * 1.05;
+        let editor_h = ui.spacing().interact_size.y + 6.0;
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(s, editor_h), Sense::hover());
+        let k = s / 24.0;
+        let c = rect.center();
+        let pt = |x: f32, y: f32| c + egui::vec2((x - 12.0) * k, (y - 12.0) * k);
+        let width = (2.0 * k).max(1.0);
+        let stroke = egui::Stroke::new(width, arrow_color);
+        let painter = ui.painter();
+        painter.line_segment([pt(5.0, 12.0), pt(19.0, 12.0)], stroke);
+        painter.line(vec![pt(12.0, 5.0), pt(19.0, 12.0), pt(12.0, 19.0)], stroke);
+        for p in [pt(5.0, 12.0), pt(19.0, 12.0), pt(12.0, 5.0), pt(12.0, 19.0)] {
+            painter.circle_filled(p, width / 2.0, arrow_color);
+        }
         resp.on_hover_text("input fps -> output fps");
         let changed_out = fps_editor(ui, "out", "to", &mut self.cfg.output_fps, "Frame rate of the original");
         if changed_in || changed_out {
@@ -1870,7 +1973,7 @@ impl PitchApp {
             let mut open = true;
             // A resizable Window keeps its width/height at the default size and never grows
             // to fit a ScrollArea, so measure the content and pass the size explicitly.
-            let (mono, body) = (egui::TextStyle::Monospace.resolve(&ctx.global_style()), egui::TextStyle::Body.resolve(&ctx.global_style()));
+            let body = egui::TextStyle::Body.resolve(&ctx.global_style());
             let style = ctx.global_style();
             let item_gap = style.spacing.item_spacing.y;
             let (mut key_w, mut what_w, mut content_h) = (0.0f32, 0.0f32, 0.0f32);
@@ -1878,7 +1981,7 @@ impl PitchApp {
                 for (keys, what) in SHORTCUTS {
                     let mut keys_h = 0.0;
                     for (i, k) in keys.iter().enumerate() {
-                        let g = f.layout_no_wrap((*k).to_owned(), mono.clone(), Color32::WHITE);
+                        let g = f.layout_no_wrap((*k).to_owned(), body.clone(), Color32::WHITE);
                         key_w = key_w.max(g.size().x);
                         keys_h += g.size().y + if i > 0 { item_gap } else { 0.0 };
                     }
@@ -1905,7 +2008,7 @@ impl PitchApp {
                                 // the description lines up with the first key line.
                                 ui.vertical(|ui| {
                                     for k in *keys {
-                                        ui.add(egui::Label::new(RichText::new(*k).monospace().strong()).extend());
+                                        ui.add(egui::Label::new(RichText::new(*k).strong()).extend());
                                     }
                                 });
                                 ui.vertical(|ui| {
@@ -1965,7 +2068,7 @@ impl PitchApp {
                     }
                     ChangelogState::Loaded(text) => {
                         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                            changelog_ui(ui, text);
+                            changelog_ui(ui, text, self.cfg.font);
                         });
                     }
                     ChangelogState::Failed(e) => {
@@ -2034,7 +2137,7 @@ impl PitchApp {
                         });
                     });
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        changelog_ui(ui, &text);
+                        changelog_ui(ui, &text, self.cfg.font);
                     });
                 });
             let mut keep_open = open && !close;
@@ -2091,6 +2194,20 @@ impl PitchApp {
         }
     }
 
+    /// Applies a changed UI scale or font choice (also after "Reset to defaults").
+    fn apply_view(&mut self, ctx: &egui::Context) {
+        if self.applied_scale != self.cfg.ui_scale {
+            ctx.set_zoom_factor(self.cfg.ui_scale as f32 / 100.0);
+            self.applied_scale = self.cfg.ui_scale;
+        }
+        if self.applied_font != self.cfg.font {
+            self.applied_font = self.cfg.font;
+            if let Some(problem) = icons::install_fonts(ctx, self.cfg.font) {
+                self.error(problem);
+            }
+        }
+    }
+
     fn apply_theme(&mut self, ctx: &egui::Context) {
         if self.applied_theme != Some(self.cfg.theme) {
             ctx.set_theme(match self.cfg.theme {
@@ -2139,8 +2256,10 @@ impl PitchApp {
 
     fn save_config(&mut self, ctx: &egui::Context, force: bool) {
         if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
-            self.cfg.window_width = rect.width().round();
-            self.cfg.window_height = rect.height().round();
+            // Points shrink with the zoom factor; store the size at 100% so it is the same physical size after a restart.
+            let zoom = ctx.zoom_factor();
+            self.cfg.window_width = (rect.width() * zoom).round();
+            self.cfg.window_height = (rect.height() * zoom).round();
         }
         if self.cfg != self.saved_cfg && (force || self.last_save.elapsed() > Duration::from_secs(1)) {
             if let Err(e) = self.cfg.save() {
@@ -2158,13 +2277,13 @@ impl PitchApp {
 
 const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["Mouse wheel", "Drag", "Drag in the overview bar"], "Move the timeline"),
-    (&["Left / Right"], "Move by one column (picture moves with the arrow)"),
-    (&["Up / Down"], "Move by 50 columns"),
-    (&["PgUp / PgDn"], "Move by 500 columns"),
-    (&["[ / ]"], "Move by 10000 columns"),
+    (&["Left / Right"], "Move by 1 column (picture moves with the arrow)"),
+    (&["Up / Down"], "Move by 10 columns"),
+    (&["PgUp / PgDn"], "Move by 100 columns"),
+    (&["[ / ]"], "Move by 1000 columns"),
     (
         &["Shift + the keys above", "Shift + drag"],
-        "Move only the second track (keys: 1 / 10 / 512 / 1000 columns)",
+        "Move only the second track",
     ),
     (&["Click in the overview bar"], "Jump to that time"),
     (&["Home / End, 0"], "Go to the start / end"),
@@ -2230,8 +2349,10 @@ fn fps_editor(ui: &mut egui::Ui, id: &str, caption: &str, text: &mut String, hin
 
 impl eframe::App for PitchApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        icons::set_icon_colors(self.cfg.icon_colors);
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
+        self.apply_view(&ctx);
         self.poll_search();
         self.poll_changelog();
         self.poll_update(&ctx);
