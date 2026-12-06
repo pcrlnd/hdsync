@@ -9,6 +9,7 @@ mod render;
 mod search;
 mod source;
 mod spectrum;
+mod update;
 #[cfg(test)]
 mod testutil;
 

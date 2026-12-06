@@ -43,6 +43,7 @@ pub const SHUFFLE: &str = "\u{e15e}";
 pub const CHART_COLUMN: &str = "\u{e068}";
 pub const SCALING: &str = "\u{e2ec}";
 pub const GIT_COMPARE: &str = "\u{e553}";
+pub const SCROLL_TEXT: &str = "\u{e45f}";
 pub const CIRCLE_X: &str = "\u{e084}";
 pub const SLIDERS: &str = "\u{e29a}";
 

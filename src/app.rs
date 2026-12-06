@@ -5,6 +5,7 @@ use crate::render::{self, Renderer, Request, View};
 use crate::search;
 use crate::source::{self, OnDemandSource, PcmSource, Progress, SampleSource};
 use crate::spectrum::ColumnCache;
+use crate::update;
 use crate::fps;
 use crossbeam_channel::Receiver;
 use eframe::egui::{
@@ -12,6 +13,7 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Vec2, WidgetText, text::LayoutJob,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -108,9 +110,151 @@ pub struct PitchApp {
     picker: Option<StreamPicker>,
     show_shortcuts: bool,
     show_about: bool,
+    show_changelog: bool,
+    changelog: ChangelogState,
+    show_update: bool,
+    update: UpdateState,
     logo: Option<TextureHandle>,
     applied_theme: Option<Theme>,
     zoom_accum: f32,
+}
+
+enum ChangelogState {
+    Idle,
+    Loading(Receiver<Result<String, String>>),
+    Loaded(String),
+    Failed(String),
+}
+
+enum UpdateState {
+    Idle,
+    Running {
+        progress: update::Progress,
+        version: String,
+        rx: Receiver<Result<PathBuf, String>>,
+    },
+    Failed(String),
+}
+
+fn changelog_raw_url() -> String {
+    let repo = env!("CARGO_PKG_REPOSITORY");
+    let path = repo.strip_prefix("https://github.com/").unwrap_or(repo);
+    format!("https://raw.githubusercontent.com/{path}/main/changelog.md")
+}
+
+fn changelog_page_url() -> String {
+    format!("{}/blob/main/changelog.md", env!("CARGO_PKG_REPOSITORY"))
+}
+
+fn releases_url() -> String {
+    format!("{}/releases/latest", env!("CARGO_PKG_REPOSITORY"))
+}
+
+fn parse_version(s: &str) -> Option<[u64; 3]> {
+    let mut it = s.trim().trim_start_matches('v').split('.');
+    let mut v = [0u64; 3];
+    for slot in &mut v {
+        *slot = it.next()?.parse().ok()?;
+    }
+    if it.next().is_some() { None } else { Some(v) }
+}
+
+/// Version in a changelog heading like `# pitchcompare 0.2.0 - 2026.12.06.:`.
+fn heading_version(line: &str) -> Option<[u64; 3]> {
+    let h = line.strip_prefix("# ")?;
+    parse_version(h.split_whitespace().nth(1)?)
+}
+
+/// The newest version listed in the changelog if it is newer than this build.
+fn newer_version(text: &str) -> Option<String> {
+    let current = parse_version(env!("CARGO_PKG_VERSION"))?;
+    let (v, line) = text.lines().find_map(|l| heading_version(l).map(|v| (v, l)))?;
+    if v <= current {
+        return None;
+    }
+    line.strip_prefix("# ")?.split_whitespace().nth(1).map(str::to_owned)
+}
+
+/// The changelog sections newer than this build.
+fn changelog_since_current(text: &str) -> String {
+    let current = parse_version(env!("CARGO_PKG_VERSION")).unwrap_or([0; 3]);
+    let mut out = String::new();
+    let mut keep = false;
+    for line in text.lines() {
+        if line.starts_with("# ") {
+            keep = heading_version(line).is_some_and(|v| v > current);
+        }
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn fetch_changelog() -> Result<String, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .user_agent(concat!("pitchcompare/", env!("CARGO_PKG_VERSION")))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut resp = agent.get(&changelog_raw_url()).call().map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if status.as_u16() != 200 {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    resp.body_mut().read_to_string().map_err(|e| e.to_string())
+}
+
+/// Builds one wrapping layout job for a line, with `code` spans in monospace.
+fn markdown_line(text: &str, ui: &egui::Ui) -> LayoutJob {
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let mut job = LayoutJob::default();
+    for (i, part) in text.split('`').enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        let font = if i % 2 == 1 { mono.clone() } else { body.clone() };
+        job.append(part, 0.0, egui::TextFormat::simple(font, color));
+    }
+    job
+}
+
+/// Minimal markdown rendering for the changelog: headings, bullets, nested bullets, code spans.
+fn changelog_ui(ui: &mut egui::Ui, text: &str) {
+    let mut first_heading = true;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(h) = line.strip_prefix("# ") {
+            if !first_heading {
+                ui.add_space(12.0);
+            }
+            first_heading = false;
+            ui.label(RichText::new(h.trim_end().trim_end_matches(':')).size(16.0).strong());
+            ui.add_space(4.0);
+            continue;
+        }
+        let (indent, text) = if let Some(t) = line.strip_prefix("  - ") {
+            (18.0, t)
+        } else if let Some(t) = line.strip_prefix("- ") {
+            (0.0, t)
+        } else {
+            (0.0, line)
+        };
+        let is_bullet = text.len() != line.len() || line.starts_with("- ");
+        ui.horizontal_top(|ui| {
+            ui.add_space(indent + 4.0);
+            if is_bullet {
+                ui.label("\u{2022}");
+            }
+            ui.add(egui::Label::new(markdown_line(text, ui)).wrap());
+        });
+    }
 }
 
 fn rich(glyph: &str, color: Color32, text: &str, ui: &egui::Ui) -> WidgetText {
@@ -269,11 +413,17 @@ impl PitchApp {
             picker: None,
             show_shortcuts: false,
             show_about: false,
+            show_changelog: false,
+            changelog: ChangelogState::Idle,
+            show_update: false,
+            update: UpdateState::Idle,
             logo,
             applied_theme: None,
             zoom_accum: 0.0,
         };
         app.update_ratio();
+        update::cleanup_leftovers();
+        app.start_changelog_fetch();
         #[cfg(debug_assertions)]
         {
             if let Ok(files) = std::env::var("PITCHCOMPARE_DEBUG_FILES") {
@@ -671,6 +821,62 @@ impl PitchApp {
 
     // ---------------------------------------------------------------- menu bar
 
+    fn poll_changelog(&mut self) {
+        if let ChangelogState::Loading(rx) = &self.changelog {
+            match rx.try_recv() {
+                Ok(Ok(text)) => self.changelog = ChangelogState::Loaded(text),
+                Ok(Err(e)) => self.changelog = ChangelogState::Failed(e),
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.changelog = ChangelogState::Failed("fetch thread ended unexpectedly".to_owned());
+                }
+            }
+        }
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let UpdateState::Running { rx, progress, .. } = &self.update else { return };
+        let cancelled = progress.cancel.load(Ordering::Relaxed);
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Err("update thread ended unexpectedly".to_owned()),
+        };
+        match result {
+            Ok(path) => {
+                // Save first so the new process reads the current settings.
+                self.save_config(ctx, true);
+                update::relaunch(&path);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.update = UpdateState::Idle;
+            }
+            Err(_) if cancelled => self.update = UpdateState::Idle,
+            Err(e) => self.update = UpdateState::Failed(e),
+        }
+    }
+
+    fn start_update(&mut self, target: update::Target) {
+        let Some(version) = (match &self.changelog {
+            ChangelogState::Loaded(t) => newer_version(t),
+            _ => None,
+        }) else {
+            return;
+        };
+        let progress = update::Progress::new();
+        let rx = update::start(target, version.clone(), progress.clone(), self.ctx_handle());
+        self.update = UpdateState::Running { progress, version, rx };
+    }
+
+    fn start_changelog_fetch(&mut self) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = self.ctx_handle();
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_changelog());
+            ctx.request_repaint();
+        });
+        self.changelog = ChangelogState::Loading(rx);
+    }
+
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let (tc1, tc2) = self.cfg.color_scheme.track_colors(!ui.visuals().dark_mode);
         egui::MenuBar::new().ui(ui, |ui| {
@@ -806,12 +1012,27 @@ impl PitchApp {
                     self.show_shortcuts = true;
                     ui.close();
                 }
+                if ui.button(rich(icons::SCROLL_TEXT, icons::AMBER, "Changelog", ui)).clicked() {
+                    self.show_changelog = true;
+                    if matches!(self.changelog, ChangelogState::Idle | ChangelogState::Failed(_)) {
+                        self.start_changelog_fetch();
+                    }
+                    ui.close();
+                }
                 if ui.button(rich(icons::INFO, icons::SKY, "About pitchcompare", ui)).clicked() {
                     self.show_about = true;
                     ui.close();
                 }
             });
 
+            if let ChangelogState::Loaded(text) = &self.changelog {
+                if let Some(v) = newer_version(text) {
+                    let label = RichText::new(format!("New update available! ({v}) click here to update")).color(icons::AMBER);
+                    if ui.button(label).clicked() {
+                        self.show_update = true;
+                    }
+                }
+            }
         });
     }
 
@@ -1592,7 +1813,8 @@ impl PitchApp {
                         ui.label(RichText::new(format!("pitchcompare {VERSION}")).size(20.0).strong());
                         ui.label("Compare the pitch and speed of two audio tracks.");
                         ui.label(RichText::new("Based on the ideas of compare2 from hdaudio-tools.").weak());
-                        ui.hyperlink_to("github.com/pcroland/pitchcompare", "https://github.com/pcroland/pitchcompare");
+                        let repo = env!("CARGO_PKG_REPOSITORY");
+                        ui.hyperlink_to(repo.trim_start_matches("https://"), repo);
                         ui.add_space(6.0);
                         let ff = self.tools.as_ref().map_or("not found".to_owned(), |t| t.ffmpeg.display().to_string());
                         ui.label(RichText::new(format!("ffmpeg: {ff}")).small().weak());
@@ -1602,6 +1824,115 @@ impl PitchApp {
                     });
                 });
             self.show_about = open;
+        }
+
+        if self.show_changelog {
+            let mut open = true;
+            let mut retry = false;
+            let changelog = &self.changelog;
+            egui::Window::new(RichText::new(format!("{}  Changelog", icons::SCROLL_TEXT)))
+                .collapsible(false)
+                .resizable(true)
+                .default_size([560.0, 420.0])
+                .open(&mut open)
+                .show(ctx, |ui| match changelog {
+                    ChangelogState::Idle | ChangelogState::Loading(_) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Loading the changelog from GitHub\u{2026}");
+                        });
+                    }
+                    ChangelogState::Loaded(text) => {
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            changelog_ui(ui, text);
+                        });
+                    }
+                    ChangelogState::Failed(e) => {
+                        ui.label(RichText::new(format!("Could not load the changelog: {e}")).weak());
+                        if ui.button("Retry").clicked() {
+                            retry = true;
+                        }
+                        ui.hyperlink_to("Open it on GitHub", changelog_page_url());
+                    }
+                });
+            self.show_changelog = open;
+            if retry {
+                self.start_changelog_fetch();
+            }
+        }
+
+        if self.show_update {
+            let mut open = true;
+            let mut close = false;
+            let mut update = false;
+            let mut running = false;
+            let text = match &self.changelog {
+                ChangelogState::Loaded(t) => changelog_since_current(t),
+                _ => String::new(),
+            };
+            egui::Window::new(RichText::new(format!("{}  Update available", icons::SCROLL_TEXT)))
+                .collapsible(false)
+                .resizable(true)
+                .default_size([560.0, 420.0])
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    egui::Panel::bottom("update_buttons").show_separator_line(false).show(ui, |ui| {
+                        ui.add_space(6.0);
+                        match &self.update {
+                            UpdateState::Running { progress, version, .. } => {
+                                running = true;
+                                let done = progress.done.load(Ordering::Relaxed);
+                                let total = progress.total.load(Ordering::Relaxed);
+                                if progress.installing.load(Ordering::Relaxed) {
+                                    ui.label("Installing\u{2026}");
+                                    ui.add(egui::ProgressBar::new(1.0));
+                                } else {
+                                    ui.label(format!("Downloading pitchcompare {version}\u{2026}"));
+                                    if total > 0 {
+                                        ui.add(egui::ProgressBar::new((done as f32 / total as f32).min(1.0)).show_percentage());
+                                    } else {
+                                        ui.add(egui::ProgressBar::new(0.0).animate(true));
+                                    }
+                                }
+                                ui.add_space(4.0);
+                            }
+                            UpdateState::Failed(e) => {
+                                ui.colored_label(ui.visuals().error_fg_color, e.as_str());
+                                ui.hyperlink_to("Download it from the releases page", releases_url());
+                                ui.add_space(4.0);
+                            }
+                            UpdateState::Idle => {}
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!running, egui::Button::new("Update")).clicked() {
+                                update = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        changelog_ui(ui, &text);
+                    });
+                });
+            let mut keep_open = open && !close;
+            if update {
+                if let Some(target) = update::supported() {
+                    self.start_update(target);
+                } else {
+                    ctx.open_url(egui::OpenUrl::new_tab(releases_url()));
+                    keep_open = false;
+                }
+            }
+            if !keep_open {
+                if let UpdateState::Running { progress, .. } = &self.update {
+                    progress.cancel.store(true, Ordering::Relaxed);
+                } else {
+                    self.update = UpdateState::Idle;
+                }
+                self.show_update = false;
+            }
         }
     }
 
@@ -1760,6 +2091,8 @@ impl eframe::App for PitchApp {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
         self.poll_search();
+        self.poll_changelog();
+        self.poll_update(&ctx);
         self.handle_dropped_files(&ctx);
         self.handle_keys(&ctx);
 

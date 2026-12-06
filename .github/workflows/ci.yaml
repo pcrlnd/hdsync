@@ -23,9 +23,8 @@ jobs:
         run: cargo build --release --locked
       - name: Package
         run: |
-          mkdir -p dist/pitchcompare
-          cp target/release/pitchcompare README.md dist/pitchcompare/
-          tar -C dist -czf pitchcompare-linux-x86_64.tar.gz pitchcompare
+          chmod +x target/release/pitchcompare
+          tar -C target/release -czf pitchcompare-linux-x86_64.tar.gz pitchcompare
       - uses: actions/upload-artifact@v4
         with:
           name: pitchcompare-linux-x86_64
@@ -39,16 +38,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release --locked
-      - name: Package
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist/pitchcompare | Out-Null
-          Copy-Item target/release/pitchcompare.exe, README.md dist/pitchcompare/
-          Compress-Archive -Path dist/pitchcompare -DestinationPath pitchcompare-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: pitchcompare-windows-x86_64
-          path: pitchcompare-windows-x86_64.zip
+          path: target/release/pitchcompare.exe
 
   macos:
     runs-on: macos-latest
@@ -96,14 +89,13 @@ jobs:
           </dict>
           </plist>
           EOF
-          # assets/macos/ holds the icon compiled from assets/AppIcon.icon by Xcode 26's actool (Assets.car for macOS 26, AppIcon.icns for older macOS); recompile it on a Mac after changing the artwork.
+          # assets/macos/ holds the icon compiled from assets/AppIcon.icon by Xcode 26's actool (Assets.car for macOS 26, AppIcon.icns for older macOS); run the Build macOS icon workflow after changing the artwork.
           cp assets/macos/Assets.car assets/macos/AppIcon.icns "$APP/Contents/Resources/"
           test -s "$APP/Contents/Resources/Assets.car" || { echo "::error::Assets.car missing from the app"; exit 1; }
           test -s "$APP/Contents/Resources/AppIcon.icns" || { echo "::error::AppIcon.icns missing from the app"; exit 1; }
           [ "$(plutil -extract CFBundleIconName raw -o - "$APP/Contents/Info.plist")" = AppIcon ] || { echo "::error::CFBundleIconName is not AppIcon"; exit 1; }
       - name: Package
         run: |
-          cp README.md dist/
           ditto -c -k --keepParent dist/pitchcompare.app pitchcompare-macos-universal.zip
       - uses: actions/upload-artifact@v4
         with:
@@ -142,7 +134,8 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: pitchcompare ${{ steps.notes.outputs.version }}
           body_path: notes.md
+          fail_on_unmatched_files: true
           files: |
+            artifacts/pitchcompare.exe
             artifacts/pitchcompare-linux-x86_64.tar.gz
-            artifacts/pitchcompare-windows-x86_64.zip
             artifacts/pitchcompare-macos-universal.zip

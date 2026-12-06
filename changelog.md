@@ -1,3 +1,13 @@
+# pitchcompare 0.2.0 - 2026.12.06.:
+- self-update: at startup the program checks GitHub for a newer version; if there is one, a "New update available!" button appears next to Help
+  - it opens the changes since your version, with Update and Cancel
+  - Update downloads the new release, replaces the program and restarts it (settings are kept)
+  - if the program's folder isn't writable, it says so and links to the releases page
+- Help -> Changelog: shows this changelog, loaded from GitHub
+- Help -> About: the GitHub link points to the right repository and opens in the browser
+- macOS: the app icon now has all four macOS 26 variants (light, dark, clear and tinted) instead of only the dark one
+- releases: Windows is a plain `pitchcompare.exe` instead of a zip; Linux is a tar.gz with only the executable
+
 # pitchcompare 0.1.0 - 2026.12.06.:
 - first release: a GUI port of compare2 (hdaudio-tools by Árpi) for comparing the pitch and speed of two audio tracks on an overlaid spectrogram (original red, second track green, yellow where they match)
 - opens anything ffmpeg reads (MKV, TrueHD, E-AC-3, DTS, FLAC, WAV/W64, ...) from the File menu or by drag and drop, with a stream picker for files with several audio streams
@@ -6,9 +16,8 @@
   - the delay is for the second track after stretching: positive means delay it (add silence at the start), negative means cut that much from its start
   - if you apply the delay before stretching, multiply it by the speed factor (e.g. +500 ms at x0.959041 is +479.5 ms on the unstretched track)
 - decoding: upfront (a cached mono mixdown at 16, 32 or 48 kHz, instant and exact seeking) or on demand (the visible part at the full sample rate)
-- level meter (RMS or peak) below or above the spectrogram, resizable by dragging the divider (both keep at least 80 px)
+- level meter (RMS or peak) below or above the spectrogram, resizable by dragging the divider
 - overview bar of the whole timeline, zoom, brightness and frequency zoom controls, 4k / 8k / 16k / 24k frequency presets (in upfront mode a preset above half the rate switches the rate up), frequency scrollbar, linear or logarithmic frequency axis
-- the toolbar and the control row wrap into two rows when the window is too narrow
 - View menu: theme (system, dark, light), comparison colors (hdaudio-tools, or the color-blind friendly pitchcompare scheme), level meter, frequency axis, FFT window, layout (flip spectrogram, flip level meter, level meter above the spectrogram), position line, search range lines, reset delay, reset to defaults
 - keyboard shortcuts as in compare2 (`F1` lists them), mouse drag, wheel and pinch to move and zoom
 - settings are stored in `config.toml` next to the program (`ffmpeg_path` when ffmpeg isn't next to the program or in PATH)

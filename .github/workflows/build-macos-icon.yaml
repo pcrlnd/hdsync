@@ -1,0 +1,57 @@
+# Run this after changing assets/AppIcon.icon.
+# It commits assets/macos/Assets.car (macOS 26: light, dark, clear and tinted)
+# and AppIcon.icns (older macOS), which ci.yaml copies into the app.
+name: Build macOS icon
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  icon:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode-26*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$xcode" ] && sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          major=$(xcodebuild -version | head -1 | sed -E 's/^Xcode ([0-9]+).*/\1/')
+          if ! [ "$major" -ge 26 ] 2>/dev/null; then
+            echo "::error::Xcode 26 or later is required (found: $(xcodebuild -version | head -1))"
+            exit 1
+          fi
+
+      - name: Compile the icon
+        run: |
+          mkdir -p build/icon
+          xcrun actool assets/AppIcon.icon --compile build/icon \
+            --output-format human-readable-text --notices --warnings --errors \
+            --output-partial-info-plist build/icon/partial.plist \
+            --app-icon AppIcon --include-all-app-icons \
+            --enable-on-demand-resources NO --development-region en \
+            --target-device mac --minimum-deployment-target 11.0 --platform macosx
+          ls -la build/icon
+          cat build/icon/partial.plist
+          test -s build/icon/Assets.car || { echo "::error::Assets.car is missing or empty"; exit 1; }
+          test -s build/icon/AppIcon.icns || { echo "::error::AppIcon.icns is missing or empty"; exit 1; }
+
+      - name: Show the appearances
+        run: |
+          xcrun assetutil --info build/icon/Assets.car
+          echo "Appearance names in the car:"
+          xcrun assetutil --info build/icon/Assets.car | grep -i appearance | sort | uniq -c || true
+
+      - name: Copy and commit
+        run: |
+          cp build/icon/Assets.car build/icon/AppIcon.icns assets/macos/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/macos/Assets.car assets/macos/AppIcon.icns
+          if git diff --cached --quiet; then echo "The compiled icon is unchanged."; else git commit -m "Update the compiled macOS icon"; git push; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pitchcompare-macos-icon
+          path: build/icon
