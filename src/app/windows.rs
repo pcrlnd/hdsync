@@ -1,0 +1,258 @@
+//! The shortcut list, about, changelog, update and stream picker windows.
+
+use super::changelog::{changelog_page_url, changelog_since_current, changelog_ui, releases_url};
+use super::menus::rich;
+use super::{ChangelogState, PitchApp, UpdateState, VERSION};
+use crate::icons;
+use crate::update;
+use eframe::egui::{self, Align2, Color32, RichText, Vec2};
+use std::sync::atomic::Ordering;
+
+impl PitchApp {
+    pub(super) fn windows(&mut self, ctx: &egui::Context) {
+        if let Some(picker) = &mut self.picker {
+            let mut open = true;
+            let mut chosen = None;
+            egui::Window::new(RichText::new(format!("{}  Choose an audio stream", icons::AUDIO_WAVEFORM)))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(picker.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                    ui.add_space(6.0);
+                    for (i, s) in picker.streams.iter().enumerate() {
+                        ui.radio_value(&mut picker.choice, i, format!("#{}  {}", i + 1, s.describe()));
+                    }
+                    ui.add_space(8.0);
+                    if ui.button(rich(icons::FOLDER_OPEN, icons::AMBER, "Open", ui)).clicked() {
+                        chosen = Some(picker.choice);
+                    }
+                });
+            if let Some(i) = chosen {
+                let p = self.picker.take().unwrap();
+                let stream = p.streams[i].clone();
+                self.load_track(p.slot, p.path, stream);
+            } else if !open {
+                self.picker = None;
+            }
+        }
+
+        if self.show_shortcuts {
+            let mut open = true;
+            // A resizable Window keeps its width/height at the default size and never grows
+            // to fit a ScrollArea, so measure the content and pass the size explicitly.
+            let body = egui::TextStyle::Body.resolve(&ctx.global_style());
+            let style = ctx.global_style();
+            let item_gap = style.spacing.item_spacing.y;
+            let (mut key_w, mut what_w, mut content_h) = (0.0f32, 0.0f32, 0.0f32);
+            ctx.fonts_mut(|f| {
+                for (keys, what) in SHORTCUTS {
+                    let mut keys_h = 0.0;
+                    for (i, k) in keys.iter().enumerate() {
+                        let g = f.layout_no_wrap((*k).to_owned(), body.clone(), Color32::WHITE);
+                        key_w = key_w.max(g.size().x);
+                        keys_h += g.size().y + if i > 0 { item_gap } else { 0.0 };
+                    }
+                    let g = f.layout_no_wrap((*what).to_owned(), body.clone(), Color32::WHITE);
+                    what_w = what_w.max(g.size().x);
+                    content_h += keys_h.max(g.size().y) + 4.0;
+                }
+            });
+            let margin = style.spacing.window_margin.sum();
+            let title_h = style.spacing.interact_size.y + item_gap + 4.0;
+            let bar = style.spacing.scroll.bar_width + style.spacing.scroll.bar_inner_margin + style.spacing.scroll.bar_outer_margin;
+            let want_w = (key_w + what_w + 18.0 + margin.x + bar + 8.0).ceil();
+            let want_h = (content_h + margin.y + title_h + bar + 8.0).ceil().min((ctx.content_rect().height() * 0.85).floor());
+            egui::Window::new(RichText::new(format!("{}  Keyboard shortcuts", icons::KEYBOARD)))
+                .collapsible(false)
+                .resizable(true)
+                .default_size([want_w, want_h])
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                        egui::Grid::new("keys").num_columns(2).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
+                            for (keys, what) in SHORTCUTS {
+                                // ui.vertical fills the whole cell and lays out from the top, so
+                                // the description lines up with the first key line.
+                                ui.vertical(|ui| {
+                                    for k in *keys {
+                                        ui.add(egui::Label::new(RichText::new(*k).strong()).extend());
+                                    }
+                                });
+                                ui.vertical(|ui| {
+                                    ui.add(egui::Label::new(*what).extend());
+                                });
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+            self.show_shortcuts = open;
+        }
+
+        if self.show_about {
+            let mut open = true;
+            egui::Window::new("About")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if let Some(logo) = &self.logo {
+                            ui.add(egui::Image::new((logo.id(), Vec2::splat(96.0))));
+                        }
+                        ui.label(RichText::new(format!("pitchcompare {VERSION}")).size(20.0).strong());
+                        ui.label("Compare the pitch and speed of two audio tracks.");
+                        ui.label(RichText::new("Based on the ideas of compare2 from hdaudio-tools.").weak());
+                        let repo = env!("CARGO_PKG_REPOSITORY");
+                        ui.hyperlink_to(repo.trim_start_matches("https://"), repo);
+                        ui.add_space(6.0);
+                        let ff = self.tools.as_ref().map_or("not found".to_owned(), |t| t.ffmpeg.display().to_string());
+                        ui.label(RichText::new(format!("ffmpeg: {ff}")).weak());
+                        let cfg = crate::config::path().map_or("-".to_owned(), |p| p.display().to_string());
+                        ui.label(RichText::new(format!("config: {cfg}")).weak());
+                        ui.label(RichText::new("Icons: Lucide (ISC license)").weak());
+                    });
+                });
+            self.show_about = open;
+        }
+
+        if self.show_changelog {
+            let mut open = true;
+            let mut retry = false;
+            let changelog = &self.changelog;
+            egui::Window::new(RichText::new(format!("{}  Changelog", icons::SCROLL_TEXT)))
+                .collapsible(false)
+                .resizable(true)
+                .default_size([560.0, 420.0])
+                .open(&mut open)
+                .show(ctx, |ui| match changelog {
+                    ChangelogState::Idle | ChangelogState::Loading(_) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Loading the changelog from GitHub\u{2026}");
+                        });
+                    }
+                    ChangelogState::Loaded(text) => {
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            changelog_ui(ui, text, self.cfg.font);
+                        });
+                    }
+                    ChangelogState::Failed(e) => {
+                        ui.label(RichText::new(format!("Could not load the changelog: {e}")).weak());
+                        if ui.button("Retry").clicked() {
+                            retry = true;
+                        }
+                        ui.hyperlink_to("Open it on GitHub", changelog_page_url());
+                    }
+                });
+            self.show_changelog = open;
+            if retry {
+                self.start_changelog_fetch();
+            }
+        }
+
+        if self.show_update {
+            let mut open = true;
+            let mut close = false;
+            let mut update = false;
+            let mut running = false;
+            let text = match &self.changelog {
+                ChangelogState::Loaded(t) => changelog_since_current(t),
+                _ => String::new(),
+            };
+            egui::Window::new(RichText::new(format!("{}  Update available", icons::SCROLL_TEXT)))
+                .collapsible(false)
+                .resizable(true)
+                .default_size([560.0, 420.0])
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    egui::Panel::bottom("update_buttons").show_separator_line(false).show(ui, |ui| {
+                        ui.add_space(6.0);
+                        match &self.update {
+                            UpdateState::Running { progress, version, .. } => {
+                                running = true;
+                                let done = progress.done.load(Ordering::Relaxed);
+                                let total = progress.total.load(Ordering::Relaxed);
+                                if progress.installing.load(Ordering::Relaxed) {
+                                    ui.label("Installing\u{2026}");
+                                    ui.add(egui::ProgressBar::new(1.0));
+                                } else {
+                                    ui.label(format!("Downloading pitchcompare {version}\u{2026}"));
+                                    if total > 0 {
+                                        ui.add(egui::ProgressBar::new((done as f32 / total as f32).min(1.0)).show_percentage());
+                                    } else {
+                                        ui.add(egui::ProgressBar::new(0.0).animate(true));
+                                    }
+                                }
+                                ui.add_space(4.0);
+                            }
+                            UpdateState::Failed(e) => {
+                                ui.colored_label(ui.visuals().error_fg_color, e.as_str());
+                                ui.hyperlink_to("Download it from the releases page", releases_url());
+                                ui.add_space(4.0);
+                            }
+                            UpdateState::Idle => {}
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!running, egui::Button::new("Update")).clicked() {
+                                update = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        changelog_ui(ui, &text, self.cfg.font);
+                    });
+                });
+            let mut keep_open = open && !close;
+            if update {
+                if let Some(target) = update::supported() {
+                    self.start_update(target);
+                } else {
+                    ctx.open_url(egui::OpenUrl::new_tab(releases_url()));
+                    keep_open = false;
+                }
+            }
+            if !keep_open {
+                if let UpdateState::Running { progress, .. } = &self.update {
+                    progress.cancel.store(true, Ordering::Relaxed);
+                } else {
+                    self.update = UpdateState::Idle;
+                }
+                self.show_update = false;
+            }
+        }
+    }
+}
+
+const SHORTCUTS: &[(&[&str], &str)] = &[
+    (&["Mouse wheel", "Drag", "Drag in the overview bar"], "Move the timeline"),
+    (&["Left / Right"], "Move by 1 column (picture moves with the arrow)"),
+    (&["Up / Down"], "Move by 10 columns"),
+    (&["PgUp / PgDn"], "Move by 100 columns"),
+    (&["[ / ]"], "Move by 1000 columns"),
+    (
+        &["Shift + the keys above", "Shift + drag"],
+        "Move only the second track",
+    ),
+    (&["Click in the overview bar"], "Jump to that time"),
+    (&["Home / End, 0"], "Go to the start / end"),
+    (&["1 ... 9"], "Go to 10% ... 90%"),
+    (&["Shift+0"], "Reset the delay"),
+    (&["+ / -", "Shift + wheel / pinch"], "Zoom the time axis around the mouse pointer"),
+    (&["Ctrl + / Ctrl -"], "Brighter / darker"),
+    (&["R"], "Cycle resample, time-stretch, untouched"),
+    (&["S"], "Search the delay (one column precision)"),
+    (&["Shift+S"], "Search the delay to 1 ms"),
+    (&["Ctrl+S"], "Search the delay to 1 sample"),
+    (&["E"], "Cycle the level meter: RMS, peak, off"),
+    (&["Ctrl+O / Ctrl+Shift+O"], "Open the original / second track"),
+    (&["Wheel on the frequency scrollbar"], "Scroll the frequency range"),
+    (&["Drag the divider"], "Resize the spectrogram and the level meter"),
+    (&["F1"], "Show this list"),
+];

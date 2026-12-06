@@ -1,0 +1,163 @@
+//! Keyboard, mouse-zoom and drag-and-drop handling.
+
+use super::canvas::{freq_span, freq_window};
+use super::{PitchApp, SearchStep};
+use eframe::egui::{self, Key};
+use std::path::PathBuf;
+
+impl PitchApp {
+    pub(super) fn handle_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() || self.picker.is_some() {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        let st = self.step();
+        let len = self.timeline_len();
+        for ev in events {
+            let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = ev else { continue };
+            let is = |k: Key| key == k || physical_key == Some(k);
+            let shift = modifiers.shift;
+            if modifiers.alt {
+                if let Some(p) = physical_key {
+                    if p != Key::OpenBracket && p != Key::CloseBracket {
+                        let open = match key {
+                            Key::OpenBracket | Key::OpenCurlyBracket => Some(true),
+                            Key::CloseBracket | Key::CloseCurlyBracket => Some(false),
+                            _ => None,
+                        };
+                        if let Some(open) = open {
+                            self.bracket_keys.retain(|(k, _)| *k != p);
+                            self.bracket_keys.push((p, open));
+                        }
+                    }
+                }
+            }
+            let altgr_bracket: Option<bool> = if shift && modifiers.alt {
+                physical_key.and_then(|p| self.bracket_keys.iter().find(|(k, _)| *k == p).map(|&(_, open)| open))
+            } else {
+                None
+            };
+            let ctrl = modifiers.ctrl || modifiers.command;
+            let digit = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9]
+                .iter()
+                .position(|k| is(*k));
+            if ctrl && is(Key::O) {
+                self.open_dialog(if shift { 1 } else { 0 });
+            } else if is(Key::ArrowLeft) {
+                if shift { self.offset += st } else { self.pos += st }
+            } else if is(Key::ArrowRight) {
+                if shift { self.offset -= st } else { self.pos -= st }
+            } else if is(Key::ArrowUp) {
+                if shift { self.offset -= 10.0 * st } else { self.pos -= 10.0 * st }
+            } else if is(Key::ArrowDown) {
+                if shift { self.offset += 10.0 * st } else { self.pos += 10.0 * st }
+            } else if is(Key::PageUp) {
+                if shift { self.offset -= 100.0 * st } else { self.pos -= 100.0 * st }
+            } else if is(Key::PageDown) {
+                if shift { self.offset += 100.0 * st } else { self.pos += 100.0 * st }
+            } else if is(Key::OpenBracket) || key == Key::OpenCurlyBracket || altgr_bracket == Some(true) {
+                if shift { self.offset -= 1000.0 * st } else { self.pos -= 1000.0 * st }
+            } else if is(Key::CloseBracket) || key == Key::CloseCurlyBracket || altgr_bracket == Some(false) {
+                if shift { self.offset += 1000.0 * st } else { self.pos += 1000.0 * st }
+            } else if is(Key::Home) {
+                self.pos = 0.0;
+                self.start_view = true;
+            } else if is(Key::End) {
+                self.pos = len.unwrap_or(self.pos);
+            } else if is(Key::Num0) {
+                if shift { self.offset = 0.0 } else { self.pos = len.unwrap_or(self.pos) }
+            } else if let Some(d) = digit {
+                if let Some(len) = len {
+                    self.pos = len * 0.1 * (d + 1) as f64;
+                }
+            } else if is(Key::Plus) || is(Key::Equals) {
+                if ctrl { self.brighter() } else { self.key_zoom(ctx, 1) }
+            } else if is(Key::Minus) {
+                if ctrl { self.darker() } else { self.key_zoom(ctx, -1) }
+            } else if is(Key::R) && !ctrl {
+                self.cfg.stretch_mode = self.cfg.stretch_mode.next();
+            } else if is(Key::S) {
+                self.start_search(if ctrl { SearchStep::Sample } else if shift { SearchStep::Millisecond } else { SearchStep::View });
+            } else if is(Key::E) && !ctrl {
+                self.cfg.envelope = self.cfg.envelope.next();
+            } else if is(Key::F1) {
+                self.show_shortcuts = !self.show_shortcuts;
+            }
+        }
+        self.clamp_pos();
+    }
+
+    pub(super) fn brighter(&mut self) {
+        self.cfg.brightness = (self.cfg.brightness * 1.5).min(4000.0);
+    }
+
+    pub(super) fn darker(&mut self) {
+        self.cfg.brightness = (self.cfg.brightness / 1.5).max(1.0);
+    }
+
+    /// Vertical zoom by `by` steps, keeping the centre of the visible window fixed.
+    pub(super) fn freq_zoom(&mut self, by: i32) {
+        let (lo, hi) = freq_window(self.cfg.freq_zoom, self.cfg.freq_scroll);
+        let centre = (lo + hi) / 2.0;
+        self.cfg.freq_zoom = (self.cfg.freq_zoom + by).clamp(0, 10);
+        let span = freq_span(self.cfg.freq_zoom);
+        self.cfg.freq_scroll = if span < 1.0 {
+            ((centre - span / 2.0).clamp(0.0, 1.0 - span) / (1.0 - span)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    fn key_zoom(&mut self, ctx: &egui::Context, by: i32) {
+        let ppp = ctx.pixels_per_point();
+        let hit = self.last_area.and_then(|(area, cols)| {
+            let p = ctx.input(|i| i.pointer.latest_pos())?;
+            area.contains(p).then_some((((p.x - area.left()) * ppp) as f64, cols))
+        });
+        match hit {
+            Some((col, cols)) => self.zoom_at(by, Some(col), cols),
+            None => self.zoom(by),
+        }
+    }
+
+    pub(super) fn zoom(&mut self, by: i32) {
+        self.cfg.zoom = (self.cfg.zoom + by).clamp(-8, 8);
+    }
+
+    /// Zoom so that the time under column `anchor_col` stays under it
+    /// (same mapping as `View::column_time`). No anchor means the centre.
+    pub(super) fn zoom_at(&mut self, by: i32, anchor_col: Option<f64>, cols: usize) {
+        let old = self.cfg.zoom;
+        let old_step = self.step();
+        self.zoom(by);
+        if let Some(col) = anchor_col {
+            if self.cfg.zoom != old {
+                let half = (cols / 2) as f64;
+                let t = self.pos + (col - half) * old_step;
+                self.pos = t - (col - half) * self.step();
+                self.clamp_pos();
+            }
+        }
+    }
+
+    pub(super) fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if dropped.is_empty() {
+            return;
+        }
+        let mut slots = if dropped.len() >= 2 {
+            vec![0, 1]
+        } else if self.tracks[0].is_none() {
+            vec![0]
+        } else {
+            vec![1]
+        };
+        for path in dropped.into_iter().take(2) {
+            let slot = slots.remove(0);
+            self.open_path(slot, path);
+            if self.picker.is_some() {
+                break;
+            }
+        }
+    }
+}

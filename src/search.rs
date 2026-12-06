@@ -116,6 +116,7 @@ mod tests {
             window_ms: 43.0,
             brightness: 32.0,
             envelope: Envelope::Rms,
+            gain_db: [0.0; 2],
             scheme: ColorScheme::HdaudioTools,
             light: false,
             low_at_top: true,

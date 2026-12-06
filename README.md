@@ -32,6 +32,7 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 - Time ruler and frequency axis (linear or logarithmic).
 - Frequency zoom: minus and plus buttons (steps of a square root of 2, up to 32x) in the control row, and a scrollbar right of the spectrogram to move the visible frequency range. The frequency labels adapt to the visible range.
 - Level meter (RMS or peak, in dBFS), below the spectrogram. The split between the spectrogram and the level meter can be resized by dragging the divider.
+- View > Normalize tracks: Off, Peak (slider, -20 to 0 dB) or LUFS (slider, -40 to -5 LUFS) brings both tracks' level meters to the same peak or integrated loudness, so their loudness shapes can be compared. Peak and loudness (ITU-R BS.1770 on the mono mixdown) are measured during the upfront decode and stored next to the cached mixdown in a `.peak` file. Not available with on-demand decoding.
 - Overview bar below the comparison (spectrogram and level meter): it shows the whole timeline and the visible part of it.
 - Layout options in View > Layout. The meter defaults match compare2: Flip level meter, where the bars grow downward (off), level meter above the spectrogram (off). Flip spectrogram puts low frequencies at the top, as in compare2 (off by default: high frequencies at the top).
 - Permanent status bar at the bottom: messages (or a shortcut hint), the decoding mode and the search activity.
@@ -101,6 +102,9 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `zoom` | Each column is 10 ms * 2^-zoom | `0` |
 | `brightness` | Average spectrogram brightness | `32.0` |
 | `envelope` | Level meter: `off`, `rms` or `peak` | `rms` |
+| `normalize` | Level meter normalisation: `off`, `peak` or `lufs` (upfront decoding only) | `off` |
+| `normalize_peak_db` | Peak target in dB (-20 to 0) | `0.0` |
+| `normalize_lufs` | Loudness target in LUFS (-40 to -5) | `-23.0` |
 | `color_scheme` | Comparison colours: `hdaudio-tools` or `pitchcompare` | `hdaudio-tools` |
 | `log_frequency` | Logarithmic frequency axis | `false` |
 | `upfront_rate` | Sample rate of the upfront mixdown: `16000`, `32000` or `48000` | `16000` |

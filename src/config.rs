@@ -117,6 +117,16 @@ impl Envelope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Normalize {
+    Off,
+    /// Bring each track's peak to `normalize_peak_db`.
+    Peak,
+    /// Bring each track's integrated loudness to `normalize_lufs`.
+    Lufs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ColorScheme {
     /// Track 1 red, track 2 green, yellow where they match (as in hdaudio-tools).
@@ -145,6 +155,12 @@ pub struct Config {
     /// Average spectrogram brightness (compare2 default: 32).
     pub brightness: f32,
     pub envelope: Envelope,
+    /// Scale each track's level meter to the same peak or loudness (upfront decoding only).
+    pub normalize: Normalize,
+    /// Peak target in dB, -20..=0.
+    pub normalize_peak_db: f32,
+    /// Loudness target in LUFS, -40..=-5.
+    pub normalize_lufs: f32,
     /// Colours of the two tracks in the comparison: `hdaudio-tools` or `pitchcompare`.
     pub color_scheme: ColorScheme,
     pub log_frequency: bool,
@@ -189,6 +205,9 @@ impl Default for Config {
             zoom: 0,
             brightness: 32.0,
             envelope: Envelope::Rms,
+            normalize: Normalize::Off,
+            normalize_peak_db: 0.0,
+            normalize_lufs: -23.0,
             color_scheme: ColorScheme::HdaudioTools,
             log_frequency: false,
             max_frequency: 8000,
@@ -229,6 +248,8 @@ impl Config {
                     c.ui_scale = ((c.ui_scale + 5) / 10 * 10).clamp(80, 150);
                     c.freq_zoom = c.freq_zoom.clamp(0, 10);
                     c.freq_scroll = if c.freq_scroll.is_finite() { c.freq_scroll.clamp(0.0, 1.0) } else { 0.0 };
+                    c.normalize_peak_db = if c.normalize_peak_db.is_finite() { c.normalize_peak_db.clamp(-20.0, 0.0) } else { 0.0 };
+                    c.normalize_lufs = if c.normalize_lufs.is_finite() { c.normalize_lufs.clamp(-40.0, -5.0) } else { -23.0 };
                     c
                 })
                 .unwrap_or_else(|e| {

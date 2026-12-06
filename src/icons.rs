@@ -6,6 +6,7 @@ use crate::config::FontChoice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+pub const VOLUME_2: &str = "\u{e1ab}";
 pub const FOLDER_OPEN: &str = "\u{e247}";
 pub const FILE_MUSIC: &str = "\u{e55e}";
 pub const AUDIO_WAVEFORM: &str = "\u{e55b}";

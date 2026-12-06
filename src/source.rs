@@ -2,13 +2,14 @@
 //! the temp folder) or small pieces decoded on demand with ffmpeg.
 
 use crate::ffmpeg::{self, AudioStream, Tools};
+use crate::loudness::LoudnessMeter;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
@@ -28,6 +29,14 @@ pub trait SampleSource: Send + Sync {
     fn cancel_queued(&self) {}
     /// Short description for the status line.
     fn kind(&self) -> String;
+    /// Peak as a fraction of full scale, once known (upfront decoding only).
+    fn peak(&self) -> Option<f32> {
+        None
+    }
+    /// Integrated loudness in LUFS, once measured (upfront decoding only).
+    fn lufs(&self) -> Option<f32> {
+        None
+    }
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -71,10 +80,63 @@ pub struct PcmSource {
     pub progress: Arc<Progress>,
     version: AtomicU64,
     signal: (Mutex<()>, Condvar),
+    /// Largest absolute sample seen so far, 0..=32768.
+    peak: AtomicU32,
+    peak_known: AtomicBool,
+    /// Measures the loudness while samples arrive; `None` when it is already known from the cache.
+    meter: Mutex<Option<LoudnessMeter>>,
+    lufs: Mutex<Option<f32>>,
+}
+
+/// Largest absolute value of `samples` (-32768 counts as 32768).
+fn chunk_peak(samples: &[i16]) -> u32 {
+    samples.iter().map(|s| s.unsigned_abs() as u32).max().unwrap_or(0)
+}
+
+/// Parses the content of a `.peak` file: `peak=N` (0..=32768) and `lufs=X` lines. Unknown keys are ignored.
+fn parse_peak_file(text: &str) -> (Option<u32>, Option<f32>) {
+    let valid_peak = |t: &str| t.trim().parse::<u32>().ok().filter(|p| *p <= 32768);
+    let (mut peak, mut lufs) = (None, None);
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("peak", v)) => peak = valid_peak(v),
+            Some(("lufs", v)) => lufs = v.trim().parse::<f32>().ok().filter(|l| l.is_finite()),
+            _ => {}
+        }
+    }
+    (peak, lufs)
+}
+
+fn format_peak_file(peak: u32, lufs: Option<f32>) -> String {
+    let mut text = format!("peak={peak}\n");
+    if let Some(l) = lufs {
+        text.push_str(&format!("lufs={l:.2}\n"));
+    }
+    text
+}
+
+fn peak_file(cache: &Path) -> PathBuf {
+    cache.with_extension("peak")
 }
 
 impl PcmSource {
+    fn write_peak(&self, cache: &Path) {
+        let text = format_peak_file(self.peak.load(Ordering::Relaxed), *self.lufs.lock().unwrap());
+        let _ = std::fs::write(peak_file(cache), text);
+    }
+
+    /// Stores the measured loudness; call once all samples have been pushed.
+    fn finish_loudness(&self) {
+        if let Some(meter) = self.meter.lock().unwrap().take() {
+            *self.lufs.lock().unwrap() = meter.integrated();
+        }
+    }
+
     fn push(&self, samples: &[i16]) {
+        self.peak.fetch_max(chunk_peak(samples), Ordering::Relaxed);
+        if let Some(m) = self.meter.lock().unwrap().as_mut() {
+            m.push(samples);
+        }
         self.data.write().unwrap().extend_from_slice(samples);
         self.progress.done.fetch_add(samples.len() as u64, Ordering::Relaxed);
         self.version.fetch_add(1, Ordering::Release);
@@ -133,6 +195,12 @@ impl SampleSource for PcmSource {
     fn kind(&self) -> String {
         format!("{} kHz mono", self.rate / 1000)
     }
+    fn peak(&self) -> Option<f32> {
+        self.peak_known.load(Ordering::Acquire).then(|| self.peak.load(Ordering::Relaxed) as f32 / 32768.0)
+    }
+    fn lufs(&self) -> Option<f32> {
+        if self.peak_known.load(Ordering::Acquire) { *self.lufs.lock().unwrap() } else { None }
+    }
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -182,7 +250,20 @@ pub fn start_upfront(tools: &Tools, path: &Path, stream: &AudioStream, rate: u32
         }),
         version: AtomicU64::new(0),
         signal: (Mutex::new(()), Condvar::new()),
+        peak: AtomicU32::new(0),
+        peak_known: AtomicBool::new(false),
+        meter: Mutex::new(Some(LoudnessMeter::new(rate))),
+        lufs: Mutex::new(None),
     });
+    if cached_len.is_some() {
+        let text = std::fs::read_to_string(peak_file(&cache)).unwrap_or_default();
+        if let (Some(p), Some(l)) = parse_peak_file(&text) {
+            source.peak.store(p, Ordering::Relaxed);
+            *source.lufs.lock().unwrap() = Some(l);
+            *source.meter.lock().unwrap() = None;
+            source.peak_known.store(true, Ordering::Release);
+        }
+    }
     let src = source.clone();
     let ctx = ctx.clone();
     let tools = tools.clone();
@@ -213,6 +294,11 @@ fn load_cache(src: &PcmSource, cache: &Path, ctx: &egui::Context) -> Result<(), 
         }
         let n = file.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
+            if !src.peak_known.load(Ordering::Acquire) {
+                src.finish_loudness();
+                src.peak_known.store(true, Ordering::Release);
+                src.write_peak(cache);
+            }
             return Ok(());
         }
         le_to_i16(&buf[..n & !1], &mut samples);
@@ -294,12 +380,17 @@ fn decode_upfront(
     match out_file.map(|f| f.into_inner()) {
         Some(Ok(file)) if status.success() => {
             drop(file);
-            let _ = std::fs::rename(&partial, cache);
+            if std::fs::rename(&partial, cache).is_ok() {
+                src.finish_loudness();
+                src.write_peak(cache);
+            }
         }
         _ => {
             let _ = std::fs::remove_file(&partial);
         }
     }
+    src.finish_loudness();
+    src.peak_known.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -531,5 +622,31 @@ fn decode_chunk(shared: &OdShared, k: i64) -> (Vec<f32>, usize, Option<String>) 
             (data, got, err)
         }
         Err(e) => (data, CHUNK as usize, Some(format!("cannot run ffmpeg: {e}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_peak_uses_unsigned_abs() {
+        assert_eq!(chunk_peak(&[]), 0);
+        assert_eq!(chunk_peak(&[i16::MIN]), 32768);
+        assert_eq!(chunk_peak(&[-5, 3]), 5);
+        assert_eq!(chunk_peak(&[-5, 7, 3]), 7);
+    }
+
+    #[test]
+    fn chunk_peak_file_text() {
+        assert_eq!(parse_peak_file("peak=28127\nlufs=-23.41\n"), (Some(28127), Some(-23.41)));
+        assert_eq!(parse_peak_file("peak=32768\n"), (Some(32768), None));
+        assert_eq!(parse_peak_file("lufs=-20.5\nother=1\npeak=5"), (Some(5), Some(-20.5)));
+        assert_eq!(parse_peak_file("peak=32769\n"), (None, None));
+        assert_eq!(parse_peak_file("lufs=abc"), (None, None));
+        assert_eq!(parse_peak_file("abc"), (None, None));
+        assert_eq!(format_peak_file(28127, Some(-23.4149)), "peak=28127\nlufs=-23.41\n");
+        assert_eq!(format_peak_file(7, None), "peak=7\n");
+        assert_eq!(peak_file(Path::new("/x/a-1.s16")), Path::new("/x/a-1.peak"));
     }
 }

@@ -5,6 +5,7 @@ mod config;
 mod ffmpeg;
 mod fps;
 mod icons;
+mod loudness;
 mod render;
 mod search;
 mod source;

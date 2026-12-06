@@ -30,6 +30,8 @@ pub struct View {
     pub window_ms: f32,
     pub brightness: f32,
     pub envelope: Envelope,
+    /// Gain in dB added to each track's level meter (peak normalisation).
+    pub gain_db: [f32; 2],
     /// Colours of the two tracks.
     pub scheme: ColorScheme,
     /// Light theme: white background, tinted colours.
@@ -325,16 +327,20 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
     let brightness = view.brightness;
     let light = view.light;
     let env_rows = req.env_rows;
-    let env_level = |slot: &Slot| -> f32 {
+    let env_level = |slot: &Slot, gain_db: f32| -> f32 {
         let Slot::Ready(col) = slot else { return 0.0 };
         let db = match view.envelope {
             Envelope::Rms => col.rms_db,
             Envelope::Peak => col.peak_db,
             Envelope::Off => return 0.0,
         };
+        let db = db + gain_db;
         ((db + ENV_RANGE_DB) / ENV_RANGE_DB).clamp(0.0, 1.0) * env_rows as f32
     };
-    let levels: [Vec<f32>; 2] = [slots[0].iter().map(env_level).collect(), slots[1].iter().map(env_level).collect()];
+    let levels: [Vec<f32>; 2] = [
+        slots[0].iter().map(|s| env_level(s, view.gain_db[0])).collect(),
+        slots[1].iter().map(|s| env_level(s, view.gain_db[1])).collect(),
+    ];
 
     let spec_first = !view.meter_on_top;
     pixels.par_chunks_mut(cols).enumerate().for_each(|(y, line)| {
@@ -424,6 +430,7 @@ mod tests {
             window_ms: 43.0,
             brightness: 32.0,
             envelope: Envelope::Rms,
+            gain_db: [0.0; 2],
             scheme: ColorScheme::HdaudioTools,
             light: false,
             low_at_top: true,
@@ -474,6 +481,7 @@ mod tests {
                 window_ms: 43.0,
                 brightness: 32.0,
                 envelope: Envelope::Rms,
+            gain_db: [0.0; 2],
                 scheme: ColorScheme::HdaudioTools,
                 light: false,
                 low_at_top: true,
