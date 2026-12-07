@@ -1,3 +1,6 @@
+# pitchcompare 0.6.1 - 2026.12.07.:
+- macOS: the Dock shows the pitchcompare icon again while the program runs, in all icon styles (0.5.0 and 0.6.0 showed the egui logo)
+
 # pitchcompare 0.6.0 - 2026.12.06.:
 - code: the user interface code is split into smaller files (no visible change)
 - View -> Normalize tracks: Off, Peak (slider, -20 to 0 dB) or LUFS (slider, -40 to -5 LUFS); the level meters of both tracks are scaled to the same peak or integrated loudness (upfront decoding only, greyed out on demand); peak and loudness (ITU-R BS.1770, measured on the mono mixdown) come from the upfront decode and are cached in a `.peak` file next to the mixdown

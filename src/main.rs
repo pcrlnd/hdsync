@@ -18,7 +18,6 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     let cfg = config::Config::load();
-    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("pitchcompare {}", app::VERSION))
         .with_app_id("pitchcompare")
@@ -26,11 +25,16 @@ fn main() -> eframe::Result {
         .with_min_inner_size([640.0, 400.0])
         .with_drag_and_drop(true);
     // On macOS the icon comes from the app bundle (Assets.car / AppIcon.icns).
-    // Setting it here would replace the adaptive light/dark/clear/tinted icon
-    // in the Dock with this fixed PNG.
+    // Setting a PNG would replace the adaptive light/dark/clear/tinted Dock
+    // icon with a fixed picture, and setting no icon makes eframe use the egui
+    // logo, so an empty icon is set, which leaves the bundle's icon alone.
     #[cfg(not(target_os = "macos"))]
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")) {
         viewport = viewport.with_icon(icon);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport.with_icon(egui::IconData::default());
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
