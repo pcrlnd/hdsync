@@ -1,3 +1,11 @@
+# pitchcompare 0.7.0 - 2026.12.08.:
+- View -> Comparison colors: new `hdaudio-tools improved` colors: red and green with a darker yellow (`#f2cc00`) where the tracks match; `hdaudio-tools` keeps the original yellow and stays the default
+- View -> Comparison colors -> Custom...: choose your own colors for the original, the overlap and the second track, each with a color wheel and a brightness slider; the comparison changes while you edit, and the colors are kept when you switch to other colors or restart the program
+- View -> Comparison colors: the color samples also show the overlap color, between the colors of the original and the second track
+- the program icon has the same darker yellow, and its small sizes are sharper on Windows
+- macOS: the light icon has a dark position line (the white one was hard to see)
+- GitHub Actions: the CI workflow is now called Build, and Build macOS icon also exports pictures of all icon styles
+
 # pitchcompare 0.6.1 - 2026.12.07.:
 - macOS: the Dock shows the pitchcompare icon again while the program runs, in all icon styles (0.5.0 and 0.6.0 showed the egui logo)
 

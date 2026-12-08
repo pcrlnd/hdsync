@@ -546,7 +546,7 @@ impl PitchApp {
         let mut y = area.top() + 8.0;
         for (i, track) in self.tracks.iter().enumerate() {
             let Some(track) = track else { continue };
-            let (c1, c2) = self.cfg.color_scheme.track_colors(light);
+            let [c1, _, c2] = self.sample_colors(self.cfg.color_scheme, light);
             let color = if i == 0 { c1 } else { c2 };
             let label = format!("{}   {}   {}", track.name, track.stream.describe(), track.source.kind());
             let galley = painter.layout_no_wrap(label, small.clone(), label_text);

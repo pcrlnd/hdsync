@@ -1,4 +1,4 @@
-use crate::config::{Config, DecodeMode, FontChoice, Normalize, Theme};
+use crate::config::{ColorScheme, Config, DecodeMode, FontChoice, Normalize, Theme};
 use crate::ffmpeg::{self, AudioStream, Tools};
 use crate::icons;
 use crate::render::{self, Renderer, View};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod canvas;
 mod changelog;
+mod colors;
 mod input;
 mod menus;
 mod windows;
@@ -121,6 +122,10 @@ pub struct PitchApp {
     picker: Option<StreamPicker>,
     show_shortcuts: bool,
     show_about: bool,
+    /// Custom colours window; only shown while the Custom scheme is selected.
+    show_custom_colors: bool,
+    /// Hue, saturation and value (0..1) of the three custom colours, kept so hue survives value 0 or saturation 0.
+    custom_hsv: [[f32; 3]; 3],
     show_changelog: bool,
     changelog: ChangelogState,
     show_update: bool,
@@ -206,6 +211,8 @@ impl PitchApp {
             picker: None,
             show_shortcuts: false,
             show_about: false,
+            show_custom_colors: false,
+            custom_hsv: [[0.0; 3]; 3],
             show_changelog: false,
             changelog: ChangelogState::Idle,
             show_update: false,
@@ -291,6 +298,16 @@ impl PitchApp {
         self.tracks[0].as_ref().or(self.tracks[1].as_ref()).and_then(Track::duration)
     }
 
+    /// The custom scheme's colours: original, overlap, second track.
+    fn custom_colors(&self) -> [egui::Color32; 3] {
+        [self.cfg.custom_original, self.cfg.custom_overlap, self.cfg.custom_second].map(|c| egui::Color32::from_rgb(c.0[0], c.0[1], c.0[2]))
+    }
+
+    /// [original, overlap, second] colours of `scheme` for labels and menu samples.
+    fn sample_colors(&self, scheme: ColorScheme, light: bool) -> [egui::Color32; 3] {
+        scheme.sample_colors(light, self.custom_colors())
+    }
+
     fn view(&self) -> View {
         let (u_lo, u_hi) = freq_window(self.cfg.freq_zoom, self.cfg.freq_scroll);
         let upfront = self.cfg.decode_mode == DecodeMode::Upfront;
@@ -318,6 +335,7 @@ impl PitchApp {
             envelope: self.cfg.envelope,
             gain_db,
             scheme: self.cfg.color_scheme,
+            custom: self.custom_colors(),
             light: !self.ctx.global_style().visuals.dark_mode,
             low_at_top: self.cfg.low_frequencies_at_top,
             meter_down: self.cfg.meter_grows_down,

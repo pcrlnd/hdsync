@@ -1,6 +1,7 @@
 # Run this after changing assets/AppIcon.icon.
 # It commits assets/macos/Assets.car (macOS 26: light, dark, clear and tinted)
-# and AppIcon.icns (older macOS), which ci.yaml copies into the app.
+# and AppIcon.icns (older macOS), which build.yaml copies into the app.
+# It also exports PNG previews of every icon style as an artifact (pitchcompare-macos-icon-previews).
 name: Build macOS icon
 on:
   workflow_dispatch:
@@ -55,3 +56,26 @@ jobs:
         with:
           name: pitchcompare-macos-icon
           path: build/icon
+
+      - name: Export previews
+        continue-on-error: true
+        run: |
+          ictool="$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
+          "$ictool" --version || true
+          "$ictool" --help || true
+          mkdir -p build/icon-previews
+          failed=0
+          for style in Default Dark ClearLight ClearDark TintedLight TintedDark; do
+            out="build/icon-previews/$style.png"
+            "$ictool" assets/AppIcon.icon --export-image --output-file "$out" \
+              --platform macOS --rendition "$style" --width 1024 --height 1024 --scale 1 || true
+            [ -s "$out" ] || { echo "::warning::No preview for $style"; failed=1; }
+          done
+          ls -la build/icon-previews
+          exit $failed
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pitchcompare-macos-icon-previews
+          path: build/icon-previews
+          if-no-files-found: warn

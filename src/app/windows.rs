@@ -10,6 +10,8 @@ use std::sync::atomic::Ordering;
 
 impl PitchApp {
     pub(super) fn windows(&mut self, ctx: &egui::Context) {
+        self.custom_colors_window(ctx);
+
         if let Some(picker) = &mut self.picker {
             let mut open = true;
             let mut chosen = None;

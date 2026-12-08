@@ -14,7 +14,7 @@ const STAGING_DIR: &str = ".pitchcompare-update";
 const OLD_BUNDLE: &str = ".pitchcompare-old.app";
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
 
-// Release asset names. They must match the assets uploaded by .github/workflows/ci.yaml.
+// Release asset names. They must match the assets uploaded by .github/workflows/build.yaml.
 const ASSET_WINDOWS: &str = "pitchcompare.exe";
 const ASSET_LINUX: &str = "pitchcompare-linux-x86_64.tar.gz";
 const ASSET_MACOS: &str = "pitchcompare-macos-universal.zip";

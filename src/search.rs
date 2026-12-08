@@ -118,6 +118,7 @@ mod tests {
             envelope: Envelope::Rms,
             gain_db: [0.0; 2],
             scheme: ColorScheme::HdaudioTools,
+            custom: [eframe::egui::Color32::BLACK; 3],
             light: false,
             low_at_top: true,
             meter_down: false,

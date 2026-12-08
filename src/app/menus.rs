@@ -29,9 +29,37 @@ pub(super) fn rich_after(text: &str, glyph: &str, color: Color32, ui: &egui::Ui)
 }
 
 impl PitchApp {
+    /// Contents of the View > Comparison colors submenu.
+    pub(super) fn color_scheme_menu(&mut self, ui: &mut egui::Ui) {
+        let light = !ui.visuals().dark_mode;
+        for (scheme, text) in [
+            (ColorScheme::HdaudioTools, "hdaudio-tools: red / green, yellow where equal"),
+            (ColorScheme::HdaudioToolsImproved, "hdaudio-tools improved: red / green, darker yellow where equal"),
+            (ColorScheme::Pitchcompare, "pitchcompare: orange / blue, neutral where equal"),
+            (ColorScheme::Custom, "Custom..."),
+        ] {
+            // Samples: original, overlap, second track.
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let mut job = LayoutJob::default();
+            for c in self.sample_colors(scheme, light) {
+                job.append("\u{25A0}", 0.0, egui::TextFormat::simple(font.clone(), c));
+            }
+            job.append(&format!("  {text}"), 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
+            if scheme == ColorScheme::Custom {
+                if ui.radio(self.cfg.color_scheme == scheme, job).clicked() {
+                    self.cfg.color_scheme = scheme;
+                    self.show_custom_colors = true;
+                    ui.close();
+                }
+            } else {
+                ui.radio_value(&mut self.cfg.color_scheme, scheme, job);
+            }
+        }
+    }
+
     pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let (tc1, tc2) = self.cfg.color_scheme.track_colors(!ui.visuals().dark_mode);
+        let [tc1, _, tc2] = self.sample_colors(self.cfg.color_scheme, !ui.visuals().dark_mode);
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button((icon(icons::FOLDER_OPEN, icons::AMBER), "File"), |ui| {
                 if ui.button(rich(icons::FILE_MUSIC, tc1, "Open original...    Ctrl+O", ui)).clicked() {
@@ -66,21 +94,7 @@ impl PitchApp {
                     ui.radio_value(&mut self.cfg.theme, Theme::Dark, rich(icons::MOON, icons::INDIGO, "Dark", ui));
                     ui.radio_value(&mut self.cfg.theme, Theme::Light, rich(icons::SUN, icons::AMBER, "Light", ui));
                 });
-                ui.menu_button(rich(icons::PALETTE, icons::PINK, "Comparison colors", ui), |ui| {
-                    let light = !ui.visuals().dark_mode;
-                    for (scheme, text) in [
-                        (ColorScheme::HdaudioTools, "hdaudio-tools: red / green, yellow where equal"),
-                        (ColorScheme::Pitchcompare, "pitchcompare: orange / blue, neutral where equal"),
-                    ] {
-                        let (c1, c2) = scheme.track_colors(light);
-                        let font = egui::TextStyle::Button.resolve(ui.style());
-                        let mut job = LayoutJob::default();
-                        job.append("\u{25A0}", 0.0, egui::TextFormat::simple(font.clone(), c1));
-                        job.append("\u{25A0}", 0.0, egui::TextFormat::simple(font.clone(), c2));
-                        job.append(&format!("  {text}"), 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
-                        ui.radio_value(&mut self.cfg.color_scheme, scheme, job);
-                    }
-                });
+                ui.menu_button(rich(icons::PALETTE, icons::PINK, "Comparison colors", ui), |ui| self.color_scheme_menu(ui));
                 ui.menu_button(rich(icons::ZOOM_IN, icons::SKY, "Scaling", ui), |ui| {
                     for pct in (80..=150).step_by(10) {
                         ui.radio_value(&mut self.cfg.ui_scale, pct, format!("{pct}%"));
@@ -390,7 +404,7 @@ impl PitchApp {
                         ui.label(RichText::new(format!("pitchcompare {VERSION}")).size(22.0).strong());
                         ui.label(RichText::new("Compare the pitch and speed of two audio tracks").weak());
                         ui.add_space(18.0);
-                        let (tc1, tc2) = self.cfg.color_scheme.track_colors(!ui.visuals().dark_mode);
+                        let [tc1, _, tc2] = self.sample_colors(self.cfg.color_scheme, !ui.visuals().dark_mode);
                         let bw = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
                         ui.horizontal(|ui| {
                             if ui.add_sized([bw, 34.0], egui::Button::new(rich(icons::FILE_MUSIC, tc1, "Open original", ui))).clicked() {

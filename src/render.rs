@@ -34,6 +34,8 @@ pub struct View {
     pub gain_db: [f32; 2],
     /// Colours of the two tracks.
     pub scheme: ColorScheme,
+    /// Colours of the custom scheme: original, overlap, second track.
+    pub custom: [Color32; 3],
     /// Light theme: white background, tinted colours.
     pub light: bool,
     /// Low frequencies at the top of the spectrogram part.
@@ -209,7 +211,10 @@ enum Slot {
 }
 
 const RED_L: Color32 = Color32::from_rgb(255, 0, 0);
-const YELLOW_L: Color32 = Color32::from_rgb(255, 255, 0);
+/// Colour of the hdaudio-tools scheme where both tracks match, both themes (also the level meter's overlap).
+const HT_BOTH: Color32 = Color32::from_rgb(255, 255, 0);
+/// Same for the hdaudio-tools improved scheme (a darker yellow).
+const HT_IMPROVED_BOTH: Color32 = Color32::from_rgb(242, 204, 0);
 const GREEN_L: Color32 = Color32::from_rgb(0, 255, 0);
 
 /// Track 1 colour of the pitchcompare scheme (orange).
@@ -218,11 +223,15 @@ const PC_C1: Color32 = Color32::from_rgb(255, 140, 0);
 const PC_C2: Color32 = Color32::from_rgb(0, 115, 255);
 
 impl ColorScheme {
-    /// Colours identifying track 1 and track 2 (label squares, menu samples) in this scheme.
-    pub fn track_colors(&self, _light: bool) -> (Color32, Color32) {
+    /// Colours of this scheme for labels and menu samples: [original, overlap, second track].
+    /// `custom` is used by the Custom scheme.
+    pub fn sample_colors(&self, light: bool, custom: [Color32; 3]) -> [Color32; 3] {
+        use crate::icons::{TRACK1, TRACK2};
         match self {
-            ColorScheme::HdaudioTools => (crate::icons::TRACK1, crate::icons::TRACK2),
-            ColorScheme::Pitchcompare => (PC_C1, PC_C2),
+            ColorScheme::HdaudioTools => [TRACK1, HT_BOTH, TRACK2],
+            ColorScheme::HdaudioToolsImproved => [TRACK1, HT_IMPROVED_BOTH, TRACK2],
+            ColorScheme::Pitchcompare => [PC_C1, if light { PC_BOTH_LIGHT } else { PC_BOTH_DARK }, PC_C2],
+            ColorScheme::Custom => custom,
         }
     }
 }
@@ -235,11 +244,17 @@ const DARK_PENDING: Color32 = Color32::from_rgb(20, 20, 46);
 const DARK_ENV_BG: Color32 = DARK_BG;
 
 /// Dark theme spectrogram pixel: (v1, v2, 0) over the dark background, which shows through where silent.
-fn dark_pixel(v1: u8, v2: u8, pending: bool) -> Color32 {
+/// The part both tracks share, min(v1, v2), is drawn in `both` (pure yellow gives plain (v1, v2, 0)).
+fn dark_pixel(v1: u8, v2: u8, pending: bool, both: Color32) -> Color32 {
     let bg = if pending { DARK_PENDING } else { DARK_BG };
     let k = 1.0 - v1.max(v2) as f32 / 255.0;
-    let ch = |c: u8, b: u8| (c as f32 + b as f32 * k).round().clamp(0.0, 255.0) as u8;
-    Color32::from_rgb(ch(v1, bg.r()), ch(v2, bg.g()), ch(0, bg.b()))
+    let m = v1.min(v2) as f32;
+    let ch = |only: f32, both: u8, b: u8| (only + m * both as f32 / 255.0 + b as f32 * k).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(
+        ch(v1 as f32 - m, both.r(), bg.r()),
+        ch(v2 as f32 - m, both.g(), bg.g()),
+        ch(0.0, both.b(), bg.b()),
+    )
 }
 
 /// Colour of the pitchcompare scheme where both tracks match, dark theme (also the level meter's overlap).
@@ -247,13 +262,15 @@ const PC_BOTH_DARK: Color32 = Color32::from_rgb(215, 215, 215);
 /// Colour of the pitchcompare scheme where both tracks match, light theme (also the level meter's overlap).
 const PC_BOTH_LIGHT: Color32 = Color32::from_rgb(45, 45, 45);
 
-/// Pitchcompare scheme pixel: palette C1 -> both -> C2 by v2/(v1+v2), blended from the background by max(v1, v2).
-fn pc_pixel(v1: u8, v2: u8, bg: Color32, both: Color32) -> Color32 {
+/// Palette scheme pixel (pitchcompare, custom): `pal` = [original, overlap, second], original -> overlap -> second
+/// by v2/(v1+v2), blended from the background by max(v1, v2).
+fn pc_pixel(v1: u8, v2: u8, bg: Color32, pal: [Color32; 3]) -> Color32 {
+    let [c1, both, c2] = pal;
     if v1 == 0 && v2 == 0 {
         return bg;
     }
     let t = v2 as f32 / (v1 as f32 + v2 as f32);
-    let (from, to, f) = if t < 0.5 { (PC_C1, both, t * 2.0) } else { (both, PC_C2, (t - 0.5) * 2.0) };
+    let (from, to, f) = if t < 0.5 { (c1, both, t * 2.0) } else { (both, c2, (t - 0.5) * 2.0) };
     let a = v1.max(v2) as f32 / 255.0;
     let ch = |p: u8, q: u8, b: u8| {
         let pal = p as f32 + (q as f32 - p as f32) * f;
@@ -262,25 +279,14 @@ fn pc_pixel(v1: u8, v2: u8, bg: Color32, both: Color32) -> Color32 {
     Color32::from_rgb(ch(from.r(), to.r(), bg.r()), ch(from.g(), to.g(), bg.g()), ch(from.b(), to.b(), bg.b()))
 }
 
-/// Dark theme pixel of the pitchcompare scheme.
-fn dark_pixel_pc(v1: u8, v2: u8, pending: bool) -> Color32 {
-    pc_pixel(v1, v2, if pending { DARK_PENDING } else { DARK_BG }, PC_BOTH_DARK)
-}
-
-/// Light theme pixel of the pitchcompare scheme.
-fn light_pixel_pc(v1: u8, v2: u8, pending: bool) -> Color32 {
-    let bg = if pending { Color32::from_rgb(232, 236, 250) } else { Color32::WHITE };
-    pc_pixel(v1, v2, bg, PC_BOTH_LIGHT)
-}
-
-/// Light theme spectrogram pixel from the two track values.
-fn light_pixel(v1: u8, v2: u8, pending: bool) -> Color32 {
+/// Light theme spectrogram pixel from the two track values (hdaudio-tools schemes; `both` is the overlap colour).
+fn light_pixel(v1: u8, v2: u8, pending: bool, both: Color32) -> Color32 {
     let m = v1.max(v2);
     if m == 0 {
         return if pending { Color32::from_rgb(232, 236, 250) } else { Color32::WHITE };
     }
     let t = v2 as f32 / (v1 as f32 + v2 as f32);
-    let (from, to, f) = if t < 0.5 { (RED_L, YELLOW_L, t * 2.0) } else { (YELLOW_L, GREEN_L, (t - 0.5) * 2.0) };
+    let (from, to, f) = if t < 0.5 { (RED_L, both, t * 2.0) } else { (both, GREEN_L, (t - 0.5) * 2.0) };
     let mix = |a: u8, b: u8| a as f32 + (b as f32 - a as f32) * f;
     let a = m as f32 / 255.0;
     let ch = |a_: u8, b_: u8| (255.0 - a * (255.0 - mix(a_, b_))).round().clamp(0.0, 255.0) as u8;
@@ -342,6 +348,34 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
         slots[1].iter().map(|s| env_level(s, view.gain_db[1])).collect(),
     ];
 
+    // Overlap colour of the hdaudio-tools schemes and palette of the pitchcompare / custom schemes.
+    let ht_both = if view.scheme == ColorScheme::HdaudioToolsImproved { HT_IMPROVED_BOTH } else { HT_BOTH };
+    let palette = match view.scheme {
+        ColorScheme::Pitchcompare => Some(view.scheme.sample_colors(light, view.custom)),
+        ColorScheme::Custom => Some(view.custom),
+        _ => None,
+    };
+    let spec_bg = |pending: bool| match (light, pending) {
+        (true, true) => Color32::from_rgb(232, 236, 250),
+        (true, false) => Color32::WHITE,
+        (false, true) => DARK_PENDING,
+        (false, false) => DARK_BG,
+    };
+    // Level meter: [original, second, overlap] and background, the same for every pixel.
+    let (meter, meter_bg) = {
+        let dim = |c: Color32| if light { c } else { scale_215(c) };
+        let bg = if light { Color32::from_rgb(246, 246, 249) } else { DARK_ENV_BG };
+        let [c1, both, c2] = match view.scheme {
+            ColorScheme::HdaudioTools | ColorScheme::HdaudioToolsImproved => {
+                let both = if !light && view.scheme == ColorScheme::HdaudioTools { scale_215(HT_BOTH) } else { ht_both };
+                [dim(RED_L), both, dim(GREEN_L)]
+            }
+            ColorScheme::Pitchcompare => [dim(PC_C1), if light { PC_BOTH_LIGHT } else { PC_BOTH_DARK }, dim(PC_C2)],
+            ColorScheme::Custom => view.custom,
+        };
+        ([c1, c2, both], bg)
+    };
+
     let spec_first = !view.meter_on_top;
     pixels.par_chunks_mut(cols).enumerate().for_each(|(y, line)| {
         let in_spec = if spec_first { y < req.spec_rows } else { y >= env_rows };
@@ -361,11 +395,10 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
                 };
                 let r = value(&slots[0][c], m0);
                 let g = value(&slots[1][c], m1);
-                *px = match (view.scheme, light) {
-                    (ColorScheme::HdaudioTools, true) => light_pixel(r, g, pending),
-                    (ColorScheme::HdaudioTools, false) => dark_pixel(r, g, pending),
-                    (ColorScheme::Pitchcompare, true) => light_pixel_pc(r, g, pending),
-                    (ColorScheme::Pitchcompare, false) => dark_pixel_pc(r, g, pending),
+                *px = match palette {
+                    Some(pal) => pc_pixel(r, g, spec_bg(pending), pal),
+                    None if light => light_pixel(r, g, pending, ht_both),
+                    None => dark_pixel(r, g, pending, ht_both),
                 };
             }
         } else {
@@ -373,30 +406,11 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
             // Distance of this row from the edge the bars grow from.
             let dist = if view.meter_down { (ey + 1) as f32 } else { (env_rows - ey) as f32 };
             for (c, px) in line.iter_mut().enumerate() {
-                let r = if levels[0][c] >= dist { 215 } else { 0 };
-                let g = if levels[1][c] >= dist { 215 } else { 0 };
-                *px = if view.scheme == ColorScheme::Pitchcompare {
-                    match (r != 0, g != 0, light) {
-                        (false, false, true) => Color32::from_rgb(246, 246, 249),
-                        (false, false, false) => DARK_ENV_BG,
-                        (true, false, true) => PC_C1,
-                        (false, true, true) => PC_C2,
-                        (true, true, true) => PC_BOTH_LIGHT,
-                        (true, false, false) => scale_215(PC_C1),
-                        (false, true, false) => scale_215(PC_C2),
-                        (true, true, false) => PC_BOTH_DARK,
-                    }
-                } else if light {
-                    match (r != 0, g != 0) {
-                        (false, false) => Color32::from_rgb(246, 246, 249),
-                        (true, false) => RED_L,
-                        (false, true) => GREEN_L,
-                        (true, true) => YELLOW_L,
-                    }
-                } else if r == 0 && g == 0 {
-                    DARK_ENV_BG
-                } else {
-                    Color32::from_rgb(r, g, 0)
+                *px = match (levels[0][c] >= dist, levels[1][c] >= dist) {
+                    (false, false) => meter_bg,
+                    (true, false) => meter[0],
+                    (false, true) => meter[1],
+                    (true, true) => meter[2],
                 };
             }
         }
@@ -413,6 +427,35 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// The dark hdaudio-tools pixel formula before the overlap colour became a parameter.
+    fn old_dark_pixel(v1: u8, v2: u8, pending: bool) -> Color32 {
+        let bg = if pending { DARK_PENDING } else { DARK_BG };
+        let k = 1.0 - v1.max(v2) as f32 / 255.0;
+        let ch = |c: u8, b: u8| (c as f32 + b as f32 * k).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(ch(v1, bg.r()), ch(v2, bg.g()), ch(0, bg.b()))
+    }
+
+    #[test]
+    fn hdaudio_tools_pixels_unchanged() {
+        for pending in [false, true] {
+            for v1 in 0..=255u8 {
+                for v2 in 0..=255u8 {
+                    assert_eq!(dark_pixel(v1, v2, pending, HT_BOTH), old_dark_pixel(v1, v2, pending), "{v1} {v2} {pending}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_colours() {
+        assert_eq!(dark_pixel(255, 255, false, HT_BOTH), Color32::from_rgb(255, 255, 0));
+        assert_eq!(light_pixel(255, 255, false, HT_BOTH), Color32::from_rgb(255, 255, 0));
+        assert_eq!(dark_pixel(255, 255, false, HT_IMPROVED_BOTH), HT_IMPROVED_BOTH);
+        assert_eq!(light_pixel(255, 255, false, HT_IMPROVED_BOTH), HT_IMPROVED_BOTH);
+        assert_eq!(dark_pixel(255, 0, false, HT_IMPROVED_BOTH), Color32::from_rgb(255, 0, 0));
+        assert_eq!(dark_pixel(0, 255, false, HT_IMPROVED_BOTH), Color32::from_rgb(0, 255, 0));
+    }
 
     #[test]
     #[ignore]
@@ -432,6 +475,7 @@ mod tests {
             envelope: Envelope::Rms,
             gain_db: [0.0; 2],
             scheme: ColorScheme::HdaudioTools,
+            custom: [Color32::BLACK; 3],
             light: false,
             low_at_top: true,
             meter_down: false,
@@ -483,6 +527,7 @@ mod tests {
                 envelope: Envelope::Rms,
             gain_db: [0.0; 2],
                 scheme: ColorScheme::HdaudioTools,
+                custom: [Color32::BLACK; 3],
                 light: false,
                 low_at_top: true,
                 meter_down: false,

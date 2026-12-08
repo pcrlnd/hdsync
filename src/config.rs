@@ -129,10 +129,41 @@ pub enum Normalize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ColorScheme {
-    /// Track 1 red, track 2 green, yellow where they match (as in hdaudio-tools).
+    /// Track 1 red, track 2 green, pure yellow where they match (exactly as in hdaudio-tools).
+    #[serde(rename = "hdaudio-tools")]
     HdaudioTools,
+    /// Like hdaudio-tools, with a darker yellow (#f2cc00) where the tracks match.
+    #[serde(rename = "hdaudio-tools-improved")]
+    HdaudioToolsImproved,
     /// Track 1 orange, track 2 blue, neutral (white on dark, black on light) where they match.
     Pitchcompare,
+    /// The user's own colours: `custom_original`, `custom_overlap` and `custom_second`.
+    #[serde(rename = "custom")]
+    Custom,
+}
+
+/// An 8-bit sRGB colour, written in `config.toml` as `"#rrggbb"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Rgb(pub [u8; 3]);
+
+impl From<Rgb> for String {
+    fn from(c: Rgb) -> String {
+        format!("#{:02x}{:02x}{:02x}", c.0[0], c.0[1], c.0[2])
+    }
+}
+
+impl TryFrom<String> for Rgb {
+    type Error = String;
+    fn try_from(text: String) -> Result<Self, String> {
+        let err = || format!("invalid colour {text:?}, expected #rrggbb");
+        let hex = text.trim().strip_prefix('#').ok_or_else(err)?;
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(err());
+        }
+        let v = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| err());
+        Ok(Rgb([v(0)?, v(2)?, v(4)?]))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -161,8 +192,14 @@ pub struct Config {
     pub normalize_peak_db: f32,
     /// Loudness target in LUFS, -40..=-5.
     pub normalize_lufs: f32,
-    /// Colours of the two tracks in the comparison: `hdaudio-tools` or `pitchcompare`.
+    /// Colours of the two tracks in the comparison: `hdaudio-tools`, `hdaudio-tools-improved`, `pitchcompare` or `custom`.
     pub color_scheme: ColorScheme,
+    /// Custom scheme: track 1 colour.
+    pub custom_original: Rgb,
+    /// Custom scheme: colour where both tracks match.
+    pub custom_overlap: Rgb,
+    /// Custom scheme: track 2 colour.
+    pub custom_second: Rgb,
     pub log_frequency: bool,
     pub max_frequency: u32,
     /// Vertical zoom step, 0..=10; the visible span is 2^(-freq_zoom/2) of the axis.
@@ -209,6 +246,9 @@ impl Default for Config {
             normalize_peak_db: 0.0,
             normalize_lufs: -23.0,
             color_scheme: ColorScheme::HdaudioTools,
+            custom_original: Rgb([255, 0, 0]),
+            custom_overlap: Rgb([242, 204, 0]),
+            custom_second: Rgb([0, 255, 0]),
             log_frequency: false,
             max_frequency: 8000,
             freq_zoom: 0,
@@ -264,5 +304,50 @@ impl Config {
         let path = path().ok_or("cannot find the program folder")?;
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgb_round_trip_and_invalid() {
+        for c in [[0, 0, 0], [255, 255, 255], [242, 204, 0], [1, 2, 3]] {
+            let text: String = Rgb(c).into();
+            assert_eq!(Rgb::try_from(text).unwrap(), Rgb(c));
+        }
+        assert_eq!(Rgb::try_from("#F2CC00".to_string()).unwrap(), Rgb([242, 204, 0]));
+        for bad in ["", "#", "f2cc00", "#f2cc0", "#f2cc000", "#gg0000", "#f2cc0\u{e9}", "#\u{e9}\u{e9}\u{e9}", "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", "#+1+2+3"] {
+            assert!(Rgb::try_from(bad.to_string()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn custom_colours_survive_other_scheme() {
+        let c = Config {
+            color_scheme: ColorScheme::Pitchcompare,
+            custom_original: Rgb([1, 2, 3]),
+            custom_overlap: Rgb([4, 5, 6]),
+            custom_second: Rgb([250, 251, 252]),
+            ..Config::default()
+        };
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("custom_original = \"#010203\""));
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back, c);
+        for s in [ColorScheme::HdaudioTools, ColorScheme::HdaudioToolsImproved, ColorScheme::Custom] {
+            let c = Config { color_scheme: s, ..Config::default() };
+            assert_eq!(toml::from_str::<Config>(&toml::to_string_pretty(&c).unwrap()).unwrap().color_scheme, s);
+        }
+    }
+
+    #[test]
+    fn old_config_gets_default_custom_colours() {
+        let c: Config = toml::from_str("color_scheme = \"pitchcompare\"\nzoom = 2\n").unwrap();
+        assert_eq!(c.custom_original, Rgb([255, 0, 0]));
+        assert_eq!(c.custom_overlap, Rgb([242, 204, 0]));
+        assert_eq!(c.custom_second, Rgb([0, 255, 0]));
+        assert_eq!(c.color_scheme, ColorScheme::Pitchcompare);
     }
 }

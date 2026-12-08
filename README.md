@@ -41,7 +41,7 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 - View > Scaling (80% to 150%) and View > Font (Inter + JetBrains Mono by default, IBM Plex Sans + Mono, Geist + Geist Mono, Fira Sans + Fira Code, egui's built-in fonts or the system default fonts). View > Icon colors turns the icon colours off.
 - The position line and the search range lines can be hidden in the View menu.
 - Zoom and brightness controls (minus and plus buttons) below the overview bar. The row also has 4k, 8k, 16k and 24k frequency presets that show 0 to 4, 8, 16 or 24 kHz at once; in upfront mode, a preset above half the current upfront rate switches the rate up automatically (never down) and re-decodes the files.
-- Two comparison colour schemes, chosen in View > Comparison colors. hdaudio-tools: track 1 red, track 2 green, yellow where they match. pitchcompare: track 1 orange, track 2 blue, and neutral grey (the same as the level meter's overlap) where the tracks match. The pitchcompare scheme is colour-blind friendly.
+- Four comparison colour schemes, chosen in View > Comparison colors. hdaudio-tools: track 1 red, track 2 green, yellow where they match. hdaudio-tools improved: the same with a darker yellow where they match. pitchcompare: track 1 orange, track 2 blue, and neutral grey (the same as the level meter's overlap) where the tracks match; this scheme is colour-blind friendly. Custom...: pick your own colours for track 1, the overlap and track 2 with three colour wheels and brightness sliders; they are remembered when you switch to another scheme.
 - Lucide icons.
 
 ## Keyboard shortcuts
@@ -105,7 +105,10 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `normalize` | Level meter normalisation: `off`, `peak` or `lufs` (upfront decoding only) | `off` |
 | `normalize_peak_db` | Peak target in dB (-20 to 0) | `0.0` |
 | `normalize_lufs` | Loudness target in LUFS (-40 to -5) | `-23.0` |
-| `color_scheme` | Comparison colours: `hdaudio-tools` or `pitchcompare` | `hdaudio-tools` |
+| `color_scheme` | Comparison colours: `hdaudio-tools`, `hdaudio-tools-improved`, `pitchcompare` or `custom` | `hdaudio-tools` |
+| `custom_original` | Track 1 colour of the `custom` scheme, as `"#rrggbb"` | `"#ff0000"` |
+| `custom_overlap` | Colour of the `custom` scheme where both tracks match | `"#f2cc00"` |
+| `custom_second` | Track 2 colour of the `custom` scheme | `"#00ff00"` |
 | `log_frequency` | Logarithmic frequency axis | `false` |
 | `upfront_rate` | Sample rate of the upfront mixdown: `16000`, `32000` or `48000` | `16000` |
 | `freq_zoom` | Vertical zoom step, 0 to 10 (visible span is 2^(-n/2) of the axis) | `0` |
