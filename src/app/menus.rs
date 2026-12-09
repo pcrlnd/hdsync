@@ -12,6 +12,16 @@ use eframe::egui::{self, Align, Align2, Color32, Layout, Pos2, RichText, Sense, 
 use std::path::Path;
 use std::time::Duration;
 
+/// `m:ss`, or `h:mm:ss` from an hour on.
+fn format_eta(seconds: f64) -> String {
+    let s = seconds.max(0.0).round() as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
 pub(super) fn rich(glyph: &str, color: Color32, text: &str, ui: &egui::Ui) -> WidgetText {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let mut job = LayoutJob::default();
@@ -70,11 +80,33 @@ impl PitchApp {
                     ui.close();
                     self.open_dialog(1);
                 }
+                if ui.button(rich(icons::FOLDER_OPEN, icons::AMBER, "Open project...", ui)).clicked() {
+                    ui.close();
+                    self.open_project_dialog();
+                }
+                ui.separator();
+                let can_export = self.tracks[1].is_some() && self.exporting.is_none();
+                let label = "Export audio and project...    Ctrl+E";
+                if ui.add_enabled(can_export, egui::Button::new(rich(icons::FILE_INPUT, icons::AMBER, label, ui))).clicked() {
+                    ui.close();
+                    self.export_dialog();
+                }
+                let label = "Export project only...    Ctrl+Shift+E";
+                if ui.add_enabled(self.tracks[1].is_some(), egui::Button::new(rich(icons::FILE_OUTPUT, icons::AMBER, label, ui))).clicked() {
+                    ui.close();
+                    self.export_project_dialog();
+                }
+                if ui.add_enabled(!self.edit.cuts.is_empty(), egui::Button::new(rich(icons::ERASER, icons::ROSE, "Clear cut points", ui))).clicked() {
+                    self.clear_cuts();
+                    self.info("Cut points cleared");
+                    ui.close();
+                }
                 ui.separator();
                 let both = self.tracks.iter().all(Option::is_some);
                 if ui.add_enabled(both, egui::Button::new(rich(icons::SHUFFLE, icons::VIOLET, "Swap tracks", ui))).clicked() {
                     self.tracks.swap(0, 1);
                     self.offset = 0.0;
+                    self.clear_cuts();
                     ui.close();
                 }
                 let any = self.tracks.iter().any(Option::is_some);
@@ -173,8 +205,6 @@ impl PitchApp {
                 });
                 ui.checkbox(&mut self.cfg.show_position_line, rich(icons::RULER, icons::CYAN, "Position line", ui))
                     .on_hover_text("The position shown in the toolbar is at this line");
-                ui.checkbox(&mut self.cfg.show_search_range, rich(icons::SCAN_SEARCH, icons::VIOLET, "Search range lines", ui))
-                    .on_hover_text("The S key searches for the delay between these lines");
                 ui.separator();
                 if ui.button(rich(icons::ROTATE_CCW, icons::ORANGE, "Reset delay    Shift+0", ui)).clicked() {
                     self.offset = 0.0;
@@ -358,6 +388,71 @@ impl PitchApp {
                     .on_hover_text(w);
             }
         }
+        ui.separator();
+        let n = self.edit.cuts.len();
+        let text = match n {
+            0 => "Export".to_owned(),
+            1 => "Export (1 cut)".to_owned(),
+            n => format!("Export ({n} cuts)"),
+        };
+        let can_export = self.tracks[1].is_some() && self.exporting.is_none();
+        let how = match self.cfg.stretch_mode {
+            StretchMode::Resample => format!("stretched with sox speed {:.6}", self.ratio),
+            StretchMode::TimeStretch => format!("stretched with sox tempo {:.6}", self.ratio),
+            StretchMode::Untouched => "not stretched".to_owned(),
+        };
+        let by_position = self.cfg.cut_at == crate::config::CutAt::Position;
+        let cut_btn = egui::Button::new(rich(icons::SCISSORS, icons::AMBER, "Cut", ui)).selected(self.cut_mode);
+        let tip = if by_position {
+            "C: cuts the second track at the position line, into segments that can be moved separately"
+        } else {
+            "C: cut mode. Click in the comparison to cut the second track there into segments that can be moved separately (Esc leaves cut mode)"
+        };
+        if ui.add_enabled(self.tracks[1].is_some(), cut_btn).on_hover_text(tip).clicked() {
+            self.toggle_cut_mode();
+        }
+        ui.menu_button(icon(icons::SLIDERS, icons::AMBER), |ui| {
+            ui.radio_value(&mut self.cfg.cut_at, crate::config::CutAt::Click, "Cut where you click")
+                .on_hover_text("C or the scissors button switch to the cut tool; one click cuts there");
+            ui.radio_value(&mut self.cfg.cut_at, crate::config::CutAt::Position, "Cut at the position line")
+                .on_hover_text("C or the scissors button cut at once at the position line");
+            if self.cfg.cut_at == crate::config::CutAt::Position {
+                self.cut_mode = false;
+            }
+            ui.separator();
+            ui.label(RichText::new("New gaps default").strong())
+                .on_hover_text("How the gaps of new cuts are filled; each gap can be changed by clicking its label");
+            let last = self.cfg.gap_default == crate::config::GapDefault::Last;
+            let mut fill = self.cfg.gap_menu_fill();
+            if super::gaps::gap_controls(ui, &mut fill, !last) {
+                self.cfg.set_gap_menu_fill(&fill);
+            }
+            super::gaps::light_separator(ui);
+            ui.radio_value(&mut self.cfg.gap_default, crate::config::GapDefault::Last, "Same as the last cut or edited gap")
+                .on_hover_text("A new cut gets the settings of the gap that was created or edited last");
+            ui.indent("gap_last_indent", |ui| {
+                ui.label(RichText::new(self.cfg.gap_last_summary()).weak());
+            });
+        })
+        .response
+        .on_hover_text("How C and the scissors button cut");
+        let hover = format!(
+            "Audio and project (Ctrl+E): writes the second track from its original file, {how}, with its segments placed as shown (gaps are filled as set for each gap, overlaps are crossfaded), as a 24-bit WAV, with a .pitchcompare project file next to it. Project only (Ctrl+Shift+E): writes just the project file, which can be opened again"
+        );
+        ui.add_enabled_ui(self.tracks[1].is_some(), |ui| {
+            ui.menu_button(rich(icons::FILE_INPUT, icons::AMBER, &text, ui), |ui| {
+                if ui.add_enabled(can_export, egui::Button::new("Audio and project...    Ctrl+E")).clicked() {
+                    ui.close();
+                    self.export_dialog();
+                }
+                if ui.button("Project only...    Ctrl+Shift+E").clicked() {
+                    ui.close();
+                    self.export_project_dialog();
+                }
+            })
+            .response
+            .on_hover_text(hover);
+        });
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
@@ -378,7 +473,7 @@ impl PitchApp {
         ui.add_space(6.0);
         let delay_ms = -self.offset * 1000.0;
         slot(ui, "+00000.000 ms", format!("{delay_ms:+.3} ms"))
-            .on_hover_text("Delay of the second track, after stretching (Shift + arrows, S to search)");
+            .on_hover_text("Delay of the selected segment of the second track (the one under the mouse, or at the position line), after stretching (Shift + arrows, S to search)");
         ui.label(icon(icons::ARROW_RIGHT_LEFT, icons::ORANGE));
         ui.add_space(6.0);
         slot(ui, "00:00:00.000", format_time(self.pos, true)).on_hover_text("Position at the centre line");
@@ -443,6 +538,31 @@ impl PitchApp {
                 ui.add_space(8.0);
                 ui.label("searching");
                 ui.spinner();
+            }
+            let mut cancel = false;
+            if let Some(job) = &self.exporting {
+                ui.add_space(8.0);
+                cancel = ui.small_button("Cancel").clicked();
+                // Right-to-left: the ETA ends up rightmost, then the percentage, the bar and the label.
+                let fraction = job.fraction();
+                let elapsed = job.started.elapsed().as_secs_f64();
+                let eta = match fraction {
+                    Some(f) if f > 0.0 && elapsed >= 2.0 => Some(format_eta(elapsed * (1.0 - f as f64) / f as f64)),
+                    _ => None,
+                };
+                let mono = |text: String| RichText::new(text).text_style(egui::TextStyle::Monospace);
+                if let Some(eta) = eta {
+                    ui.label(mono(format!("ETA {eta:>7}")));
+                }
+                ui.label(mono(match fraction {
+                    Some(f) => format!("{:5.1}%", f * 100.0),
+                    None => "  ...%".to_owned(),
+                }));
+                ui.add(egui::ProgressBar::new(fraction.unwrap_or(0.0)).desired_width(140.0));
+                ui.label(mono("exporting".to_owned()));
+            }
+            if cancel {
+                self.cancel_export();
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| match &self.message {
                 Some((text, is_error, _)) => {

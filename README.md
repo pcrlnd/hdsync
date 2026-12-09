@@ -16,7 +16,7 @@ pitchcompare helps you check whether a dub or any second audio track was resampl
 
 If the tracks line up and the picture is mostly yellow, the stretch factor and mode you picked are right. If the picture stays red and green, or drifts apart over time, they are not.
 
-It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools by A'rpi, focused only on pitch comparison (there is no cutting).
+It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools by A'rpi. It can also cut the second track into segments that line up with the original, and export the result (see [Cutting and export](#cutting-and-export)).
 
 ## Features
 
@@ -25,9 +25,9 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 - Stream picker for files with several audio streams.
 - Stretch modes: Resample, Time-stretch and Untouched (press R to cycle).
 - Stretch factor from input fps to output fps, with presets NTSC (24000/1001), PAL (25), 24, or a manually typed value. The default is PAL to NTSC. The program warns you that 23.976 is not 24000/1001.
-- Delay search: S (one column precision), Shift+S (1 ms), Ctrl+S (1 sample).
+- Delay search: S (one column precision), Shift+S (1 ms), Ctrl+S (1 sample); it searches the highlighted segment (under the mouse, else at the position line) around the mouse position (around the position line when the mouse is not over the picture), and the searched range flashes for a second.
 - Two decoding modes, switchable at any time in the Decoding menu:
-  - Upfront: a mono mixdown of the whole file at 16, 32 or 48 kHz is decoded once and cached in the system temp folder (`pitchcompare`, one cache file per rate). Seeking is instant and exact. A progress bar shows the decoding. Memory use is about 115 MB (16 kHz), 230 MB (32 kHz) or 346 MB (48 kHz) per hour of audio. The mixdown covers frequencies up to half its rate, and choosing an upfront rate also sets the frequency axis to 0 to half that rate (8, 16 or 24 kHz).
+  - Upfront: a mono mixdown of the whole file at 16, 32 or 48 kHz is decoded once and cached in the system temp folder (`pitchcompare`, one cache file per rate; the per-file volumes are stored there too, in a `.settings` file). Seeking is instant and exact. A progress bar shows the decoding. Memory use is about 115 MB (16 kHz), 230 MB (32 kHz) or 346 MB (48 kHz) per hour of audio. The mixdown covers frequencies up to half its rate, and choosing an upfront rate also sets the frequency axis to 0 to half that rate (8, 16 or 24 kHz).
   - On demand: ffmpeg decodes the visible part at the full sample rate. It starts instantly, but seeking in raw elementary streams can be slightly off. While the picture is still being computed for longer than a moment, a "decoding" label appears at the bottom-left of the spectrogram (on-demand mode only).
 - Time ruler and frequency axis (linear or logarithmic).
 - Frequency zoom: minus and plus buttons (steps of a square root of 2, up to 32x) in the control row, and a scrollbar right of the spectrogram to move the visible frequency range. The frequency labels adapt to the visible range.
@@ -39,10 +39,18 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 - View > Reset to defaults restores all settings except the ffmpeg path, the last folder and the window size.
 - Dark, Light and System themes. The comparison area follows the theme: the light theme uses the same red, green and yellow on a white background, and the dark theme uses a dark grey background.
 - View > Scaling (80% to 150%) and View > Font (Inter + JetBrains Mono by default, IBM Plex Sans + Mono, Geist + Geist Mono, Fira Sans + Fira Code, egui's built-in fonts or the system default fonts). View > Icon colors turns the icon colours off.
-- The position line and the search range lines can be hidden in the View menu.
+- The position line can be hidden in the View menu.
 - Zoom and brightness controls (minus and plus buttons) below the overview bar. The row also has 4k, 8k, 16k and 24k frequency presets that show 0 to 4, 8, 16 or 24 kHz at once; in upfront mode, a preset above half the current upfront rate switches the rate up automatically (never down) and re-decodes the files.
 - Four comparison colour schemes, chosen in View > Comparison colors. hdaudio-tools: track 1 red, track 2 green, yellow where they match. hdaudio-tools improved: the same with a darker yellow where they match. pitchcompare: track 1 orange, track 2 blue, and neutral grey (the same as the level meter's overlap) where the tracks match; this scheme is colour-blind friendly. Custom...: pick your own colours for track 1, the overlap and track 2 with three colour wheels and brightness sliders; they are remembered when you switch to another scheme.
 - Lucide icons.
+
+## Command line
+
+```
+pitchcompare [original] [second track]
+```
+
+opens the files given, like compare2. A project file written by Export can be given instead of the two tracks (`pitchcompare file.pitchcompare`): it opens both tracks and restores the cuts (see "The project file" below). Started from a command line, pitchcompare keeps the console until the window is closed and prints a short log there (opened files, cut points, export, errors); Ctrl+C in the console closes the window. On Windows 11 24H2 and later no console window opens when it is started from Explorer; on older Windows a console window may flash up briefly.
 
 ## Keyboard shortcuts
 
@@ -52,6 +60,8 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 | Up / Down | Move by 10 columns |
 | PgUp / PgDn | Move by 100 columns |
 | [ / ] | Move by 1000 columns |
+
+These are the default steps. The Steps button below the overview bar sets all four, in columns (they follow the time zoom) or in milliseconds (the same at any zoom), e.g. 1 ms for Left / Right to line up the second track finely and a few seconds for PgUp / PgDn to go through a track fast.
 | Shift + the above | Move only the second track (same steps) |
 | Home / End, 0 | Go to the start / end |
 | 1 ... 9 | Go to 10% ... 90% |
@@ -59,14 +69,25 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 | + / - | Zoom the time axis (around the mouse pointer when it is over the comparison) |
 | Ctrl + / Ctrl - | Brighter / darker |
 | R | Cycle resample, time-stretch, untouched |
-| S | Search the delay (one column precision) |
+| S | Search the delay of the selected segment (one column precision) |
 | Shift+S | Search the delay to 1 ms |
 | Ctrl+S | Search the delay to 1 sample |
 | E | Cycle the level meter: RMS, peak, off |
+| P | Play from the mouse position (from the position line when the mouse is not over the picture), as the play mode says: the second track, both tracks mixed in the middle, or the original on the left and the second track on the right. O and L follow the same mode |
+| Shift+P / Ctrl+P | Play only the original / only the second track |
+| O / Shift+O | Play only the parts where the tracks differ (both tracks / the original) |
+| L / Shift+L / Ctrl+L | Play only the parts where the tracks match (both / original / second) |
+| Esc / Space | Stop playing (Esc also leaves the cut tool) |
+| C | Cut the second track: switch to the cut tool, then click where to cut (the default), or cut at once at the position line, see the `cut_at` setting |
+| Shift+C | Line the segment under the mouse up with the segment before it |
+| Backspace | Jump to the last cut, and back |
+| Delete | Remove the cut nearest to the position line |
+| Ctrl+E | Export the cut second track as audio, with its project file |
+| Ctrl+Shift+E | Write only the project file |
 | Ctrl+O / Ctrl+Shift+O | Open the original / second track |
 | F1 | Show the shortcut list |
 
-Mouse: drag moves the timeline, Shift+drag moves the second track, the mouse wheel moves the timeline, Shift+wheel zooms the time axis, centred on the mouse pointer (pinch zoom on trackpads also works). In the overview bar, drag to scroll the timeline and click to jump to that time. Drag the divider between the spectrogram and the level meter to resize them.
+Mouse: drag moves the timeline, Shift+drag moves the segment of the second track under the mouse, the mouse wheel moves the timeline, Shift+wheel zooms the time axis, centred on the mouse pointer (pinch zoom on trackpads also works). In the overview bar, drag to scroll the timeline and click to jump to that time. Drag the divider between the spectrogram and the level meter to resize them.
 
 The arrow keys follow the compare2 convention: the picture moves in the direction of the arrow.
 
@@ -81,9 +102,48 @@ The delay is shown in the toolbar, in milliseconds. It is the delay of the secon
 
 If your tool applies the delay before stretching, multiply it by the speed factor shown next to the frame rates. For example, with PAL to NTSC (x0.959041), a delay of +500 ms after stretching is +479.5 ms on the unstretched 25 fps track.
 
+## Playback
+
+P, O and L play from the mouse position (from the position line when the mouse is not over the picture; the play button plays from the position line), like in compare2. The second track is played with the delay and the stretch mode shown (Resample changes its pitch, Time-stretch keeps it), so the sync can be checked by ear. A blue line shows what is playing. O and L compare the two tracks bin by bin and keep only where they differ or match, which helps to tell the dialogue from the music.
+
+The play button, the play mode box (right of the play button) and the Playback menu are below the overview bar, next to Steps: length (default 5 s), volume of each track (two sliders, -24 to +12 dB; remembered per audio file in a `.settings` file in the cache folder, next to the mixdown and `.peak` files, so Clear cache resets them), and the play mode: only the second track, both tracks mixed in the middle, or the original left and the second track right (the box next to the play button; it applies to P, O, L and the play button). In upfront mode the mixdown is played, so a higher upfront rate sounds better; the playback is not normalised: Normalize tracks only changes the level meters.
+
+## Cutting and export
+
+The second track is cut into segments, and every segment has its own delay. Moving a segment moves only that one; the others stay where they are.
+
+1. Line up the second track at the start (Shift + arrows, S).
+2. Go along the track. Where the tracks drift apart, cut the second track: press C or the scissors button in the toolbar. By default this switches to the cut tool: the cursor becomes a crosshair, a line with a scissors follows the mouse, and one click cuts there and leaves the tool (Esc leaves it without cutting; clicking in a gap or overlap or too close to another cut shows an error and stays in the tool). A good place is a pause right before speech or a sudden sound. The menu right of the scissors button, or `cut_at` in `config.toml`, switches to "Cut at the position line": then C and the button cut at once at the position line and there is no cut tool.
+3. The segment at the position line is the active one, marked by a bar along the top edge of the comparison. Shift + arrows, Shift+drag, Shift+0 and Shift+C act on the segment under the mouse (or the one at the position line when the mouse is not over the picture; the bar shows which), and so do S, Shift+S and Ctrl+S, which search the highlighted segment around the mouse position (around the position line when the mouse is not over the picture); the searched range flashes for a second. The delay in the toolbar is that of the active segment. The active segment changes when the position line moves, never when you move the second track. Shift+C lines the segment up with the one before it, which removes the gap or overlap between them.
+4. Press Export (or Ctrl+E) and choose the output file. The Export button (and File menu) offers two choices: "Audio and project..." (Ctrl+E) writes the WAV and the project file; "Project only..." (Ctrl+Shift+E) writes just the project file, to a file you choose (default `<second track name>.pitchcompare` next to the second track). The project file only needs the second track open and works without ffmpeg's sox. While the audio is exported, the status bar shows the progress and, after 2 seconds, the estimated time left (`ETA 1:23`).
+
+What happens where two segments meet:
+
+- Same delay on both sides: nothing, it is the same continuous audio, with no fade.
+- A gap (the right segment starts after the left one ends) is filled in one of three ways, set for each gap (clicking the gap's label, which shows the mode, opens a small popup; it closes with its close button, Esc or a click outside, and the picture, playback and export follow at once; it always shows all settings, and the ones the selected mode does not use are greyed out):
+  - Silence: the left segment fades out, there is silence, the right segment fades in. One fade length for both sides, 0 to 500 ms (0 is a hard cut; default 5 ms).
+  - Repeat: the right segment is extended to the left, so it replays the audio before the gap (the last stretch of the left segment) and everything after stays in sync. The two are crossfaded (equal power) over 5 ms around the end of the left segment. There is no silence.
+  - Fill from original: the original track plays in the gap, at the same timeline position (not delayed and not stretched). The left segment is crossfaded into it over the crossfade length before the gap, and it is crossfaded into the right segment over the same length after the gap (equal power; 0 to 2000 ms, default 200 ms). The fill has its own level, -24 to +12 dB (default 0). The fill is audible for the gap plus a crossfade at each end: a gap of 1 s with a 200 ms crossfade plays 1.4 s of the original. Without an original track the fill is silent.
+
+  The settings stay with the cut: when the join is temporarily an overlap or seamless they are kept and used again as soon as it is a gap. What a new cut gets is set under "New gaps default" in the menu next to the scissors button, with four options: Repeat, Silence (with its fade), Fill from original (with its crossfade and level), or "Same as the last cut or edited gap" (the settings of the gap that was created or edited last, shown in grey under the option; until there is one, the settings of the mode chosen last among the first three). With one of the first three, every new cut gets exactly that mode with the menu's settings, and editing a gap in its popup does not change the default; with "Same as the last cut or edited gap" the edit becomes the new default. The same is kept in `config.toml` (`gap_default` and the other `gap_*` settings below). A gap is drawn as a shaded band (a different tint for each mode) with the gain curves of the fades and, for the original, of the fill, and its length and mode.
+- An overlap (the right segment starts before the left one ends): the two are crossfaded (equal power) over the whole overlap, which is at least 5 ms (a shorter overlap is widened around its middle). It is drawn as a shaded band with an X and its length.
+- Segments shorter than 10 ms get shorter fades. At the start, a positive delay puts silence before the second track and a negative one cuts its beginning.
+
+Backspace jumps to the start of the segment after the last cut made, and back. Delete removes the cut nearest to the position line (within 5 columns); the merged segment keeps the delay of the left one. Cuts, gaps and overlaps are also marked in the overview bar. The spectrogram, the level meter and the playback follow the segments, so the picture and what you hear are what is exported.
+
+The export reads the second track's original file and stream at full quality (all channels, its own sample rate, `-drc_scale 0` for AC-3 and E-AC-3), not the mono mixdown. It stretches it with sox like the stretch mode in the toolbar: Resample uses `sox speed`, Time-stretch uses `sox tempo`, both with the factor shown in the toolbar (output fps / input fps); Untouched does not stretch. When a gap is filled from the original, it also decodes the original track's file and stream with ffmpeg (at the export's sample rate and channels, not stretched) and mixes it into the fills. Then it places the segments on every channel and writes a 24-bit PCM WAV (`pcm_s24le`, RF64 if it is over 4 GB). The output starts at the start of the original's timeline and ends where the last segment ends. Next to it, `<second track name>.pitchcompare` is the project file (see below). It is only written when you export. Opening another second track, swapping or closing the tracks clears the cuts.
+
+### The project file
+
+The project file (`.pitchcompare`) holds both tracks (absolute paths and audio streams), the stretch settings, the position line and the exact edit: one line per cut with its position, delay, action (`repeat`, `silence`, `original`, `overlap` or `seamless`), fade and level. It is plain text with `key=value` lines and can be edited in any text editor. The format is described in [project_file.md](project_file.md).
+
+Open a project file by dropping it on the window, giving it as the only command-line argument, or File > Open project.... It opens the original and the second track (with the stored audio streams, no stream question), sets the stretch mode and frame rates, restores the cuts, delays and gap settings, and moves the position line. A track whose stored path does not exist is looked for next to the project file by its file name. If anything is wrong (a missing file, a missing stream, not a project file), an error is shown and nothing is changed.
+
 ## Requirements
 
 ffmpeg and ffprobe. They are looked up next to the program, then in PATH, or you can set `ffmpeg_path` in `config.toml`. The folder can also be chosen in Decoding > ffmpeg folder….
+
+sox is needed to export with Resample or Time-stretch. It is looked up next to ffmpeg, next to the program, then in PATH.
 
 ## Configuration
 
@@ -116,7 +176,17 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `max_frequency` | Highest frequency shown, in Hz | `8000` |
 | `fft_window_ms` | FFT window length in ms | `43.0` |
 | `show_position_line` | Draw the position line at the centre of the comparison area | `true` |
-| `show_search_range` | Draw the dashed lines that mark the range searched by the S key | `true` |
+| `step_unit` | Unit of `move_steps`: `columns` or `ms` | `columns` |
+| `move_steps` | Steps of Left / Right, Up / Down, PgUp / PgDn and [ / ] | `[1, 10, 100, 1000]` |
+| `cut_at` | Where C and the scissors button cut: `click` (switch to the cut tool, one click cuts there) or `position` (cut at once at the position line) | `click` |
+| `gap_default` | What new gaps get: `repeat`, `silence`, `original` (with the settings below) or `last` (the settings of the gap created or edited last) | `silence` |
+| `gap_menu_mode` | The mode the menu shows while `gap_default` is `last`: the one chosen last among the first three | `silence` |
+| `gap_fade_ms` | Silence at new gaps: fade-out of the left segment and fade-in of the right one in ms (0 to 500) | `5.0` |
+| `gap_crossfade_ms` | Original at new gaps: crossfade length at both ends of the fill in ms (0 to 2000) | `200.0` |
+| `gap_fill_level_db` | Original at new gaps: level of the fill in dB (-24 to +12) | `0.0` |
+| `[gap_last]` | The settings of the gap created or edited last, a table with `mode`, `fade_ms`, `crossfade_ms` and `level_db` (absent: nothing remembered yet) | absent |
+| `play_seconds` | Length of the playback in seconds (0.5 to 60) | `5.0` |
+| `play_mode` | What P, O, L and the play button play: `second` (only the second track), `both` (both mixed in the middle) or `split` (original left, second track right) | `split` |
 | `meter_fraction` | Fraction of the height used by the level meter (0.05 to 0.6) | `0.15` |
 | `low_frequencies_at_top` | Low frequencies at the top of the spectrogram | `false` |
 | `meter_grows_down` | Level meter bars grow downward from the top edge | `false` |

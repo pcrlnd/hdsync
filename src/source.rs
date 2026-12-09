@@ -207,7 +207,8 @@ pub fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("pitchcompare")
 }
 
-fn cache_file(path: &Path, stream: &AudioStream, rate: u32) -> PathBuf {
+/// Hasher seeded with what identifies the audio stream of a file (path, size, modified time, stream index).
+fn file_hasher(path: &Path, stream: &AudioStream) -> std::collections::hash_map::DefaultHasher {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     canonical.hash(&mut h);
@@ -218,12 +219,66 @@ fn cache_file(path: &Path, stream: &AudioStream, rate: u32) -> PathBuf {
         }
     }
     stream.audio_index.hash(&mut h);
-    (rate, "s16le-mono-v1").hash(&mut h);
-    let stem: String = path
-        .file_stem()
+    h
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
         .map(|s| s.to_string_lossy().chars().filter(|c| c.is_alphanumeric() || "-_.".contains(*c)).take(40).collect())
-        .unwrap_or_default();
-    cache_dir().join(format!("{stem}-{:016x}.s16", h.finish()))
+        .unwrap_or_default()
+}
+
+fn cache_file(path: &Path, stream: &AudioStream, rate: u32) -> PathBuf {
+    let mut h = file_hasher(path, stream);
+    (rate, "s16le-mono-v1").hash(&mut h);
+    cache_dir().join(format!("{}-{:016x}.s16", file_stem(path), h.finish()))
+}
+
+/// Per-file settings file in the cache folder; the same for every decode mode and rate.
+pub fn settings_file(path: &Path, stream: &AudioStream) -> PathBuf {
+    cache_dir().join(format!("{}-{:016x}.settings", file_stem(path), file_hasher(path, stream).finish()))
+}
+
+/// Settings remembered per audio file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FileSettings {
+    /// Playback volume in dB (-24..=12).
+    pub play_volume_db: f32,
+}
+
+impl Default for FileSettings {
+    fn default() -> Self {
+        Self { play_volume_db: 0.0 }
+    }
+}
+
+/// Parses `key=value` lines. Unknown keys and invalid values are ignored.
+fn parse_settings(text: &str) -> FileSettings {
+    let mut s = FileSettings::default();
+    for line in text.lines() {
+        if let Some(("play_volume_db", v)) = line.split_once('=') {
+            if let Some(db) = v.trim().parse::<f32>().ok().filter(|d| d.is_finite()) {
+                s.play_volume_db = db.clamp(-24.0, 12.0);
+            }
+        }
+    }
+    s
+}
+
+fn format_settings(s: &FileSettings) -> String {
+    format!("play_volume_db={}\n", s.play_volume_db)
+}
+
+impl FileSettings {
+    pub fn load(path: &Path) -> Self {
+        parse_settings(&std::fs::read_to_string(path).unwrap_or_default())
+    }
+
+    /// Errors are ignored (it is only a cache).
+    pub fn save(&self, path: &Path) {
+        let _ = std::fs::create_dir_all(cache_dir());
+        let _ = std::fs::write(path, format_settings(self));
+    }
 }
 
 fn le_to_i16(bytes: &[u8], out: &mut Vec<i16>) {
@@ -635,6 +690,18 @@ mod tests {
         assert_eq!(chunk_peak(&[i16::MIN]), 32768);
         assert_eq!(chunk_peak(&[-5, 3]), 5);
         assert_eq!(chunk_peak(&[-5, 7, 3]), 7);
+    }
+
+    #[test]
+    fn settings_text() {
+        assert_eq!(parse_settings("play_volume_db=-3\n").play_volume_db, -3.0);
+        assert_eq!(parse_settings("x=1\nplay_volume_db=99").play_volume_db, 12.0);
+        assert_eq!(parse_settings("play_volume_db=-99").play_volume_db, -24.0);
+        assert_eq!(parse_settings("play_volume_db=abc").play_volume_db, 0.0);
+        assert_eq!(parse_settings("play_volume_db=NaN").play_volume_db, 0.0);
+        assert_eq!(parse_settings("abc"), FileSettings::default());
+        assert_eq!(format_settings(&FileSettings { play_volume_db: -3.0 }), "play_volume_db=-3\n");
+        assert_eq!(parse_settings(&format_settings(&FileSettings { play_volume_db: 2.5 })).play_volume_db, 2.5);
     }
 
     #[test]

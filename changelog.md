@@ -1,3 +1,30 @@
+# pitchcompare 0.8.0 - 2026.12.09.:
+- Windows: the window is no longer blank white when used through remote desktop software such as RustDesk; the program now draws with DirectX 12 (the `WGPU_BACKEND` environment variable can still choose another backend)
+- Cutting: C or the scissors button (left of Export) cuts the second track into segments
+- Cutting: how C and the scissors button cut is chosen in the menu right of the scissors button: "Cut where you click" (default) switches to the cut tool, and one click on the comparison area cuts there; "Cut at the position line" cuts instantly at the position line (saved as `cut_at` = `click` or `position` in `config.toml`)
+- Cutting: each segment moves on its own: Shift+arrows and Shift+drag move the segment under the mouse (the one at the position line when the mouse is not over the picture), which is highlighted; S, Shift+S and Ctrl+S search and adjust the delay of that same highlighted segment, around the mouse position (around the position line when the mouse is not over the picture)
+- S, Shift+S and Ctrl+S: every search flashes its search range for a second where it searched; View -> Search range lines (`show_search_range`) is removed
+- Cutting: moving a segment later leaves a gap, filled in one of three ways, set per gap (click the gap's label: the popup shows each mode with its settings under it, those the chosen mode doesn't use greyed out)
+- Cutting: "New gaps default" in the menu right of the scissors button sets what new gaps get: Repeat, Silence or Fill from original with the settings shown there (editing a gap doesn't change them), or "Same as the last cut or edited gap" (`gap_default`, `gap_menu_mode`, `gap_fade_ms`, `gap_crossfade_ms`, `gap_fill_level_db` and the remembered `[gap_last]` table in `config.toml`)
+- Gap mode Silence (default): the segments fade out and in around the gap, with one adjustable fade length for both sides (5 ms by default)
+- Gap mode Repeat: the audio before the gap is played again, like hdcut, with a 5 ms crossfade
+- Gap mode Fill from the original: the original track fills the gap, with an adjustable crossfade into and out of it (200 ms by default, so a 1 s gap plays 1.4 s of the original) and an adjustable level
+- Cutting: moving a segment earlier crossfades the overlap (at least 5 ms)
+- Cutting: cuts, gaps and overlaps are drawn on the spectrogram (with the real fade and crossfade curves, in the colour of the track they apply to; gap and overlap labels that would collide move down a row) and the overview bar, and the spectrogram and playback follow the segments
+- Cutting: Shift+C lines the segment under the mouse up with the one before it again, Backspace jumps to the last cut and back, Delete removes the cut at the position line
+- Export (Ctrl+E): stretches the second track's original file and stream (all channels, not the mixdown) with sox (speed or tempo, like the toolbar), applies the segments and writes a 24-bit WAV and a project file next to it
+- Export: the Export button offers "Audio and project…" (Ctrl+E) or "Project only…" (Ctrl+Shift+E, also works without sox)
+- Export: the progress is shown in a monospace font, so the percentage doesn't jump, with an ETA after the first 2 seconds
+- Project file (`<second track>.pitchcompare`): it stores both tracks (path and audio stream), the stretch settings, the position and one line per cut with its place on the timeline, the delay change (gap or overlap), what fills a gap, its fade and level; drop it onto the window, give it on the command line (`pitchcompare <name>.pitchcompare`) or use File -> Open project… to get the same session back; the format is described in `project_file.md`
+- Playback, like compare2: P plays from the mouse position (from the position line when the mouse is not over the picture, and with the play button), with the second track's delay and stretch; Shift+P / Ctrl+P only the original / only the second track, O and L only the parts where the tracks differ or match, Esc or Space stops; the part being played is highlighted on the spectrogram; a play button and a Playback menu (length, 5 s by default, a volume for each track from -24 to +12 dB, remembered per audio file in a `.settings` file in the cache folder) next to Steps
+- Playback: a switch right of the play button sets what P, O, L and the play button play: only the second track, both tracks mixed, or the original left and the second track right (default; `play_mode` = `second` / `both` / `split` in `config.toml`)
+- Playback: View -> Normalize tracks only changes the level meters, not the playback
+- the keyboard shortcuts window (F1) wraps the descriptions when it is narrow, instead of scrolling sideways
+- the title bars of the windows inside the program (keyboard shortcuts, gap settings, About, …) are about 30% lower
+- Steps button next to Brightness: sets how far the arrows, PgUp/PgDn and [ ] move, in columns or in ms (e.g. 1 ms to line up the second track finely)
+- command line: `pitchcompare [original] [second track]` opens the files given; it is a console program now, so a shell waits for it and shows a short log, and Ctrl+C closes the window (no console window stays open when started from Explorer)
+- Home and newly opened files put the position line at 0 instead of around 10 s in
+
 # pitchcompare 0.7.0 - 2026.12.08.:
 - View -> Comparison colors: new `hdaudio-tools improved` colors: red and green with a darker yellow (`#f2cc00`) where the tracks match; `hdaudio-tools` keeps the original yellow and stays the default
 - View -> Comparison colors -> Custom...: choose your own colors for the original, the overlap and the second track, each with a color wheel and a brightness slider; the comparison changes while you edit, and the colors are kept when you switch to other colors or restart the program

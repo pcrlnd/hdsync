@@ -2,10 +2,11 @@
 
 use super::{PitchApp, RenderKey};
 use super::menus::{rich, rich_after};
-use crate::config::{DecodeMode, Envelope};
+use crate::config::{DecodeMode, Envelope, PlayMode, StepUnit};
+use crate::playback::{Filter, Which};
 use crate::icons;
 use crate::render::{self, Request, View};
-use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, Sense, Stroke, TextureOptions, Vec2, WidgetText};
+use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Vec2, WidgetText};
 use std::time::{Duration, Instant};
 
 pub(super) fn format_time(t: f64, millis: bool) -> String {
@@ -93,6 +94,11 @@ pub(super) fn format_step(step: f64) -> String {
     }
 }
 
+/// Milliseconds as "250 ms" or "5 s".
+fn format_ms(ms: f64) -> String {
+    if ms >= 1000.0 { format!("{} s", trim_num(ms / 1000.0)) } else { format!("{} ms", trim_num(ms)) }
+}
+
 fn trim_num(v: f64) -> String {
     let s = format!("{v:.3}");
     s.trim_end_matches('0').trim_end_matches('.').to_owned()
@@ -126,12 +132,6 @@ impl PitchApp {
         );
         let cols = ((area.width() * ppp).floor() as usize).max(1);
         self.last_area = Some((area, cols));
-        if self.start_view {
-            self.start_view = false;
-            let lead = (cols as f64 * 0.05).round();
-            self.pos = ((cols / 2) as f64 - lead).max(0.0) * self.step();
-            self.clamp_pos();
-        }
         let total_rows = (area.height() * ppp).floor().max(1.0) as usize;
         let has_meter = self.cfg.envelope != Envelope::Off;
         let meter_on_top = self.cfg.meter_on_top;
@@ -211,8 +211,21 @@ impl PitchApp {
         let blocked = blocked || sb_resp.dragged();
         let view = self.view();
 
+        // The time under the pointer, for the Shift moves.
+        self.hover_t = response
+            .hover_pos()
+            .filter(|p| area.contains(*p))
+            .map(|p| view.pos + ((p.x - area.left()) as f64 * ppp as f64 - (cols / 2) as f64) * view.step);
         // Mouse: drag moves the picture, Shift+drag moves the second track.
-        self.mouse_input(ui, &response, blocked, area, cols, ppp, &view);
+        self.mouse_input(ui, &response, blocked || self.cut_mode, area, cols, ppp, &view);
+        // Cut mode: one click cuts at the clicked time.
+        if self.cut_mode && response.clicked_by(egui::PointerButton::Primary) {
+            if let Some(p) = response.interact_pointer_pos().filter(|p| area.contains(*p)) {
+                let c = (p.x - area.left()) as f64 * ppp as f64;
+                self.cut_at(view.pos + (c - (cols / 2) as f64) * view.step);
+            }
+        }
+        self.sync_edit();
         let view = self.view();
 
         // Ask for a new picture when something changed.
@@ -262,8 +275,83 @@ impl PitchApp {
             Self::paint_level_meter_scale(&painter, &view, area, full, env_rect, meter_on_top, divider_active, &tint, &small, weak);
         }
 
+        // Cuts, gaps, overlaps and the active segment; a click on a gap's label opens its settings.
+        let gap_labels = self.paint_cuts(&painter, area, bar_rect, timeline, &time_x, light, &small);
+        for (j, rect) in gap_labels {
+            let r = ui
+                .interact(rect, ui.scope_id().with(("gap_label", j)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Click to change how this gap is filled");
+            if r.clicked() {
+                self.gap_popup = Some((j, Pos2::new(rect.left(), rect.bottom() + 4.0)));
+            }
+        }
+
+        // Cut mode: crosshair and a preview line at the mouse.
+        if self.cut_mode {
+            if let Some(p) = response.hover_pos().filter(|p| area.contains(*p)) {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                let c = if light { Color32::from_rgb(0xC2, 0x41, 0x0C) } else { icons::AMBER };
+                painter.line_segment([Pos2::new(p.x, area.top()), Pos2::new(p.x, area.bottom())], Stroke::new(1.0, c));
+                let col = (p.x - area.left()) as f64 * ppp as f64;
+                let t = view.pos + (col - (cols / 2) as f64) * view.step;
+                let galley = painter.layout_no_wrap(format!("{}  {}", icons::SCISSORS, format_time(t, true)), small.clone(), c);
+                let x = if p.x + 8.0 + galley.size().x + 6.0 > area.right() { p.x - 8.0 - galley.size().x - 6.0 } else { p.x + 8.0 };
+                let r = Rect::from_min_size(Pos2::new(x, p.y - galley.size().y - 8.0), galley.size() + Vec2::new(6.0, 2.0));
+                paint_label_box(&painter, r, light);
+                painter.galley(r.min + Vec2::new(3.0, 1.0), galley, c);
+            }
+        }
+
         // Position line (playhead) and the search range.
         self.paint_position_lines(&painter, area, &col_x, cols, light);
+        if let Some((centre, t0)) = self.search_flash {
+            let age = t0.elapsed().as_secs_f32();
+            if age >= 1.0 {
+                self.search_flash = None;
+            } else {
+                let c = icons::VIOLET.gamma_multiply(1.0 - age);
+                for side in [-256.0, 256.0] {
+                    let x = time_x(centre + side * view.step);
+                    if x > area.left() && x < area.right() {
+                        painter.add(egui::Shape::dashed_line(&[Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.5, c), 4.0, 4.0));
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        // What is playing: the played range as a band, and the moving line.
+        if self.play_rx.is_none() && self.play_position().is_none() {
+            self.play_range = None;
+        }
+        if let Some((a, b)) = self.play_range {
+            let (xa, xb) = (time_x(a), time_x(b));
+            let band = Rect::from_min_max(Pos2::new(xa.max(area.left()), area.top()), Pos2::new(xb.min(area.right()), area.bottom()));
+            if band.width() > 0.0 {
+                painter.rect_filled(band, 0.0, icons::SKY.gamma_multiply(0.12));
+            }
+            for x in [xa, xb] {
+                if x >= area.left() && x <= area.right() {
+                    painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.0, icons::SKY.gamma_multiply(0.5)));
+                }
+            }
+            if let Some(len) = timeline {
+                let w = bar_rect.width() as f64;
+                let x0 = bar_rect.left() + ((a / len).clamp(0.0, 1.0) * w) as f32;
+                let x1 = bar_rect.left() + ((b / len).clamp(0.0, 1.0) * w) as f32;
+                let r = Rect::from_min_max(Pos2::new(x0, bar_rect.bottom() - 3.0), Pos2::new(x1.max(x0 + 2.0), bar_rect.bottom()));
+                painter.rect_filled(r, 1.0, icons::SKY);
+            }
+            ctx.request_repaint();
+        }
+        if let Some(played) = self.play_position() {
+            let x = time_x(self.play_start + played);
+            if x >= area.left() && x <= area.right() {
+                painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.5, icons::SKY));
+            }
+            ctx.request_repaint();
+        }
 
         // Track labels and decoding progress.
         let label_bg = if light { Color32::from_white_alpha(215) } else { Color32::from_black_alpha(170) };
@@ -311,6 +399,12 @@ impl PitchApp {
     }
 
     fn mouse_input(&mut self, ui: &mut egui::Ui, response: &egui::Response, blocked: bool, area: Rect, cols: usize, ppp: f32, view: &View) {
+        if response.drag_started() && !blocked && ui.input(|i| i.modifiers.shift) {
+            if let Some(p) = response.interact_pointer_pos().filter(|p| area.contains(*p)) {
+                let t = view.pos + ((p.x - area.left()) as f64 * ppp as f64 - (cols / 2) as f64) * view.step;
+                self.select_segment(self.edit.active_at(t));
+            }
+        }
         if response.dragged() && !blocked {
             let dx = response.drag_delta().x as f64 * ppp as f64 * view.step;
             if ui.input(|i| i.modifiers.shift) { self.offset -= dx } else { self.pos -= dx }
@@ -531,15 +625,151 @@ impl PitchApp {
                 Stroke::NONE,
             ));
         }
-        if self.cfg.show_search_range {
-            let c = if light { Color32::from_black_alpha(60) } else { Color32::from_white_alpha(70) };
-            for side in [-256.0, 256.0] {
-                let x = col_x((cols / 2) as f64 + side);
-                if x > area.left() && x < area.right() {
-                    painter.add(egui::Shape::dashed_line(&[Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.0, c), 4.0, 4.0));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Draws the cuts; returns the labels of the gaps (cut index and rectangle), which can be clicked.
+    fn paint_cuts(&self, painter: &egui::Painter, area: Rect, bar_rect: Rect, timeline: Option<f64>, time_x: &dyn Fn(f64) -> f32, light: bool, small: &FontId) -> Vec<(usize, Rect)> {
+        let marker = if light { Color32::from_rgb(0xC2, 0x41, 0x0C) } else { icons::AMBER };
+        let overlap_color = if light { Color32::from_rgb(0x03, 0x69, 0xA1) } else { icons::SKY };
+        let edit = &self.edit;
+        let mut gap_labels = Vec::new();
+        if edit.cuts.is_empty() {
+            return gap_labels;
+        }
+        let original_color = self.sample_colors(self.cfg.color_scheme, light)[0];
+        let repeat_color = if light { Color32::from_rgb(0x7E, 0x22, 0xCE) } else { Color32::from_rgb(0xC0, 0x84, 0xFC) };
+        // The active segment: a bar along the top edge.
+        let clip = |x: f32| x.clamp(area.left(), area.right());
+        let shown = if self.hover_t.is_some() { self.shift_target() } else { self.active };
+        let (lo, hi) = edit.span(shown.min(edit.len() - 1));
+        let x0 = if lo.is_finite() { clip(time_x(lo)) } else { area.left() };
+        let x1 = if hi.is_finite() { clip(time_x(hi)) } else { area.right() };
+        if x1 > x0 {
+            painter.rect_filled(Rect::from_min_max(Pos2::new(x0, area.top()), Pos2::new(x1, area.top() + 3.0)), 0.0, overlap_color.gamma_multiply(0.7));
+        }
+        let line = Stroke::new(1.5, marker.gamma_multiply(0.85));
+        let thin = Stroke::new(1.0, marker.gamma_multiply(0.7));
+        let in_view = |x: f32| x >= area.left() && x <= area.right();
+        let placed: std::cell::RefCell<Vec<Rect>> = std::cell::RefCell::new(Vec::new());
+        let label = |text: String, x: f32, y: f32| -> Rect {
+            let galley = painter.layout_no_wrap(text, small.clone(), marker);
+            let tx = (x - galley.size().x / 2.0).clamp(area.left() + 10.0, (area.right() - galley.size().x - 10.0).max(area.left() + 10.0));
+            let size = galley.size() + Vec2::new(16.0, 8.0);
+            let mut placed = placed.borrow_mut();
+            let mut row = 0.0;
+            let r = loop {
+                let r = Rect::from_min_size(Pos2::new(tx - 8.0, y + row), size);
+                let hit = placed.iter().any(|p| p.intersects(r.expand2(Vec2::new(4.0, 0.0))));
+                if !hit || r.bottom() + size.y + 3.0 > area.bottom() {
+                    break r;
+                }
+                row += size.y + 3.0;
+            };
+            placed.push(r);
+            paint_label_box(painter, r, light);
+            painter.galley(Pos2::new(tx, r.top() + 4.0), galley, marker);
+            r
+        };
+        let second_color = self.sample_colors(self.cfg.color_scheme, light)[2];
+        let falling = Stroke::new(1.5, second_color.gamma_multiply(0.75));
+        let rising = Stroke::new(1.5, second_color);
+        let (curve_top, curve_bottom) = (area.top() + 4.0, area.top() + 32.0);
+        let label_y = area.top() + 36.0;
+        // A fade curve: the real gain sampled over `range`, clipped to the comparison area.
+        let curve = |range: (f64, f64), gain: &dyn Fn(f64) -> f64, stroke: Stroke| {
+            let (xa, xb) = (time_x(range.0), time_x(range.1));
+            let (vl, vr) = (xa.max(area.left()), xb.min(area.right()));
+            if !(xb > xa) || vr <= vl {
+                return;
+            }
+            let n = (((vr - vl) / 2.0) as usize).clamp(16, 128);
+            let points: Vec<Pos2> = (0..=n)
+                .map(|i| {
+                    let x = vl + (vr - vl) * i as f32 / n as f32;
+                    let t = range.0 + (range.1 - range.0) * ((x - xa) / (xb - xa)) as f64;
+                    let g = gain(t).clamp(0.0, 1.0) as f32;
+                    Pos2::new(x, curve_bottom + (curve_top - curve_bottom) * g)
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, stroke));
+        };
+        for j in edit.joins() {
+            let (xe, xs) = (time_x(j.e), time_x(j.s));
+            match j.kind {
+                crate::cut::JoinKind::Seamless => {
+                    if in_view(xe) {
+                        painter.line_segment([Pos2::new(xe, area.top()), Pos2::new(xe, area.bottom())], line);
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![Pos2::new(xe - 4.0, area.bottom() + 5.0), Pos2::new(xe + 4.0, area.bottom() + 5.0), Pos2::new(xe, area.bottom())],
+                            marker,
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+                crate::cut::JoinKind::Gap => {
+                    let (l, r) = (clip(xe), clip(xs));
+                    let tint = match j.mode {
+                        crate::cut::GapMode::Silence => marker.gamma_multiply(0.16),
+                        crate::cut::GapMode::Repeat => repeat_color.gamma_multiply(0.22),
+                        crate::cut::GapMode::Original => original_color.gamma_multiply(0.2),
+                    };
+                    if r > l || in_view(xe) || in_view(xs) {
+                        painter.rect_filled(Rect::from_min_max(Pos2::new(l, area.top()), Pos2::new(r.max(l + 1.0), area.bottom())), 0.0, tint);
+                    }
+                    for x in [xe, xs] {
+                        if in_view(x) {
+                            painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], thin);
+                        }
+                    }
+                    // Gain curves: the left segment down, the right one up and, for the original, the fill.
+                    curve(j.a_fade, &|t| j.out_gain(t), falling);
+                    curve(j.b_fade, &|t| j.in_gain(t), rising);
+                    if j.mode == crate::cut::GapMode::Original {
+                        let range = (j.fill_in.0, j.fill_out.1);
+                        curve(range, &|t| j.fill_gain(t), Stroke::new(1.5, original_color));
+                    }
+                    if r >= area.left() && l <= area.right() {
+                        let text = format!("gap {:.3} ms \u{b7} {}", (j.s - j.e) * 1000.0, j.mode.label());
+                        let rect = label(text, (l + r) / 2.0, label_y);
+                        painter.rect_stroke(rect, 5.0, Stroke::new(1.0, marker.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                        gap_labels.push((j.index, rect));
+                    }
+                }
+                crate::cut::JoinKind::Overlap => {
+                    let (xl, xh) = (time_x(j.a_fade.0), time_x(j.a_fade.1));
+                    let (l, r) = (clip(xl), clip(xh));
+                    painter.rect_filled(Rect::from_min_max(Pos2::new(l, area.top()), Pos2::new(r.max(l + 1.0), area.bottom())), 0.0, overlap_color.gamma_multiply(0.18));
+                    for x in [xl, xh] {
+                        if in_view(x) {
+                            painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], thin);
+                        }
+                    }
+                    curve(j.a_fade, &|t| j.out_gain(t), falling);
+                    curve(j.b_fade, &|t| j.in_gain(t), rising);
+                    if r >= area.left() && l <= area.right() {
+                        label(format!("overlap {:.3} ms", (j.e - j.s) * 1000.0), (l + r) / 2.0, label_y);
+                    }
+                }
+            }
+            if let Some(len) = timeline {
+                let bx = |t: f64| bar_rect.left() + ((t / len).clamp(0.0, 1.0) as f32) * bar_rect.width();
+                match j.kind {
+                    crate::cut::JoinKind::Seamless => {
+                        painter.line_segment([Pos2::new(bx(j.e), bar_rect.top()), Pos2::new(bx(j.e), bar_rect.bottom())], Stroke::new(1.5, marker));
+                    }
+                    kind => {
+                        let (a, b) = if kind == crate::cut::JoinKind::Gap { (j.e, j.s) } else { (j.a_fade.0, j.a_fade.1) };
+                        let color = if kind == crate::cut::JoinKind::Gap { marker } else { overlap_color };
+                        let (xa, xb) = (bx(a), bx(b));
+                        painter.rect_filled(Rect::from_min_max(Pos2::new(xa, bar_rect.top()), Pos2::new(xb.max(xa + 2.0), bar_rect.bottom())), 1.0, color.gamma_multiply(0.6));
+                        let m = bx(j.mid());
+                        painter.line_segment([Pos2::new(m, bar_rect.top()), Pos2::new(m, bar_rect.bottom())], Stroke::new(1.5, marker));
+                    }
                 }
             }
         }
+        gap_labels
     }
 
     fn paint_track_labels(&self, ui: &egui::Ui, ctx: &egui::Context, painter: &egui::Painter, area: Rect, spec_rect: Rect, light: bool, small: &FontId, label_text: Color32) {
@@ -621,6 +851,128 @@ impl PitchApp {
         }
     }
 
+    /// The Steps button: how far the movement keys move the timeline and the second track.
+    fn steps_menu(&mut self, ui: &mut egui::Ui) {
+        let steps = format!("{} / {} / {} / {}", self.step_text(0), self.step_text(1), self.step_text(2), self.step_text(3));
+        ui.menu_button(rich(icons::MOVE_HORIZONTAL, icons::ORANGE, "Steps", ui), |ui| {
+            ui.horizontal(|ui| {
+                let mut unit = self.cfg.step_unit;
+                ui.selectable_value(&mut unit, StepUnit::Columns, "Columns")
+                    .on_hover_text("The steps follow the time zoom");
+                ui.selectable_value(&mut unit, StepUnit::Ms, "Milliseconds")
+                    .on_hover_text("The steps stay the same at any zoom");
+                self.set_step_unit(unit);
+            });
+            ui.add_space(4.0);
+            let (suffix, max) = match self.cfg.step_unit {
+                StepUnit::Columns => (" col", 1_000_000.0),
+                StepUnit::Ms => (" ms", 3_600_000.0),
+            };
+            let col_ms = self.step() * 1000.0;
+            egui::Grid::new("steps_grid").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
+                for (i, keys) in ["Left / Right", "Up / Down", "PgUp / PgDn", "[ / ]"].iter().enumerate() {
+                    ui.label(RichText::new(*keys).strong());
+                    let v = &mut self.cfg.move_steps[i];
+                    let speed = (*v * 0.02).max(0.01);
+                    ui.add(egui::DragValue::new(v).range(0.001..=max).speed(speed).max_decimals(3).suffix(suffix));
+                    let other = match self.cfg.step_unit {
+                        StepUnit::Columns => format_ms(*v * col_ms),
+                        StepUnit::Ms => format!("{} columns", trim_num(*v / col_ms)),
+                    };
+                    ui.label(RichText::new(format!("= {other}")).weak());
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("With Shift the same keys move the second track.").small().weak());
+            if ui.button(rich(icons::ROTATE_CCW, icons::ORANGE, "Default: 1 / 10 / 100 / 1000 columns", ui)).clicked() {
+                self.cfg.step_unit = StepUnit::Columns;
+                self.cfg.move_steps = crate::config::DEFAULT_MOVE_STEPS;
+            }
+        })
+        .response
+        .on_hover_text(format!("How far the movement keys move: {steps}"));
+    }
+
+    /// Play / stop button and the Playback menu (length, volume, channels).
+    /// Volume slider of the track in `slot`; saved to the file's settings when the change is committed.
+    fn volume_slider(&mut self, ui: &mut egui::Ui, slot: usize) {
+        let enabled = self.tracks[slot].is_some();
+        let mut db = self.tracks[slot].as_ref().map_or(0.0, |t| t.volume_db);
+        let response = ui.add_enabled(enabled, egui::Slider::new(&mut db, -24.0..=12.0).step_by(1.0).suffix(" dB"));
+        let Some(track) = self.tracks[slot].as_mut() else { return };
+        if response.changed() {
+            track.volume_db = db;
+        }
+        if response.drag_stopped() || (response.changed() && !response.dragged()) {
+            crate::source::FileSettings { play_volume_db: track.volume_db }.save(&crate::source::settings_file(&track.path, &track.stream));
+        }
+    }
+
+    fn playback_controls(&mut self, ui: &mut egui::Ui, size: Vec2) {
+        let playing = self.play_position().is_some() || self.play_rx.is_some();
+        let (glyph, tip) = if playing { (icons::SQUARE, "Stop (Esc)") } else { (icons::PLAY, "Play from the position line, what the box right of this button says (P plays from the mouse position)") };
+        let any = self.tracks.iter().any(Option::is_some);
+        let btn = egui::Button::new(icons::icon(glyph, icons::GREEN)).min_size(size);
+        if ui.add_enabled(any || playing, btn).on_hover_text(tip).clicked() {
+            if playing {
+                self.stop_play();
+            } else {
+                self.play(Which::Both, Filter::None);
+            }
+        }
+        let mode_label = |m: PlayMode| match m {
+            PlayMode::Second => "Second",
+            PlayMode::Both => "Both",
+            PlayMode::Split => "L / R",
+        };
+        egui::ComboBox::from_id_salt("play_mode")
+            .selected_text(mode_label(self.cfg.play_mode))
+            .width(60.0)
+            .show_ui(ui, |ui| {
+                for (m, tip) in [
+                    (PlayMode::Second, "Only the second track"),
+                    (PlayMode::Both, "Both tracks at the same time, mixed"),
+                    (PlayMode::Split, "Original left, second track right"),
+                ] {
+                    ui.selectable_value(&mut self.cfg.play_mode, m, mode_label(m)).on_hover_text(tip);
+                }
+            })
+            .response
+            .on_hover_text("What P, O, L and the play button play");
+        let vols = [0, 1].map(|i| self.tracks[i].as_ref().map_or(0.0, |t| t.volume_db));
+        let summary = format!("{:.2} s, {:+.0} / {:+.0} dB", self.cfg.play_seconds, vols[0], vols[1]);
+        ui.menu_button(rich(icons::HEADPHONES, icons::GREEN, "Playback", ui), |ui| {
+            egui::Grid::new("playback_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label(RichText::new("Length").strong());
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.cfg.play_seconds).range(0.5..=60.0).speed(0.05).max_decimals(2).suffix(" s"));
+                    if ui.small_button("Default").on_hover_text("5 s").clicked() {
+                        self.cfg.play_seconds = crate::playback::DEFAULT_SECONDS;
+                    }
+                });
+                ui.end_row();
+                ui.label(RichText::new("Original").strong());
+                self.volume_slider(ui, 0);
+                ui.end_row();
+                ui.label(RichText::new("Second track").strong());
+                self.volume_slider(ui, 1);
+                ui.end_row();
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("P as set · Shift+P original · Ctrl+P second\nO only the differences · L only the matching part · Esc stop")
+                    .small()
+                    .weak(),
+            );
+            if self.cfg.decode_mode == DecodeMode::Upfront {
+                ui.label(RichText::new(format!("Plays the {} kHz mixdown: a higher upfront rate sounds better.", self.cfg.upfront_rate / 1000)).small().weak());
+            }
+        })
+        .response
+        .on_hover_text(format!("Playback: {summary}"));
+    }
+
     fn controls_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, row_rect: Rect, row_h: f32, bar_gap: f32, controls_wrapped: bool) {
         let freq_view = self.view();
         let small = Vec2::new(row_h, row_h);
@@ -643,6 +995,10 @@ impl PitchApp {
             if ui.add_enabled(this.cfg.brightness < 4000.0, btn(icons::PLUS)).on_hover_text("Brighter").clicked() {
                 this.brighter();
             }
+            ui.separator();
+            this.steps_menu(ui);
+            ui.separator();
+            this.playback_controls(ui, small);
         };
         let group_b = |this: &mut Self, ui: &mut egui::Ui| {
             let btn = |t: &str| egui::Button::new(t).min_size(small);

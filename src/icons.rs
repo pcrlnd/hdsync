@@ -17,7 +17,6 @@ pub const MONITOR: &str = "\u{e11d}";
 pub const SUN_MOON: &str = "\u{e2b2}";
 pub const ZOOM_IN: &str = "\u{e1b6}";
 pub const ZOOM_OUT: &str = "\u{e1b7}";
-pub const SCAN_SEARCH: &str = "\u{e537}";
 pub const CIRCLE_HELP: &str = "\u{e082}";
 pub const INFO: &str = "\u{e0f9}";
 pub const KEYBOARD: &str = "\u{e284}";
@@ -51,6 +50,14 @@ pub const CIRCLE_X: &str = "\u{e084}";
 pub const SLIDERS: &str = "\u{e29a}";
 pub const TYPE: &str = "\u{e198}";
 pub const PAINTBRUSH: &str = "\u{e2e7}";
+pub const SCISSORS: &str = "\u{e14e}";
+pub const FILE_OUTPUT: &str = "\u{e0c8}";
+pub const FILE_INPUT: &str = "\u{e0c5}";
+pub const ERASER: &str = "\u{e28f}";
+pub const MOVE_HORIZONTAL: &str = "\u{e1c6}";
+pub const PLAY: &str = "\u{e13c}";
+pub const SQUARE: &str = "\u{e167}";
+pub const HEADPHONES: &str = "\u{e0f1}";
 
 // A bright palette. Each icon keeps its colour in both themes,
 // so the shades are picked to read on dark and on light backgrounds.

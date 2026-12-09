@@ -11,12 +11,14 @@ use std::sync::atomic::Ordering;
 impl PitchApp {
     pub(super) fn windows(&mut self, ctx: &egui::Context) {
         self.custom_colors_window(ctx);
+        self.gap_popup_window(ctx);
 
         if let Some(picker) = &mut self.picker {
             let mut open = true;
             let mut chosen = None;
             egui::Window::new(RichText::new(format!("{}  Choose an audio stream", icons::AUDIO_WAVEFORM)))
                 .collapsible(false)
+                .title_frame(title_frame(ctx))
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .open(&mut open)
@@ -47,16 +49,26 @@ impl PitchApp {
             let body = egui::TextStyle::Body.resolve(&ctx.global_style());
             let style = ctx.global_style();
             let item_gap = style.spacing.item_spacing.y;
+            let rows: Vec<(&[&str], String)> = SHORTCUTS
+                .iter()
+                .map(|(keys, what)| {
+                    let mut what = (*what).to_owned();
+                    for i in 0..4 {
+                        what = what.replace(&format!("{{{i}}}"), &self.step_text(i));
+                    }
+                    (*keys, what)
+                })
+                .collect();
             let (mut key_w, mut what_w, mut content_h) = (0.0f32, 0.0f32, 0.0f32);
             ctx.fonts_mut(|f| {
-                for (keys, what) in SHORTCUTS {
+                for (keys, what) in &rows {
                     let mut keys_h = 0.0;
                     for (i, k) in keys.iter().enumerate() {
                         let g = f.layout_no_wrap((*k).to_owned(), body.clone(), Color32::WHITE);
                         key_w = key_w.max(g.size().x);
                         keys_h += g.size().y + if i > 0 { item_gap } else { 0.0 };
                     }
-                    let g = f.layout_no_wrap((*what).to_owned(), body.clone(), Color32::WHITE);
+                    let g = f.layout_no_wrap(what.clone(), body.clone(), Color32::WHITE);
                     what_w = what_w.max(g.size().x);
                     content_h += keys_h.max(g.size().y) + 4.0;
                 }
@@ -68,22 +80,26 @@ impl PitchApp {
             let want_h = (content_h + margin.y + title_h + bar + 8.0).ceil().min((ctx.content_rect().height() * 0.85).floor());
             egui::Window::new(RichText::new(format!("{}  Keyboard shortcuts", icons::KEYBOARD)))
                 .collapsible(false)
+                .title_frame(title_frame(ctx))
                 .resizable(true)
                 .default_size([want_w, want_h])
+                .min_width(key_w + 200.0 + margin.x + bar + 18.0)
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        let desc_w = (ui.available_width() - key_w - 18.0 - bar).max(150.0);
                         egui::Grid::new("keys").num_columns(2).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
-                            for (keys, what) in SHORTCUTS {
+                            for (keys, what) in &rows {
                                 // ui.vertical fills the whole cell and lays out from the top, so
                                 // the description lines up with the first key line.
                                 ui.vertical(|ui| {
-                                    for k in *keys {
+                                    for k in keys.iter() {
                                         ui.add(egui::Label::new(RichText::new(*k).strong()).extend());
                                     }
                                 });
                                 ui.vertical(|ui| {
-                                    ui.add(egui::Label::new(*what).extend());
+                                    ui.set_max_width(desc_w);
+                                    ui.add(egui::Label::new(what.as_str()).wrap());
                                 });
                                 ui.end_row();
                             }
@@ -97,6 +113,7 @@ impl PitchApp {
             let mut open = true;
             egui::Window::new("About")
                 .collapsible(false)
+                .title_frame(title_frame(ctx))
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .open(&mut open)
@@ -127,6 +144,7 @@ impl PitchApp {
             let changelog = &self.changelog;
             egui::Window::new(RichText::new(format!("{}  Changelog", icons::SCROLL_TEXT)))
                 .collapsible(false)
+                .title_frame(title_frame(ctx))
                 .resizable(true)
                 .default_size([560.0, 420.0])
                 .open(&mut open)
@@ -167,6 +185,7 @@ impl PitchApp {
             };
             egui::Window::new(RichText::new(format!("{}  Update available", icons::SCROLL_TEXT)))
                 .collapsible(false)
+                .title_frame(title_frame(ctx))
                 .resizable(true)
                 .default_size([560.0, 420.0])
                 .open(&mut open)
@@ -234,27 +253,46 @@ impl PitchApp {
 
 const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["Mouse wheel", "Drag", "Drag in the overview bar"], "Move the timeline"),
-    (&["Left / Right"], "Move by 1 column (picture moves with the arrow)"),
-    (&["Up / Down"], "Move by 10 columns"),
-    (&["PgUp / PgDn"], "Move by 100 columns"),
-    (&["[ / ]"], "Move by 1000 columns"),
+    (&["Left / Right"], "Move by {0} (picture moves with the arrow)"),
+    (&["Up / Down"], "Move by {1}"),
+    (&["PgUp / PgDn"], "Move by {2}"),
+    (&["[ / ]"], "Move by {3}"),
+    (&["Steps button below the overview bar"], "Set how far these keys move"),
     (
         &["Shift + the keys above", "Shift + drag"],
-        "Move only the second track",
+        "Move only the second track: the segment under the mouse (the one at the position line when the mouse is not over the picture)",
     ),
     (&["Click in the overview bar"], "Jump to that time"),
     (&["Home / End, 0"], "Go to the start / end"),
     (&["1 ... 9"], "Go to 10% ... 90%"),
-    (&["Shift+0"], "Reset the delay"),
+    (&["Shift+0"], "Reset the delay (of the segment under the mouse)"),
     (&["+ / -", "Shift + wheel / pinch"], "Zoom the time axis around the mouse pointer"),
     (&["Ctrl + / Ctrl -"], "Brighter / darker"),
     (&["R"], "Cycle resample, time-stretch, untouched"),
     (&["S"], "Search the delay (one column precision)"),
-    (&["Shift+S"], "Search the delay to 1 ms"),
+    (&["Shift+S"], "Search the delay to 1 ms (S searches the segment under the mouse, or at the position line, around the mouse position; around the position line when the mouse is not over the picture)"),
     (&["Ctrl+S"], "Search the delay to 1 sample"),
     (&["E"], "Cycle the level meter: RMS, peak, off"),
+    (&["P"], "Play from the mouse position, or the position line when the mouse is not over the picture, as the box right of the play button says (second track / both mixed / original left, second right)"),
+    (&["Shift+P / Ctrl+P"], "Play from the mouse position only the original / the second track"),
+    (&["O / Shift+O"], "Play from the mouse position only where the tracks differ (as the play mode / the original)"),
+    (&["L / Shift+L / Ctrl+L"], "Play from the mouse position only where the tracks match (as the play mode / original / second)"),
+    (&["Esc", "Space"], "Stop playing (Esc also leaves the cut tool)"),
+    (&["C"], "Cut the second track: switch to the cut tool and click where to cut (Esc leaves it), or, with the Cut at the position line setting, cut at the position line"),
+    (&["Shift+C"], "Line the segment under the mouse up with the one before it"),
+    (&["Backspace"], "Jump to the last cut and back"),
+    (&["Delete"], "Remove the cut nearest to the position line"),
+    (&["Ctrl+E / Ctrl+Shift+E"], "Export the cut second track with its project file / write only the project file"),
     (&["Ctrl+O / Ctrl+Shift+O"], "Open the original / second track"),
     (&["Wheel on the frequency scrollbar"], "Scroll the frequency range"),
     (&["Drag the divider"], "Resize the spectrogram and the level meter"),
     (&["F1"], "Show this list"),
 ];
+
+/// Frame of the window title bars: the default window frame with a smaller vertical margin
+/// (the title bar height is the heading row height plus the frame's vertical margin).
+pub(super) fn title_frame(ctx: &egui::Context) -> egui::Frame {
+    let style = ctx.global_style();
+    let x = style.spacing.window_margin.left;
+    egui::Frame::window(&style).inner_margin(egui::Margin::symmetric(x, 1))
+}

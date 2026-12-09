@@ -1,4 +1,8 @@
-use crate::config::{ColorScheme, Config, DecodeMode, FontChoice, Normalize, Theme};
+use crate::config::{ColorScheme, Config, DecodeMode, FontChoice, Normalize, PlayMode, StretchMode, Theme};
+use crate::cut::Edit;
+use crate::export;
+use crate::project;
+use crate::playback::{self, Filter, Which};
 use crate::ffmpeg::{self, AudioStream, Tools};
 use crate::icons;
 use crate::render::{self, Renderer, View};
@@ -17,6 +21,7 @@ use std::time::{Duration, Instant};
 mod canvas;
 mod changelog;
 mod colors;
+mod gaps;
 mod input;
 mod menus;
 mod windows;
@@ -38,6 +43,8 @@ struct Track {
     source: Arc<dyn SampleSource>,
     progress: Option<Arc<Progress>>,
     on_demand: Option<Arc<OnDemandSource>>,
+    /// Playback volume in dB, remembered per file in the cache folder.
+    volume_db: f32,
 }
 
 impl Track {
@@ -104,7 +111,6 @@ pub struct PitchApp {
     pos: f64,
     toolbar_widths: [f32; 2],
     controls_widths: [f32; 2],
-    start_view: bool,
     offset: f64,
     ratio: f64,
     cache: Arc<ColumnCache>,
@@ -136,6 +142,37 @@ pub struct PitchApp {
     applied_font: FontChoice,
     zoom_accum: f32,
     last_area: Option<(Rect, usize)>,
+    /// The segments of the second track. `offset` is the editable offset of segment `active`.
+    edit: Edit,
+    /// The segment at the position line (see `sync_edit`).
+    active: usize,
+    /// The position `active` was computed for.
+    active_pos: f64,
+    /// Timeline time under the mouse pointer while it is over the comparison area.
+    hover_t: Option<f64>,
+    /// Centre (timeline seconds) and start of the brief search-range flash shown when a search uses a centre other than the position line.
+    search_flash: Option<(f64, std::time::Instant)>,
+    /// The segment the running search was started for.
+    search_segment: usize,
+    /// Cut mode: the next click in the comparison cuts the second track there.
+    cut_mode: bool,
+    /// The gap settings popup: the cut it is for and where it opens.
+    gap_popup: Option<(usize, egui::Pos2)>,
+    /// The last cut made (its position in `u`), where Backspace jumps to.
+    last_cut: Option<f64>,
+    /// Where Backspace jumps back to after it jumped to the last cut.
+    jump_back: Option<f64>,
+    exporting: Option<export::Running>,
+    /// Audio output, opened the first time something is played.
+    player: Option<playback::Player>,
+    /// Playback being prepared: the frames and the position they start at.
+    play_rx: Option<Receiver<(Vec<[f32; 2]>, f64)>>,
+    /// Position on the original where the current playback started.
+    play_start: f64,
+    /// Time range being played or prepared, highlighted on the canvas.
+    play_range: Option<(f64, f64)>,
+    /// Files from the command line still to open: (slot, path).
+    pending_open: Vec<(usize, PathBuf)>,
 }
 
 enum ChangelogState {
@@ -159,7 +196,8 @@ enum UpdateState {
 
 
 impl PitchApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
+        crate::console::set_context(&cc.egui_ctx);
         let cfg = Config::load();
         let font_problem = icons::install_fonts(&cc.egui_ctx, cfg.font);
         cc.egui_ctx.set_zoom_factor(cfg.ui_scale as f32 / 100.0);
@@ -176,6 +214,8 @@ impl PitchApp {
             )
         });
         let (cfg_scale, cfg_font) = (cfg.ui_scale, cfg.font);
+        // A single argument that is a project file opens the project instead of the two tracks.
+        let project_file = Some(&files).filter(|f| f.len() == 1).map(|f| f[0].clone()).filter(|f| project::is_project(f));
         let mut app = Self {
             bracket_keys: vec![(Key::F, true), (Key::G, false)],
             #[cfg(debug_assertions)]
@@ -194,7 +234,6 @@ impl PitchApp {
             pos: 0.0,
             toolbar_widths: [0.0, 0.0],
             controls_widths: [0.0, 0.0],
-            start_view: true,
             offset: 0.0,
             renderer: Renderer::new(&cc.egui_ctx, cache.clone()),
             cache,
@@ -213,6 +252,22 @@ impl PitchApp {
             show_about: false,
             show_custom_colors: false,
             custom_hsv: [[0.0; 3]; 3],
+            edit: Edit::new(0.0),
+            active: 0,
+            active_pos: 0.0,
+            hover_t: None,
+            search_flash: None,
+            search_segment: 0,
+            cut_mode: false,
+            gap_popup: None,
+            last_cut: None,
+            jump_back: None,
+            exporting: None,
+            player: None,
+            play_rx: None,
+            play_start: 0.0,
+            play_range: None,
+            pending_open: if project_file.is_some() { Vec::new() } else { files.into_iter().enumerate().take(2).collect() },
             show_changelog: false,
             changelog: ChangelogState::Idle,
             show_update: false,
@@ -243,6 +298,9 @@ impl PitchApp {
         }
         if app.tools.is_none() {
             app.error("ffmpeg and ffprobe were not found. Put them next to pitchcompare or in your PATH, or choose their folder in Decoding > ffmpeg folder…");
+        }
+        if let Some(list) = project_file {
+            app.open_project(&list);
         }
         app
     }
@@ -277,11 +335,15 @@ impl PitchApp {
     }
 
     fn info(&mut self, text: impl Into<String>) {
-        self.message = Some((text.into(), false, Instant::now()));
+        let text = text.into();
+        crate::console::log(&text);
+        self.message = Some((text, false, Instant::now()));
     }
 
     fn error(&mut self, text: impl Into<String>) {
-        self.message = Some((text.into(), true, Instant::now()));
+        let text = text.into();
+        crate::console::log(format!("error: {text}"));
+        self.message = Some((text, true, Instant::now()));
     }
 
     fn update_ratio(&mut self) {
@@ -324,7 +386,7 @@ impl PitchApp {
         });
         View {
             pos: self.pos,
-            offset: self.offset,
+            edit: self.edit.clone(),
             step: self.step(),
             mode: self.cfg.stretch_mode,
             ratio: self.ratio,
@@ -393,6 +455,7 @@ impl PitchApp {
 
     fn make_source(&self, path: &Path, stream: &AudioStream, ctx: &egui::Context) -> Option<Track> {
         let tools = self.tools.as_ref()?;
+        let volume_db = source::FileSettings::load(&source::settings_file(path, stream)).play_volume_db;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         Some(match self.cfg.decode_mode {
             DecodeMode::Upfront => {
@@ -404,6 +467,7 @@ impl PitchApp {
                     progress: Some(src.progress.clone()),
                     source: src,
                     on_demand: None,
+                    volume_db,
                 }
             }
             DecodeMode::OnDemand => {
@@ -415,6 +479,7 @@ impl PitchApp {
                     progress: None,
                     source: src.clone(),
                     on_demand: Some(src),
+                    volume_db,
                 }
             }
         })
@@ -428,10 +493,10 @@ impl PitchApp {
         }
         if slot == 1 {
             self.offset = 0.0;
+            self.clear_cuts();
         }
         if self.tracks.iter().all(Option::is_none) {
             self.pos = 0.0;
-            self.start_view = true;
         }
         self.info(format!("Opened {} ({})", track.name, track.stream.describe()));
         self.tracks[slot] = Some(track);
@@ -456,7 +521,10 @@ impl PitchApp {
         for slot in 0..2 {
             if let Some(old) = self.tracks[slot].take() {
                 self.cache.forget_source(old.source.id());
-                self.tracks[slot] = self.make_source(&old.path, &old.stream, &ctx);
+                self.tracks[slot] = self.make_source(&old.path, &old.stream, &ctx).map(|mut t| {
+                    t.volume_db = old.volume_db;
+                    t
+                });
             }
         }
         self.last_key = None;
@@ -492,8 +560,8 @@ impl PitchApp {
         self.texture = None;
         self.last_key = None;
         self.pos = 0.0;
-        self.start_view = true;
         self.offset = 0.0;
+        self.clear_cuts();
     }
 
     fn clear_cache(&mut self) {
@@ -519,6 +587,409 @@ impl PitchApp {
         self.info(format!("Removed {removed} cached files ({:.1} MB)", freed as f64 / 1e6));
     }
 
+    // ---------------------------------------------------------------- cutting
+
+    /// Back to one segment with the current offset.
+    fn clear_cuts(&mut self) {
+        self.edit = Edit::new(self.offset);
+        self.active = 0;
+        self.active_pos = self.pos;
+        self.cut_mode = false;
+        self.gap_popup = None;
+        self.last_cut = None;
+        self.jump_back = None;
+    }
+
+    /// Keeps `offset` (what the movement code edits) and the active segment in step: a changed `offset` is
+    /// written to the active segment; when the position line moved, the active segment is the one there and
+    /// its offset is loaded. Moving the second track never switches the segment.
+    fn sync_edit(&mut self) {
+        if self.active >= self.edit.len() {
+            self.active = self.edit.len() - 1;
+        }
+        if self.edit.offsets[self.active] != self.offset {
+            self.edit.offsets[self.active] = self.offset;
+        }
+        if self.pos != self.active_pos {
+            self.recompute_active();
+        }
+    }
+
+    /// Makes segment `k` the editable one and keeps it until the position line moves.
+    fn select_segment(&mut self, k: usize) {
+        self.sync_edit();
+        let k = k.min(self.edit.len() - 1);
+        self.active = k;
+        self.active_pos = self.pos;
+        self.offset = self.edit.offsets[k];
+    }
+
+    /// The segment a Shift move affects: the one under the mouse, else the one at the position line.
+    fn shift_target(&self) -> usize {
+        self.edit.active_at(self.hover_t.unwrap_or(self.pos))
+    }
+
+    /// The active segment is the one at the position line; its offset becomes the editable one.
+    fn recompute_active(&mut self) {
+        self.active = self.edit.active_at(self.pos);
+        self.active_pos = self.pos;
+        self.offset = self.edit.offsets[self.active];
+    }
+
+    /// C / the scissors button: cuts at the position line, or switches cut mode on or off (see `Config::cut_at`).
+    fn toggle_cut_mode(&mut self) {
+        if self.cfg.cut_at == crate::config::CutAt::Position && !self.cut_mode {
+            if self.tracks[1].is_none() {
+                self.error("Open the second track to cut it.");
+            } else {
+                self.cut_at(self.pos);
+            }
+        } else if self.cut_mode {
+            self.cut_mode = false;
+        } else if self.tracks[1].is_none() {
+            self.error("Open the second track to cut it.");
+        } else {
+            self.cut_mode = true;
+        }
+    }
+
+    /// A click in cut mode: cuts the second track at timeline time `t`.
+    fn cut_at(&mut self, t: f64) {
+        self.sync_edit();
+        let fill = self.cfg.new_gap_fill();
+        match self.edit.split(t, 0.010, fill) {
+            Ok(j) => {
+                self.cfg.remember_gap(&fill);
+                self.cut_mode = false;
+                self.gap_popup = None;
+                self.last_cut = Some(self.edit.cuts[j]);
+                self.recompute_active();
+                self.info(format!("Cut {} at {}", j + 1, canvas::format_time(t, true)));
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Shift+C: lines the active segment up with the one before it (removes the gap or overlap at its left join).
+    fn align_with_previous(&mut self) {
+        self.sync_edit();
+        if self.active == 0 {
+            return;
+        }
+        self.offset = self.edit.offsets[self.active - 1];
+        self.edit.offsets[self.active] = self.offset;
+        self.info(format!("Segment {} lined up with the one before: delay {:+.3} ms", self.active + 1, -self.offset * 1000.0));
+    }
+
+    /// Backspace: jumps to the start of the segment after the last cut made, and back again.
+    fn jump_to_cut(&mut self) {
+        self.sync_edit();
+        if let Some(back) = self.jump_back.take() {
+            self.pos = back;
+        } else if let Some(u) = self.last_cut {
+            if let Some(j) = self.edit.cuts.iter().position(|c| (c - u).abs() < 1e-9) {
+                self.jump_back = Some(self.pos);
+                self.pos = self.edit.join(j).s;
+            }
+        }
+    }
+
+    /// Delete: removes the cut nearest to the position line, if it is within 5 columns.
+    fn delete_cut(&mut self) {
+        self.sync_edit();
+        let near = self
+            .edit
+            .joins()
+            .iter()
+            .map(|j| (j.index, ((j.e + j.s) / 2.0 - self.pos).abs()))
+            .filter(|(_, d)| *d <= 5.0 * self.step())
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        match near {
+            Some((j, _)) => {
+                let u = self.edit.cuts[j];
+                let t = self.edit.join(j).e;
+                self.edit.remove_cut(j);
+                self.gap_popup = None;
+                if self.last_cut.is_some_and(|l| (l - u).abs() < 1e-9) {
+                    self.last_cut = None;
+                    self.jump_back = None;
+                }
+                self.recompute_active();
+                self.info(format!("Removed the cut at {}", canvas::format_time(t, true)));
+            }
+            None => self.error("No cut at the position line."),
+        }
+    }
+
+    // ---------------------------------------------------------------- playback
+
+    /// P / O / L: plays from the mouse position, or from the position line when the mouse is not over the picture.
+    fn play(&mut self, which: Which, filter: Filter) {
+        self.sync_edit();
+        if self.play_rx.is_some() {
+            return;
+        }
+        let which = if which == Which::Both && self.cfg.play_mode == PlayMode::Second { Which::Second } else { which };
+        let tracks = self.sources();
+        let needed = match which {
+            Which::Original => tracks[0].is_some(),
+            Which::Second => tracks[1].is_some(),
+            Which::Both => tracks.iter().any(Option::is_some),
+        };
+        if !needed {
+            self.error("Open the track to play it.");
+            return;
+        }
+        if filter != Filter::None && tracks.iter().any(Option::is_none) {
+            self.error("O and L compare the tracks: open both.");
+            return;
+        }
+        if self.player.is_none() {
+            match playback::Player::open() {
+                Ok(p) => self.player = Some(p),
+                Err(e) => {
+                    self.error(e);
+                    return;
+                }
+            }
+        }
+        let out_rate = self.player.as_ref().map_or(48_000, |p| p.rate());
+        let volumes = [0, 1].map(|i| self.tracks[i].as_ref().map_or(0.0, |t| t.volume_db));
+        let gains = volumes.map(|v| 10f32.powf(v / 20.0));
+        let req = playback::Request {
+            tracks,
+            start: self.hover_t.unwrap_or(self.pos),
+            seconds: self.cfg.play_seconds,
+            out_rate,
+            which,
+            filter,
+            edit: self.edit.clone(),
+            ratio: self.ratio,
+            mode: self.cfg.stretch_mode,
+            gains,
+            split: self.cfg.play_mode == PlayMode::Split,
+        };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = self.ctx_handle();
+        std::thread::spawn(move || {
+            let frames = playback::render(&req);
+            let _ = tx.send((frames, req.start));
+            ctx.request_repaint();
+        });
+        let start = self.hover_t.unwrap_or(self.pos);
+        self.play_range = Some((start, start + self.cfg.play_seconds));
+        self.play_rx = Some(rx);
+    }
+
+    fn poll_play(&mut self) {
+        let Some(rx) = &self.play_rx else { return };
+        match rx.try_recv() {
+            Ok((frames, start)) => {
+                self.play_rx = None;
+                if let Some(p) = &self.player {
+                    self.play_range = Some((start, start + frames.len() as f64 / p.rate() as f64));
+                    p.play(frames);
+                    self.play_start = start;
+                }
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.play_rx = None;
+                self.play_range = None;
+            }
+        }
+    }
+
+    /// Seconds played, while something plays.
+    fn play_position(&self) -> Option<f64> {
+        self.player.as_ref().and_then(playback::Player::position)
+    }
+
+    fn stop_play(&mut self) {
+        self.play_range = None;
+        if let Some(p) = &self.player {
+            p.stop();
+        }
+    }
+
+    // ---------------------------------------------------------------- export
+
+    fn export_dialog(&mut self) {
+        if self.exporting.is_some() {
+            return;
+        }
+        self.sync_edit();
+        let Some(track) = self.tracks[1].as_ref() else {
+            self.error("Open the second track to export it.");
+            return;
+        };
+        let Some(tools) = self.tools.clone() else {
+            self.error("ffmpeg was not found.");
+            return;
+        };
+        if self.cfg.stretch_mode != StretchMode::Untouched && tools.sox.is_none() {
+            self.error("sox was not found: put it next to ffmpeg or pitchcompare, or add it to PATH.");
+            return;
+        }
+        let stem = track.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export the cut second track")
+            .add_filter("WAV", &["wav"])
+            .set_file_name(format!("{stem}_cut.wav"));
+        if let Some(dir) = track.path.parent() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(output) = dialog.save_file() else { return };
+        let job = self.export_job(output.clone());
+        let list = export::project_path(&output, &job.input);
+        if let Err(e) = std::fs::write(&list, export::project_text(&job, &self.list_meta())) {
+            self.error(format!("Cannot write {}: {e}", list.display()));
+            return;
+        }
+        match export::start(&tools, job, self.ctx_handle()) {
+            Ok(running) => {
+                self.info(format!("Exporting to {}", output.display()));
+                self.exporting = Some(running);
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// The export of the second track (which must be open) to `output`.
+    fn export_job(&self, output: PathBuf) -> export::Job {
+        let track = self.tracks[1].as_ref().expect("second track");
+        export::Job {
+            input: track.path.clone(),
+            stream: track.stream.clone(),
+            mode: self.cfg.stretch_mode,
+            factor: self.ratio,
+            edit: self.edit.clone(),
+            output,
+            duration: track.duration(),
+            original: self.tracks[0].as_ref().map(|t| (t.path.clone(), t.stream.clone())),
+        }
+    }
+
+    fn list_meta(&self) -> export::ListMeta {
+        export::ListMeta { fps_in: self.cfg.input_fps.clone(), fps_out: self.cfg.output_fps.clone(), pos: self.pos }
+    }
+
+    /// Ctrl+Shift+E: writes only the project file.
+    pub(super) fn export_project_dialog(&mut self) {
+        self.sync_edit();
+        let Some(track) = self.tracks[1].as_ref() else {
+            self.error("Open the second track to write its project.");
+            return;
+        };
+        let default = project::project_path_for(&track.path, Path::new(""));
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Write the project")
+            .add_filter("Project", &[project::PROJECT_EXT])
+            .set_file_name(default.to_string_lossy().into_owned());
+        if let Some(dir) = track.path.parent() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else { return };
+        let job = self.export_job(path.clone());
+        match std::fs::write(&path, export::project_text(&job, &self.list_meta())) {
+            Ok(()) => self.info(format!("Wrote project {}", path.display())),
+            Err(e) => self.error(format!("Cannot write {}: {e}", path.display())),
+        }
+    }
+
+    // ---------------------------------------------------------------- project files
+
+    pub(super) fn open_project_dialog(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Open project").add_filter("Project", &[project::PROJECT_EXT]).add_filter("All files", &["*"]);
+        if !self.cfg.last_dir.is_empty() && Path::new(&self.cfg.last_dir).is_dir() {
+            dialog = dialog.set_directory(&self.cfg.last_dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.open_project(&path);
+        }
+    }
+
+    /// Opens a project: both tracks with their stored streams, the stretch settings, the cuts and the position.
+    /// Everything is checked first; on an error nothing is changed.
+    pub(super) fn open_project(&mut self, list: &Path) {
+        match self.try_open_project(list) {
+            Ok(()) => self.info(format!("Opened project {}", list.display())),
+            Err(e) => self.error(format!("{}: {e}", list.display())),
+        }
+    }
+
+    fn try_open_project(&mut self, list: &Path) -> Result<(), String> {
+        let text = std::fs::read_to_string(list).map_err(|e| format!("cannot read: {e}"))?;
+        let project = project::parse(&text)?;
+        let tools = self.tools.clone().ok_or("ffmpeg was not found, so files cannot be opened.")?;
+        let dir = list.parent().map(Path::to_path_buf).unwrap_or_default();
+        // A stored path that no longer exists: the same file name next to the project file.
+        let find = |path: &Path| -> Result<PathBuf, String> {
+            if path.is_file() {
+                return Ok(path.to_path_buf());
+            }
+            let near = path.file_name().map(|n| dir.join(n));
+            near.filter(|p| p.is_file()).ok_or_else(|| format!("{} was not found", path.display()))
+        };
+        let open = |path: &Path, stream: usize| -> Result<(PathBuf, AudioStream), String> {
+            let path = find(path)?;
+            let streams = ffmpeg::probe(&tools, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let s = streams
+                .into_iter()
+                .find(|s| s.audio_index == stream)
+                .ok_or_else(|| format!("{} has no audio stream {}", path.display(), stream + 1))?;
+            Ok((path, s))
+        };
+        let original = project.original.as_ref().map(|(p, s)| open(p, *s)).transpose()?;
+        let second = open(&project.second.0, project.second.1)?;
+        for (slot, track) in [(0, original), (1, Some(second))] {
+            if let Some((path, stream)) = track {
+                if let Some(dir) = path.parent() {
+                    self.cfg.last_dir = dir.to_string_lossy().into_owned();
+                }
+                self.load_track(slot, path, stream);
+            }
+        }
+        if self.tracks[1].is_none() {
+            return Err("the second track could not be opened".into());
+        }
+        // Opening the second track cleared the cuts: apply the edit now that both tracks are set.
+        self.cfg.stretch_mode = project.stretch_mode;
+        self.cfg.input_fps = project.fps_in;
+        self.cfg.output_fps = project.fps_out;
+        self.update_ratio();
+        self.clear_cuts();
+        self.edit = project.edit;
+        self.pos = project.pos;
+        self.recompute_active();
+        Ok(())
+    }
+
+    fn poll_export(&mut self) {
+        let Some(job) = &self.exporting else { return };
+        let result = match job.rx.try_recv() {
+            Ok(r) => r,
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                self.ctx.request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Err("export thread ended unexpectedly".to_owned()),
+        };
+        let output = job.output.clone();
+        self.exporting = None;
+        match result {
+            Ok(seconds) => self.info(format!("Exported {} ({})", output.display(), canvas::format_time(seconds, true))),
+            Err(e) if e == "cancelled" => self.info("Export cancelled"),
+            Err(e) => self.error(format!("Export failed: {e}")),
+        }
+    }
+
+    fn cancel_export(&mut self) {
+        if let Some(job) = &self.exporting {
+            job.progress.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     // ---------------------------------------------------------------- search
 
     fn start_search(&mut self, kind: SearchStep) {
@@ -537,7 +1008,15 @@ impl PitchApp {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let cache = self.cache.clone();
         let tracks = self.sources();
-        let view = self.view();
+        // The search works on the selected segment only (the one Shift + arrows would move).
+        let k = self.shift_target();
+        self.select_segment(k);
+        self.search_segment = k;
+        let mut view = self.view();
+        // Compare around the mouse, or around the position line when the mouse is not over the picture.
+        view.pos = self.hover_t.unwrap_or(self.pos);
+        self.search_flash = Some((view.pos, std::time::Instant::now()));
+        view.edit = Edit::new(self.offset);
         let ctx = self.ctx_handle();
         std::thread::spawn(move || {
             let _ = tx.send(search::run(&cache, &tracks, &view, step));
@@ -553,6 +1032,7 @@ impl PitchApp {
             match result {
                 Ok(found) => {
                     let delta = found.delta;
+                    self.select_segment(self.search_segment);
                     self.offset += delta;
                     self.info(format!("Search moved the second track by {:+.3} ms", -delta * 1000.0));
                 }
@@ -685,10 +1165,21 @@ impl eframe::App for PitchApp {
         self.apply_theme(&ctx);
         self.apply_view(&ctx);
         self.poll_search();
+        self.poll_export();
+        self.poll_play();
         self.poll_changelog();
         self.poll_update(&ctx);
+        if crate::console::quit_requested() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // Command line files, one at a time (a file with several audio streams asks first).
+        while self.picker.is_none() && !self.pending_open.is_empty() {
+            let (slot, path) = self.pending_open.remove(0);
+            self.open_path(slot, path);
+        }
         self.handle_dropped_files(&ctx);
         self.handle_keys(&ctx);
+        self.sync_edit();
 
         egui::Panel::top("menu").show(ui, |ui| {
             self.menu_bar(ui);
@@ -697,6 +1188,7 @@ impl eframe::App for PitchApp {
         egui::Panel::top("toolbar").frame(toolbar_frame).resizable(false).show(ui, |ui| {
             self.toolbar(ui);
         });
+        self.sync_edit();
         egui::Panel::bottom("message").exact_size(26.0).show(ui, |ui| self.message_bar(ui));
         egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
             self.canvas(ui);

@@ -8,6 +8,8 @@ use std::process::{Command, Stdio};
 pub struct Tools {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
+    /// sox, used by the export to stretch the second track; optional.
+    pub sox: Option<PathBuf>,
 }
 
 fn exe_name(name: &str) -> String {
@@ -15,8 +17,12 @@ fn exe_name(name: &str) -> String {
 }
 
 fn works(path: &Path) -> bool {
+    works_with(path, "-version")
+}
+
+fn works_with(path: &Path, arg: &str) -> bool {
     command(path)
-        .arg("-version")
+        .arg(arg)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -47,10 +53,27 @@ pub fn locate(configured: &str) -> Option<Tools> {
             None => PathBuf::from(exe_name("ffprobe")),
         };
         if works(&ffprobe) {
-            return Some(Tools { ffmpeg, ffprobe });
+            let sox = locate_sox(ffmpeg.parent());
+            return Some(Tools { ffmpeg, ffprobe, sox });
         }
     }
     None
+}
+
+/// Looks for sox next to ffmpeg, next to the program, then in PATH.
+fn locate_sox(ffmpeg_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = ffmpeg_dir.filter(|d| !d.as_os_str().is_empty()) {
+        candidates.push(dir.join(exe_name("sox")));
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        candidates.push(dir.join(exe_name("sox")));
+    }
+    candidates.push(PathBuf::from(exe_name("sox")));
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        candidates.push(Path::new(dir).join("sox"));
+    }
+    candidates.into_iter().find(|p| works_with(p, "--version"))
 }
 
 /// A command that never opens a console window on Windows.

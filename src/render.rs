@@ -1,6 +1,7 @@
 //! Builds the overlaid spectrogram image on a background thread.
 
 use crate::config::{ColorScheme, Envelope, StretchMode};
+use crate::cut::Edit;
 use crate::source::SampleSource;
 use crate::spectrum::{self, Column, ColumnCache};
 use crossbeam_channel::{Receiver, Sender};
@@ -18,8 +19,8 @@ pub const ENV_RANGE_DB: f32 = 60.0;
 pub struct View {
     /// Timeline position (seconds of the first track) at the centre line.
     pub pos: f64,
-    /// compare2's `b2_delay`: the second track is read at `pos + offset`.
-    pub offset: f64,
+    /// The segments of the second track: segment `k` is read at `t + edit.offsets[k]`.
+    pub edit: Edit,
     /// Seconds per column (one physical pixel).
     pub step: f64,
     pub mode: StretchMode,
@@ -50,14 +51,14 @@ pub struct View {
 }
 
 impl View {
-    /// Source time of `track` shown at timeline time `t`.
-    pub fn source_time(&self, track: usize, t: f64) -> f64 {
+    /// Source time of `track` shown at timeline time `t`, the second track read with `offset`.
+    pub fn source_time(&self, track: usize, t: f64, offset: f64) -> f64 {
         if track == 0 {
             return t;
         }
         match self.mode {
-            StretchMode::Untouched => t + self.offset,
-            _ => (t + self.offset) * self.ratio,
+            StretchMode::Untouched => t + offset,
+            _ => (t + offset) * self.ratio,
         }
     }
 
@@ -205,7 +206,6 @@ fn sample(col: &Column, map: RowBins) -> f32 {
 }
 
 enum Slot {
-    Missing,
     Pending,
     Ready(Arc<Column>),
 }
@@ -304,11 +304,16 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
     let cols = req.cols.max(1);
     let rows = req.spec_rows + req.env_rows;
 
-    let mut slots: [Vec<Slot>; 2] = [Vec::new(), Vec::new()];
+    // Per column and track: the parts that make up the column, each with its gain
+    // (the original has one part; the second track one per audible segment, none in a silent gap, and one
+    // more for the original where a gap is filled from it; `true` marks that part: its bins are the original's).
+    type Parts = Vec<(f32, Slot, bool)>;
+    let mut slots: [Vec<Parts>; 2] = [Vec::new(), Vec::new()];
     let mut maps: [Vec<RowBins>; 2] = [Vec::new(), Vec::new()];
+    let original = req.tracks[0].clone();
     for (track, src) in req.tracks.iter().enumerate() {
         let Some(src) = src else {
-            slots[track] = (0..cols).map(|_| Slot::Missing).collect();
+            slots[track] = (0..cols).map(|_| Vec::new()).collect();
             continue;
         };
         src.cancel_queued();
@@ -319,26 +324,64 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
         slots[track] = (0..cols)
             .into_par_iter()
             .map(|c| {
-                let t = view.source_time(track, view.column_time(c, cols));
-                match cache.get(src.as_ref(), t * rate as f64, n, squeeze, false) {
+                let t = view.column_time(c, cols);
+                let fetch = |offset: f64| match cache.get(src.as_ref(), view.source_time(track, t, offset) * rate as f64, n, squeeze, false) {
                     Some(col) => Slot::Ready(col),
                     None => Slot::Pending,
+                };
+                if track == 0 {
+                    return vec![(1.0, fetch(0.0), false)];
                 }
+                let mut gains = Vec::new();
+                view.edit.gains(t, &mut gains);
+                let mut parts: Parts = gains.into_iter().map(|(k, g)| (g, fetch(view.edit.offsets[k]), false)).collect();
+                let fill = view.edit.fill_gain(t);
+                if let (Some(orig), true) = (&original, fill > 0.0) {
+                    let rate0 = orig.rate();
+                    let n0 = spectrum::fft_size(rate0, view.window_ms);
+                    let slot = match cache.get(orig.as_ref(), t * rate0 as f64, n0, 1.0, false) {
+                        Some(col) => Slot::Ready(col),
+                        None => Slot::Pending,
+                    };
+                    parts.push((fill, slot, true));
+                }
+                parts
             })
             .collect();
     }
-    let complete = slots.iter().flatten().all(|s| !matches!(s, Slot::Pending));
+    let complete = slots.iter().flatten().flatten().all(|(_, s, _)| !matches!(s, Slot::Pending));
 
     let mut pixels = vec![Color32::BLACK; cols * rows];
     let brightness = view.brightness;
     let light = view.light;
     let env_rows = req.env_rows;
-    let env_level = |slot: &Slot, gain_db: f32| -> f32 {
-        let Slot::Ready(col) = slot else { return 0.0 };
-        let db = match view.envelope {
-            Envelope::Rms => col.rms_db,
-            Envelope::Peak => col.peak_db,
-            Envelope::Off => return 0.0,
+    let env_level = |parts: &Parts, gain_db: f32| -> f32 {
+        let db_of = |col: &Column| match view.envelope {
+            Envelope::Rms => Some(col.rms_db),
+            Envelope::Peak => Some(col.peak_db),
+            Envelope::Off => None,
+        };
+        let db = match parts.as_slice() {
+            [(g, Slot::Ready(col), _)] if *g == 1.0 => match db_of(col) {
+                Some(db) => db,
+                None => return 0.0,
+            },
+            // Several parts (or a fade): add the amplitudes, weighted by the gains.
+            parts => {
+                let mut amp = 0.0f32;
+                for (g, slot, _) in parts {
+                    if let Slot::Ready(col) = slot {
+                        match db_of(col) {
+                            Some(db) => amp += g * 10f32.powf(db / 20.0),
+                            None => return 0.0,
+                        }
+                    }
+                }
+                if amp <= 0.0 {
+                    return 0.0;
+                }
+                20.0 * amp.log10()
+            }
         };
         let db = db + gain_db;
         ((db + ENV_RANGE_DB) / ENV_RANGE_DB).clamp(0.0, 1.0) * env_rows as f32
@@ -385,13 +428,15 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
             let m1 = maps[1].get(y).copied().unwrap_or(RowBins::None);
             for (c, px) in line.iter_mut().enumerate() {
                 let mut pending = false;
-                let mut value = |slot: &Slot, map: RowBins| match slot {
-                    Slot::Ready(col) => (sample(col, map) * brightness).min(255.0) as u8,
-                    Slot::Pending => {
-                        pending = true;
-                        0
+                let mut value = |parts: &Parts, map: RowBins| -> u8 {
+                    let mut sum = 0.0f32;
+                    for (g, slot, from_original) in parts {
+                        match slot {
+                            Slot::Ready(col) => sum += sample(col, if *from_original { m0 } else { map }) * g,
+                            Slot::Pending => pending = true,
+                        }
                     }
-                    Slot::Missing => 0,
+                    (sum * brightness).min(255.0) as u8
                 };
                 let r = value(&slots[0][c], m0);
                 let g = value(&slots[1][c], m1);
@@ -464,7 +509,7 @@ mod tests {
         let cache = ColumnCache::default();
         let view = View {
             pos: 60.0,
-            offset: 0.0,
+            edit: Edit::new(0.0),
             step: 0.010,
             mode: StretchMode::Resample,
             ratio: (24000.0 / 1001.0) / 25.0,
@@ -516,7 +561,7 @@ mod tests {
             let view = View {
                 // Eighths of a 16 kHz sample: the fraction track 1 used to interpolate at.
                 pos: base + k as f64 / 8.0 / 16000.0,
-                offset: 0.0,
+                edit: Edit::new(0.0),
                 step: 0.010 * 4.0,
                 mode: StretchMode::Resample,
                 ratio: (24000.0 / 1001.0) / 25.0,

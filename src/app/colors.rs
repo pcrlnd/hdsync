@@ -98,6 +98,7 @@ impl PitchApp {
         let mut open = true;
         egui::Window::new(RichText::new(format!("{}  Custom colors", icons::PALETTE)))
             .collapsible(false)
+            .title_frame(super::windows::title_frame(ctx))
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {

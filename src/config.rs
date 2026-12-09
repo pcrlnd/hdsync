@@ -166,6 +166,71 @@ impl TryFrom<String> for Rgb {
     }
 }
 
+/// Unit of the movement key steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepUnit {
+    /// Columns of the picture: the steps follow the time zoom.
+    Columns,
+    /// Milliseconds, whatever the zoom.
+    Ms,
+}
+
+/// What new gaps get.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GapDefault {
+    Repeat,
+    Silence,
+    Original,
+    /// The settings of the gap created or edited last.
+    Last,
+}
+
+/// The remembered settings of a gap (times in ms).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GapLast {
+    pub mode: crate::cut::GapMode,
+    pub fade_ms: f32,
+    pub crossfade_ms: f32,
+    pub level_db: f32,
+}
+
+impl GapLast {
+    fn fill(&self) -> crate::cut::GapFill {
+        crate::cut::GapFill {
+            mode: self.mode,
+            fade: self.fade_ms as f64 / 1000.0,
+            crossfade: self.crossfade_ms as f64 / 1000.0,
+            level_db: self.level_db,
+        }
+    }
+}
+
+/// How C and the scissors button cut the second track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CutAt {
+    /// Switch to the cut tool: one click cuts where you click.
+    Click,
+    /// Cut at once at the position line.
+    Position,
+}
+
+/// What P, O, L and the play button play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayMode {
+    /// Only the second track, in both ears.
+    Second,
+    /// Both tracks at the same time, mixed in the middle.
+    Both,
+    /// The original left, the second track right.
+    Split,
+}
+
+pub const DEFAULT_MOVE_STEPS: [f64; 4] = [1.0, 10.0, 100.0, 1000.0];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -211,8 +276,6 @@ pub struct Config {
     pub icon_colors: bool,
     /// Draw the position line at the centre of the comparison area.
     pub show_position_line: bool,
-    /// Draw the two dashed lines marking the range searched by the S key.
-    pub show_search_range: bool,
     /// Fraction of the picture height used by the level meter (0.05 to 0.6).
     pub meter_fraction: f32,
     /// Low frequencies at the top of the spectrogram (default: false; compare2 draws them at the top).
@@ -221,6 +284,29 @@ pub struct Config {
     pub meter_grows_down: bool,
     /// Level meter above the spectrogram instead of below (compare2 default: false).
     pub meter_on_top: bool,
+    /// Unit of `move_steps`.
+    pub step_unit: StepUnit,
+    /// Steps of Left / Right, Up / Down, PgUp / PgDn and [ / ] (also with Shift), in `step_unit`.
+    pub move_steps: [f64; 4],
+    /// Where C and the scissors button cut: where you click, or at the position line.
+    pub cut_at: CutAt,
+    /// What new gaps get: `repeat`, `silence`, `original` (with the settings below) or `last` (the settings of the
+    /// gap created or edited last).
+    pub gap_default: GapDefault,
+    /// The mode whose settings the menu shows while `gap_default` is `last`: the one chosen last among the three.
+    pub gap_menu_mode: crate::cut::GapMode,
+    /// Silence at new gaps: fade-out of the left segment and fade-in of the right one in ms, 0..=500.
+    pub gap_fade_ms: f32,
+    /// Original at new gaps: crossfade length in ms, 0..=2000.
+    pub gap_crossfade_ms: f32,
+    /// Original at new gaps: level of the fill in dB, -24..=12.
+    pub gap_fill_level_db: f32,
+    /// The settings of the gap created or edited last (absent: none yet).
+    pub gap_last: Option<GapLast>,
+    /// Length of the P / O / L playback in seconds.
+    pub play_seconds: f64,
+    /// What P, O, L and the play button play.
+    pub play_mode: PlayMode,
     /// Path to ffmpeg. Empty: look next to the program, then in PATH.
     pub ffmpeg_path: String,
     pub last_dir: String,
@@ -256,11 +342,21 @@ impl Default for Config {
             fft_window_ms: 43.0,
             icon_colors: true,
             show_position_line: true,
-            show_search_range: true,
             meter_fraction: 0.15,
             low_frequencies_at_top: false,
             meter_grows_down: false,
             meter_on_top: false,
+            step_unit: StepUnit::Columns,
+            move_steps: DEFAULT_MOVE_STEPS,
+            cut_at: CutAt::Click,
+            gap_default: GapDefault::Silence,
+            gap_menu_mode: crate::cut::GapMode::Silence,
+            gap_fade_ms: 5.0,
+            gap_crossfade_ms: 200.0,
+            gap_fill_level_db: 0.0,
+            gap_last: None,
+            play_seconds: crate::playback::DEFAULT_SECONDS,
+            play_mode: PlayMode::Split,
             ffmpeg_path: String::new(),
             last_dir: String::new(),
             window_width: 1400.0,
@@ -289,7 +385,23 @@ impl Config {
                     c.freq_zoom = c.freq_zoom.clamp(0, 10);
                     c.freq_scroll = if c.freq_scroll.is_finite() { c.freq_scroll.clamp(0.0, 1.0) } else { 0.0 };
                     c.normalize_peak_db = if c.normalize_peak_db.is_finite() { c.normalize_peak_db.clamp(-20.0, 0.0) } else { 0.0 };
+                    for (s, d) in c.move_steps.iter_mut().zip(DEFAULT_MOVE_STEPS) {
+                        if !(s.is_finite() && *s > 0.0) {
+                            *s = d;
+                        }
+                    }
+                    c.play_seconds = if c.play_seconds.is_finite() { c.play_seconds.clamp(0.5, 60.0) } else { crate::playback::DEFAULT_SECONDS };
                     c.normalize_lufs = if c.normalize_lufs.is_finite() { c.normalize_lufs.clamp(-40.0, -5.0) } else { -23.0 };
+                    let d = Self::default();
+                    let clamp = |v: f32, lo: f32, hi: f32, default: f32| if v.is_finite() { v.clamp(lo, hi) } else { default };
+                    c.gap_fade_ms = clamp(c.gap_fade_ms, 0.0, 500.0, d.gap_fade_ms);
+                    c.gap_crossfade_ms = clamp(c.gap_crossfade_ms, 0.0, 2000.0, d.gap_crossfade_ms);
+                    c.gap_fill_level_db = clamp(c.gap_fill_level_db, -24.0, 12.0, d.gap_fill_level_db);
+                    if let Some(l) = &mut c.gap_last {
+                        l.fade_ms = clamp(l.fade_ms, 0.0, 500.0, d.gap_fade_ms);
+                        l.crossfade_ms = clamp(l.crossfade_ms, 0.0, 2000.0, d.gap_crossfade_ms);
+                        l.level_db = clamp(l.level_db, -24.0, 12.0, d.gap_fill_level_db);
+                    }
                     c
                 })
                 .unwrap_or_else(|e| {
@@ -297,6 +409,67 @@ impl Config {
                     Self::default()
                 }),
             Err(_) => Self::default(),
+        }
+    }
+
+    /// The settings the menu shows and edits (options 1 to 3).
+    pub fn gap_menu_fill(&self) -> crate::cut::GapFill {
+        use crate::cut::GapMode;
+        crate::cut::GapFill {
+            mode: match self.gap_default {
+                GapDefault::Repeat => GapMode::Repeat,
+                GapDefault::Silence => GapMode::Silence,
+                GapDefault::Original => GapMode::Original,
+                GapDefault::Last => self.gap_menu_mode,
+            },
+            fade: self.gap_fade_ms as f64 / 1000.0,
+            crossfade: self.gap_crossfade_ms as f64 / 1000.0,
+            level_db: self.gap_fill_level_db,
+        }
+    }
+
+    /// Makes `fill` the menu settings and its mode the default of new gaps (options 1 to 3).
+    pub fn set_gap_menu_fill(&mut self, fill: &crate::cut::GapFill) {
+        use crate::cut::GapMode;
+        self.gap_default = match fill.mode {
+            GapMode::Repeat => GapDefault::Repeat,
+            GapMode::Silence => GapDefault::Silence,
+            GapMode::Original => GapDefault::Original,
+        };
+        self.gap_menu_mode = fill.mode;
+        self.gap_fade_ms = (fill.fade * 1000.0) as f32;
+        self.gap_crossfade_ms = (fill.crossfade * 1000.0) as f32;
+        self.gap_fill_level_db = fill.level_db;
+    }
+
+    /// What a new cut gets.
+    pub fn new_gap_fill(&self) -> crate::cut::GapFill {
+        match (self.gap_default, self.gap_last) {
+            (GapDefault::Last, Some(l)) => l.fill(),
+            _ => self.gap_menu_fill(),
+        }
+    }
+
+    /// Remembers the settings of the gap created or edited last.
+    pub fn remember_gap(&mut self, fill: &crate::cut::GapFill) {
+        self.gap_last = Some(GapLast {
+            mode: fill.mode,
+            fade_ms: (fill.fade * 1000.0) as f32,
+            crossfade_ms: (fill.crossfade * 1000.0) as f32,
+            level_db: fill.level_db,
+        });
+    }
+
+    /// One line describing the remembered settings.
+    pub fn gap_last_summary(&self) -> String {
+        use crate::cut::GapMode;
+        match self.gap_last {
+            None => "nothing yet".into(),
+            Some(l) => match l.mode {
+                GapMode::Repeat => "repeat".into(),
+                GapMode::Silence => format!("silence, fade {} ms", l.fade_ms),
+                GapMode::Original => format!("fill from original, crossfade {} ms, {:+.1} dB", l.crossfade_ms, l.level_db),
+            },
         }
     }
 
@@ -349,5 +522,22 @@ mod tests {
         assert_eq!(c.custom_overlap, Rgb([242, 204, 0]));
         assert_eq!(c.custom_second, Rgb([0, 255, 0]));
         assert_eq!(c.color_scheme, ColorScheme::Pitchcompare);
+    }
+
+    #[test]
+    fn gap_default_and_last() {
+        use crate::cut::{GapFill, GapMode};
+        let c: Config = toml::from_str("gap_mode = \"original\"\ngap_default = \"last\"").unwrap();
+        assert_eq!(c.new_gap_fill(), Config::default().gap_menu_fill());
+        let mut c = c;
+        let f = GapFill { mode: GapMode::Original, fade: 0.01, crossfade: 0.3, level_db: -2.0 };
+        c.remember_gap(&f);
+        let c: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(c.gap_default, GapDefault::Last);
+        assert_eq!(c.new_gap_fill().mode, GapMode::Original);
+        assert_eq!(c.gap_last_summary(), "fill from original, crossfade 300 ms, -2.0 dB");
+        let mut c = c;
+        c.gap_default = GapDefault::Repeat;
+        assert_eq!(c.new_gap_fill().mode, GapMode::Repeat);
     }
 }

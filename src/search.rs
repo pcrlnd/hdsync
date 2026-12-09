@@ -57,7 +57,7 @@ pub fn run(cache: &ColumnCache, tracks: &Tracks, view: &View, step: f64) -> Resu
             .into_par_iter()
             .map(|i| {
                 let t = view.pos + (i as f64 - (count / 2) as f64) * step;
-                let s = view.source_time(track, t);
+                let s = view.source_time(track, t, view.edit.offsets[0]);
                 let col = cache.get(src.as_ref(), s * rate as f64, n, squeeze, true);
                 col.map(|c| features(&c, n, rate, fmax, view.brightness)).unwrap_or([0; BANDS])
             })
@@ -99,6 +99,7 @@ pub fn run(cache: &ColumnCache, tracks: &Tracks, view: &View, step: f64) -> Resu
 mod tests {
     use super::*;
     use crate::config::{ColorScheme, Envelope, StretchMode};
+    use crate::cut::Edit;
 
     #[test]
     #[ignore]
@@ -107,7 +108,7 @@ mod tests {
         let cache = ColumnCache::default();
         let mut view = View {
             pos: 60.0,
-            offset: 0.0,
+            edit: Edit::new(0.0),
             step: 0.010,
             mode: StretchMode::Resample,
             ratio: (24000.0 / 1001.0) / 25.0,
@@ -129,15 +130,15 @@ mod tests {
         let mut rows: Vec<(String, f64, f64)> = Vec::new();
         for mode in [StretchMode::Resample, StretchMode::TimeStretch, StretchMode::Untouched] {
             view.mode = mode;
-            view.offset = 0.0;
+            view.edit.offsets[0] = 0.0;
             let r = run(&cache, &tracks, &view, 0.010).unwrap();
-            view.offset += r.delta;
+            view.edit.offsets[0] += r.delta;
             let r = run(&cache, &tracks, &view, 0.010).unwrap();
-            view.offset += r.delta;
-            rows.push((format!("{mode:?}"), view.offset, r.error));
+            view.edit.offsets[0] += r.delta;
+            rows.push((format!("{mode:?}"), view.edit.offsets[0], r.error));
             if mode == StretchMode::Resample {
                 let r = run(&cache, &tracks, &view, 0.001).unwrap();
-                rows.push(("Resample (1 ms step)".into(), view.offset + r.delta, r.error));
+                rows.push(("Resample (1 ms step)".into(), view.edit.offsets[0] + r.delta, r.error));
             }
         }
         println!("{:<22} {:>12} {:>12}", "mode", "offset ms", "error");
