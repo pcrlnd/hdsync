@@ -108,6 +108,10 @@ function New-HdsyncShortcut([string]$LinkPath, [string]$Target, [string]$WorkDir
 # Used only to load the functions above for testing.
 if (Test-EnvFlag 'HDSYNC_TEST_LIB') { return }
 
+# hdsync logo rendered to ANSI, base64 of the UTF-8 bytes; generated, regenerate if
+# the logo changes. Printed only with color and only on the ANSI path.
+$script:LogoB64 = 'CiAbWzM4OzU7MTk2beKWiOKWiBtbMG0gICAgICAgICAgG1szODs1OzIwOG3ilogbWzM4OzU7MjE0beKWiBtbMG0gICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIBtbMG0KIBtbMzg7NTsxOTZt4paI4paI4paE4paE4paEG1swbSAgICAbWzM4OzU7MjA4beKWhOKWhOKWhOKWiBtbMzg7NTsyMTRt4paIG1swbSAgIBtbMzg7NTsyMjBt4paE4paE4paE4paEG1szODs1OzIyNm3iloQbWzBtICAbWzM4OzU7MjI2beKWhOKWhBtbMG0gIBtbMzg7NTsxOTBt4paE4paEG1swbSAgG1szODs1OzE1NG3iloTiloQbWzM4OzU7MTE4beKWhOKWhOKWhBtbMG0gICAgG1szODs1OzgybeKWhBtbMzg7NTs0Nm3iloTiloTiloTiloQbWzBtCiAbWzM4OzU7MTk2beKWiOKWiBtbMG0gIBtbMzg7NTsxOTZt4paIG1szODs1OzIwMm3ilogbWzBtICAbWzM4OzU7MjAybeKWiBtbMzg7NTsyMDht4paIG1swbSAgG1szODs1OzIwOG3ilogbWzM4OzU7MjE0beKWiBtbMG0gIBtbMzg7NTsyMTRt4paAG1szODs1OzIyMG3ilojiloTiloTiloQbWzBtICAgG1szODs1OzIyNm3ilojilogbWzBtICAbWzM4OzU7MTkwbeKWiOKWiBtbMG0gIBtbMzg7NTsxNTRt4paI4paIG1swbSAgG1szODs1OzExOG3ilojilogbWzBtICAbWzM4OzU7ODJt4paI4paIG1swbSAgICAbWzBtCiAbWzM4OzU7MTk2beKWiOKWiBtbMG0gIBtbMzg7NTsxOTZt4paIG1szODs1OzIwMm3ilogbWzBtICAbWzM4OzU7MjAybeKWgBtbMzg7NTsyMDht4paI4paE4paE4paIG1szODs1OzIxNG3ilogbWzBtICAbWzM4OzU7MjE0beKWhBtbMzg7NTsyMjBt4paE4paE4paE4paIG1szODs1OzIyNm3iloAbWzBtICAbWzM4OzU7MjI2beKWgOKWiBtbMzg7NTsxOTBt4paE4paE4paI4paIG1swbSAgG1szODs1OzE1NG3ilojilogbWzBtICAbWzM4OzU7MTE4beKWiOKWiBtbMG0gIBtbMzg7NTs4Mm3iloDilogbWzM4OzU7NDZt4paE4paE4paE4paEG1swbQogICAgICAgICAgICAgICAgICAgICAgICAgG1szODs1OzIyNm3iloTiloQbWzM4OzU7MTkwbeKWhOKWhOKWiOKWgBtbMG0gICAgICAgICAgICAgICAgG1swbQoKIBtbMzg7NTsxOTZt4paD4paEG1szODs1OzIyNm3iloHiloQbWzM4OzU7MTk2beKWhxtbMzg7NTsyMjZt4paDG1szODs1OzQ2beKWh+KWgxtbMG0gICAbWzM4OzU7MTk2beKWgeKWg+KWgRtbMzg7NTsyMjZt4paEG1szODs1OzE5Nm3ilogbWzM4OzU7MjI2beKWgxtbMzg7NTs0Nm3ilofiloQbWzBtICAgIBtbMzg7NTsxOTZt4paDG1swbSAbWzM4OzU7MjI2beKWgxtbMzg7NTsxOTZt4paIG1szODs1OzIyNm3iloQbWzM4OzU7NDZt4paH4paFG1swbSAgICAbWzM4OzU7MTk2beKWghtbMG0gG1szODs1OzIyNm3iloIbWzM4OzU7MTk2beKWiOKWhRtbMzg7NTs0Nm3ilofiloYbWzM4OzU7MTk2beKWgRtbMG0gG1szODs1OzQ2beKWgRtbMG0gG1szODs1OzE5Nm3iloEbWzBtCiAbWzM4OzU7MTk2beKWiOKWiBtbMzg7NTsyMjZt4paI4paI4paI4paI4paI4paI4paGG1szODs1OzQ2beKWheKWhxtbMzg7NTsxOTZt4paI4paIG1szODs1OzIyNm3ilojilojilojilojilojilojilocbWzM4OzU7NDZt4paG4paIG1szODs1OzE5Nm3ilojilogbWzM4OzU7MjI2beKWiOKWiOKWiOKWiOKWiOKWiOKWiBtbMzg7NTs0Nm3ilofilogbWzM4OzU7MjI2beKWhxtbMzg7NTsxOTZt4paIG1szODs1OzIyNm3ilojilojilojilojilojilojilogbWzM4OzU7NDZt4paH4paIG1szODs1OzIyNm3iloUbWzM4OzU7MTk2beKWiBtbMG0K'
+
 # ---- colors: same palette as deew (none with NO_COLOR or redirected output) --
 # bold cyan = hdsync, bold yellow = paths, yellow = warnings, gray = details,
 # white on red = ERROR.
@@ -224,7 +228,18 @@ function Get-FileWithSpin([string]$Url, [string]$File) {
     }
 }
 
+function Write-Logo {
+    if (-not ($script:UseColor -and $script:UseAnsi)) { return }
+    try {
+        $logo = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($script:LogoB64))
+        Write-Host $logo.TrimEnd("`n")
+        Write-Host ''
+    } catch { }
+}
+
 function Invoke-Install {
+    Write-Logo
+
     # ---- options ------------------------------------------------------------
     # tools are opt-in; -NoTools / HDSYNC_NO_TOOLS still win over -Tools / HDSYNC_TOOLS
     $wantTools = $Tools.IsPresent -or (Test-EnvFlag 'HDSYNC_TOOLS')

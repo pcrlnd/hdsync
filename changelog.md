@@ -16,6 +16,7 @@
 - Windows install script: also creates a desktop shortcut (`-NoShortcut` / `HDSYNC_NO_SHORTCUT=1` skips both shortcuts)
 - Windows install script: shorter output like deew's installer: one "Installing hdsync X..." line with cycling dots while it downloads and installs, then where it was installed and the PATH change
 - install scripts: the tools (ffmpeg, ffprobe, sox) are no longer downloaded by default; `--tools` (`-Tools` or `HDSYNC_TOOLS=1` on Windows) downloads them too (on Windows the download's output is only shown when it fails); `--no-tools` / `-NoTools` are still accepted
+- install scripts: start with the hdsync logo (the name in a red-yellow-green gradient over a level meter of two tracks); only shown with colors (not with `NO_COLOR` or when the output is redirected)
 
 # hdsync 0.9.0 - 2026.12.10.:
 - renamed to hdsync (repository: https://github.com/pcrlnd/hdsync); the self-update from pitchcompare 0.8.0 still works, and the cache with the per-file playback volumes is moved over on the first start

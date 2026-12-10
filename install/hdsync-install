@@ -49,6 +49,10 @@ else
     E_0=''; E_BY=''; E_Y=''; E_ERR=''
 fi
 
+# hdsync logo rendered to ANSI, base64; generated, regenerate if the logo changes.
+# Printed only with colour: stdout is a terminal and NO_COLOR is unset.
+LOGO_B64='CiAbWzM4OzU7MTk2beKWiOKWiBtbMG0gICAgICAgICAgG1szODs1OzIwOG3ilogbWzM4OzU7MjE0beKWiBtbMG0gICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIBtbMG0KIBtbMzg7NTsxOTZt4paI4paI4paE4paE4paEG1swbSAgICAbWzM4OzU7MjA4beKWhOKWhOKWhOKWiBtbMzg7NTsyMTRt4paIG1swbSAgIBtbMzg7NTsyMjBt4paE4paE4paE4paEG1szODs1OzIyNm3iloQbWzBtICAbWzM4OzU7MjI2beKWhOKWhBtbMG0gIBtbMzg7NTsxOTBt4paE4paEG1swbSAgG1szODs1OzE1NG3iloTiloQbWzM4OzU7MTE4beKWhOKWhOKWhBtbMG0gICAgG1szODs1OzgybeKWhBtbMzg7NTs0Nm3iloTiloTiloTiloQbWzBtCiAbWzM4OzU7MTk2beKWiOKWiBtbMG0gIBtbMzg7NTsxOTZt4paIG1szODs1OzIwMm3ilogbWzBtICAbWzM4OzU7MjAybeKWiBtbMzg7NTsyMDht4paIG1swbSAgG1szODs1OzIwOG3ilogbWzM4OzU7MjE0beKWiBtbMG0gIBtbMzg7NTsyMTRt4paAG1szODs1OzIyMG3ilojiloTiloTiloQbWzBtICAgG1szODs1OzIyNm3ilojilogbWzBtICAbWzM4OzU7MTkwbeKWiOKWiBtbMG0gIBtbMzg7NTsxNTRt4paI4paIG1swbSAgG1szODs1OzExOG3ilojilogbWzBtICAbWzM4OzU7ODJt4paI4paIG1swbSAgICAbWzBtCiAbWzM4OzU7MTk2beKWiOKWiBtbMG0gIBtbMzg7NTsxOTZt4paIG1szODs1OzIwMm3ilogbWzBtICAbWzM4OzU7MjAybeKWgBtbMzg7NTsyMDht4paI4paE4paE4paIG1szODs1OzIxNG3ilogbWzBtICAbWzM4OzU7MjE0beKWhBtbMzg7NTsyMjBt4paE4paE4paE4paIG1szODs1OzIyNm3iloAbWzBtICAbWzM4OzU7MjI2beKWgOKWiBtbMzg7NTsxOTBt4paE4paE4paI4paIG1swbSAgG1szODs1OzE1NG3ilojilogbWzBtICAbWzM4OzU7MTE4beKWiOKWiBtbMG0gIBtbMzg7NTs4Mm3iloDilogbWzM4OzU7NDZt4paE4paE4paE4paEG1swbQogICAgICAgICAgICAgICAgICAgICAgICAgG1szODs1OzIyNm3iloTiloQbWzM4OzU7MTkwbeKWhOKWhOKWiOKWgBtbMG0gICAgICAgICAgICAgICAgG1swbQoKIBtbMzg7NTsxOTZt4paD4paEG1szODs1OzIyNm3iloHiloQbWzM4OzU7MTk2beKWhxtbMzg7NTsyMjZt4paDG1szODs1OzQ2beKWh+KWgxtbMG0gICAbWzM4OzU7MTk2beKWgeKWg+KWgRtbMzg7NTsyMjZt4paEG1szODs1OzE5Nm3ilogbWzM4OzU7MjI2beKWgxtbMzg7NTs0Nm3ilofiloQbWzBtICAgIBtbMzg7NTsxOTZt4paDG1swbSAbWzM4OzU7MjI2beKWgxtbMzg7NTsxOTZt4paIG1szODs1OzIyNm3iloQbWzM4OzU7NDZt4paH4paFG1swbSAgICAbWzM4OzU7MTk2beKWghtbMG0gG1szODs1OzIyNm3iloIbWzM4OzU7MTk2beKWiOKWhRtbMzg7NTs0Nm3ilofiloYbWzM4OzU7MTk2beKWgRtbMG0gG1szODs1OzQ2beKWgRtbMG0gG1szODs1OzE5Nm3iloEbWzBtCiAbWzM4OzU7MTk2beKWiOKWiBtbMzg7NTsyMjZt4paI4paI4paI4paI4paI4paI4paGG1szODs1OzQ2beKWheKWhxtbMzg7NTsxOTZt4paI4paIG1szODs1OzIyNm3ilojilojilojilojilojilojilocbWzM4OzU7NDZt4paG4paIG1szODs1OzE5Nm3ilojilogbWzM4OzU7MjI2beKWiOKWiOKWiOKWiOKWiOKWiOKWiBtbMzg7NTs0Nm3ilofilogbWzM4OzU7MjI2beKWhxtbMzg7NTsxOTZt4paIG1szODs1OzIyNm3ilojilojilojilojilojilojilogbWzM4OzU7NDZt4paH4paIG1szODs1OzIyNm3iloUbWzM4OzU7MTk2beKWiBtbMG0K'
+
 say()  { printf '%s\n' "$*"; }
 step() { printf '%s==>%s %s\n' "$C_D" "$C_0" "$*"; }
 warn() { printf '%sWarning:%s %s\n' "$E_Y" "$E_0" "$*" >&2; }
@@ -69,6 +73,20 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+# print_logo: decode with whatever base64 this system has; print nothing if none works
+print_logo() {
+    [ -n "$C_0" ] || return 0
+    logo=$(printf '%s' "$LOGO_B64" | base64 -d 2>/dev/null) ||
+    logo=$(printf '%s' "$LOGO_B64" | base64 -D 2>/dev/null) ||
+    logo=$(printf '%s' "$LOGO_B64" | base64 --decode 2>/dev/null) ||
+    logo=$(printf '%s' "$LOGO_B64" | openssl base64 -d -A 2>/dev/null) ||
+    logo=''
+    [ -z "$logo" ] || { printf '%s\n' "$logo"; printf '\n'; }
+}
+
+print_logo
+
 # --no-tools wins over --tools
 [ "$NO_TOOLS" = 0 ] || WANT_TOOLS=0
 
