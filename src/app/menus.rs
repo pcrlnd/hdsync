@@ -3,7 +3,7 @@
 use super::canvas::{format_step, format_time};
 use super::changelog::newer_version;
 use super::{ChangelogState, PitchApp, VERSION};
-use crate::config::{ColorScheme, DecodeMode, Envelope, FontChoice, Normalize, StretchMode, Theme};
+use crate::config::{ColorScheme, DecodeMode, Envelope, FillDownmix, FontChoice, Normalize, StretchMode, Theme};
 use crate::fps;
 use crate::icons::{self, icon};
 use crate::source;
@@ -45,7 +45,7 @@ impl PitchApp {
         for (scheme, text) in [
             (ColorScheme::HdaudioTools, "hdaudio-tools: red / green, yellow where equal"),
             (ColorScheme::HdaudioToolsImproved, "hdaudio-tools improved: red / green, darker yellow where equal"),
-            (ColorScheme::Pitchcompare, "pitchcompare: orange / blue, neutral where equal"),
+            (ColorScheme::Hdsync, "hdsync: orange / blue, neutral where equal"),
             (ColorScheme::Custom, "Custom..."),
         ] {
             // Samples: original, overlap, second track.
@@ -97,6 +97,7 @@ impl PitchApp {
                     self.export_project_dialog();
                 }
                 if ui.add_enabled(!self.edit.cuts.is_empty(), egui::Button::new(rich(icons::ERASER, icons::ROSE, "Clear cut points", ui))).clicked() {
+                    self.record_new(crate::history::Kind::ClearCuts);
                     self.clear_cuts();
                     self.info("Cut points cleared");
                     ui.close();
@@ -107,6 +108,7 @@ impl PitchApp {
                     self.tracks.swap(0, 1);
                     self.offset = 0.0;
                     self.clear_cuts();
+                    self.history.clear();
                     ui.close();
                 }
                 let any = self.tracks.iter().any(Option::is_some);
@@ -117,6 +119,25 @@ impl PitchApp {
                 ui.separator();
                 if ui.button(rich(icons::LOG_OUT, icons::SLATE, "Quit", ui)).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+
+            ui.menu_button((icon(icons::ROTATE_CCW, icons::ORANGE), "Edit"), |ui| {
+                let undo = match self.history.undo_kind() {
+                    Some(k) => format!("Undo {}    Ctrl+Z", k.label()),
+                    None => "Undo    Ctrl+Z".to_owned(),
+                };
+                if ui.add_enabled(self.history.can_undo(), egui::Button::new(undo)).clicked() {
+                    ui.close();
+                    self.undo();
+                }
+                let redo = match self.history.redo_kind() {
+                    Some(k) => format!("Redo {}    Ctrl+Y", k.label()),
+                    None => "Redo    Ctrl+Y".to_owned(),
+                };
+                if ui.add_enabled(self.history.can_redo(), egui::Button::new(redo)).clicked() {
+                    ui.close();
+                    self.redo();
                 }
             });
 
@@ -207,6 +228,7 @@ impl PitchApp {
                     .on_hover_text("The position shown in the toolbar is at this line");
                 ui.separator();
                 if ui.button(rich(icons::ROTATE_CCW, icons::ORANGE, "Reset delay    Shift+0", ui)).clicked() {
+                    self.record_new(crate::history::Kind::Reset(self.active));
                     self.offset = 0.0;
                 }
                 ui.separator();
@@ -242,12 +264,27 @@ impl PitchApp {
                     ui.close();
                 }
                 ui.separator();
+                ui.label("Gap original fill downmix")
+                    .on_hover_text("Used when a gap is filled from the original and the original has different channels than the second track.");
+                ui.radio_value(&mut self.cfg.fill_downmix, FillDownmix::Ffmpeg, "ffmpeg (-ac N)")
+                    .on_hover_text("ffmpeg's own conversion to the second track's channel count (normalized)");
+                ui.radio_value(&mut self.cfg.fill_downmix, FillDownmix::Dolby, "Dolby coefficients")
+                    .on_hover_text("Fixed Dolby downmix matrix (centre and surrounds at 0.7071, LFE dropped, not normalized); other combinations fall back to ffmpeg");
+                ui.separator();
                 if ui.button(rich(icons::TRASH, icons::ROSE, "Clear cache folder", ui)).clicked() {
                     self.clear_cache();
                     ui.close();
                 }
                 ui.label(RichText::new(source::cache_dir().display().to_string()).small().weak());
                 ui.separator();
+                if ui
+                    .button(rich(icons::FILE_INPUT, icons::LIME, "Download tools…", ui))
+                    .on_hover_text("Download ffmpeg, ffprobe and sox")
+                    .clicked()
+                {
+                    self.open_tools_window(&ctx);
+                    ui.close();
+                }
                 if ui.button(rich(icons::FOLDER_OPEN, icons::LIME, "ffmpeg folder…", ui)).clicked() {
                     let mut dialog = rfd::FileDialog::new();
                     let current = Path::new(self.cfg.ffmpeg_path.trim());
@@ -289,7 +326,11 @@ impl PitchApp {
                     }
                     ui.close();
                 }
-                if ui.button(rich(icons::INFO, icons::SKY, "About pitchcompare", ui)).clicked() {
+                if ui.button(rich(icons::FILE_INPUT, icons::LIME, "Download tools…", ui)).clicked() {
+                    self.open_tools_window(&ctx);
+                    ui.close();
+                }
+                if ui.button(rich(icons::INFO, icons::SKY, "About hdsync", ui)).clicked() {
                     self.show_about = true;
                     ui.close();
                 }
@@ -437,7 +478,7 @@ impl PitchApp {
         .response
         .on_hover_text("How C and the scissors button cut");
         let hover = format!(
-            "Audio and project (Ctrl+E): writes the second track from its original file, {how}, with its segments placed as shown (gaps are filled as set for each gap, overlaps are crossfaded), as a 24-bit WAV, with a .pitchcompare project file next to it. Project only (Ctrl+Shift+E): writes just the project file, which can be opened again"
+            "Audio and project (Ctrl+E): writes the second track from its original file, {how}, with its segments placed as shown (gaps are filled as set for each gap, overlaps are crossfaded), as a 24-bit WAV, with a .hdsync project file next to it. Project only (Ctrl+Shift+E): writes just the project file, which can be opened again"
         );
         ui.add_enabled_ui(self.tracks[1].is_some(), |ui| {
             ui.menu_button(rich(icons::FILE_INPUT, icons::AMBER, &text, ui), |ui| {
@@ -496,7 +537,7 @@ impl PitchApp {
                             ui.add(egui::Image::new((logo.id(), Vec2::splat(112.0))));
                         }
                         ui.add_space(10.0);
-                        ui.label(RichText::new(format!("pitchcompare {VERSION}")).size(22.0).strong());
+                        ui.label(RichText::new(format!("hdsync {VERSION}")).size(22.0).strong());
                         ui.label(RichText::new("Compare the pitch and speed of two audio tracks").weak());
                         ui.add_space(18.0);
                         let [tc1, _, tc2] = self.sample_colors(self.cfg.color_scheme, !ui.visuals().dark_mode);
@@ -514,7 +555,11 @@ impl PitchApp {
                         if self.tools.is_none() {
                             ui.add_space(16.0);
                             ui.label(RichText::new(format!("{}  ffmpeg and ffprobe were not found", icons::TRIANGLE_ALERT)).color(icons::ORANGE));
-                            ui.label(RichText::new("Put them next to pitchcompare, add them to PATH, or choose their folder in Decoding > ffmpeg folder…").small().weak());
+                            ui.label(RichText::new("Download them, put them next to hdsync, add them to PATH, or choose their folder in Decoding > ffmpeg folder…").small().weak());
+                            ui.add_space(6.0);
+                            if ui.button(rich(icons::FILE_INPUT, icons::LIME, "Download tools", ui)).clicked() {
+                                self.open_tools_window(ctx);
+                            }
                         }
                     });
                 });
@@ -540,6 +585,7 @@ impl PitchApp {
                 ui.spinner();
             }
             let mut cancel = false;
+            let mut open_tools = false;
             if let Some(job) = &self.exporting {
                 ui.add_space(8.0);
                 cancel = ui.small_button("Cancel").clicked();
@@ -564,11 +610,18 @@ impl PitchApp {
             if cancel {
                 self.cancel_export();
             }
+            if open_tools {
+                let ctx = ui.ctx().clone();
+                self.open_tools_window(&ctx);
+            }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| match &self.message {
                 Some((text, is_error, _)) => {
                     let (glyph, color) = if *is_error { (icons::TRIANGLE_ALERT, icons::ORANGE) } else { (icons::INFO, icons::SKY) };
                     ui.label(icon(glyph, color));
                     ui.label(text.as_str());
+                    if self.message_download && ui.small_button("Download tools").clicked() {
+                        open_tools = true;
+                    }
                 }
                 None => {
                     ui.label(RichText::new("F1: keyboard shortcuts").weak());

@@ -2,6 +2,7 @@
 
 use super::canvas::{freq_span, freq_window};
 use super::{PitchApp, SearchStep};
+use crate::history::Kind as EditKind;
 use crate::config::StepUnit;
 use crate::playback::{Filter, Which};
 use eframe::egui::{self, Key};
@@ -43,30 +44,35 @@ impl PitchApp {
             let digit = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9]
                 .iter()
                 .position(|k| is(*k));
-            if ctrl && is(Key::O) {
+            // Logical keys only: on a QWERTZ keyboard the physical Z key types Y.
+            if ctrl && key == Key::Z && !shift {
+                self.undo();
+            } else if ctrl && (key == Key::Y || (key == Key::Z && shift)) {
+                self.redo();
+            } else if ctrl && is(Key::O) {
                 self.open_dialog(if shift { 1 } else { 0 });
             } else if is(Key::ArrowLeft) {
-                if shift { self.select_segment(self.shift_target()); self.offset += s1 } else { self.pos += s1 }
+                if shift { self.begin_move(); self.offset += s1 } else { self.pos += s1 }
             } else if is(Key::ArrowRight) {
-                if shift { self.select_segment(self.shift_target()); self.offset -= s1 } else { self.pos -= s1 }
+                if shift { self.begin_move(); self.offset -= s1 } else { self.pos -= s1 }
             } else if is(Key::ArrowUp) {
-                if shift { self.select_segment(self.shift_target()); self.offset -= s10 } else { self.pos -= s10 }
+                if shift { self.begin_move(); self.offset -= s10 } else { self.pos -= s10 }
             } else if is(Key::ArrowDown) {
-                if shift { self.select_segment(self.shift_target()); self.offset += s10 } else { self.pos += s10 }
+                if shift { self.begin_move(); self.offset += s10 } else { self.pos += s10 }
             } else if is(Key::PageUp) {
-                if shift { self.select_segment(self.shift_target()); self.offset -= s100 } else { self.pos -= s100 }
+                if shift { self.begin_move(); self.offset -= s100 } else { self.pos -= s100 }
             } else if is(Key::PageDown) {
-                if shift { self.select_segment(self.shift_target()); self.offset += s100 } else { self.pos += s100 }
+                if shift { self.begin_move(); self.offset += s100 } else { self.pos += s100 }
             } else if is(Key::OpenBracket) || key == Key::OpenCurlyBracket || altgr_bracket == Some(true) {
-                if shift { self.select_segment(self.shift_target()); self.offset -= s1000 } else { self.pos -= s1000 }
+                if shift { self.begin_move(); self.offset -= s1000 } else { self.pos -= s1000 }
             } else if is(Key::CloseBracket) || key == Key::CloseCurlyBracket || altgr_bracket == Some(false) {
-                if shift { self.select_segment(self.shift_target()); self.offset += s1000 } else { self.pos += s1000 }
+                if shift { self.begin_move(); self.offset += s1000 } else { self.pos += s1000 }
             } else if is(Key::Home) {
                 self.pos = 0.0;
             } else if is(Key::End) {
                 self.pos = len.unwrap_or(self.pos);
             } else if is(Key::Num0) {
-                if shift { self.select_segment(self.shift_target()); self.offset = 0.0 } else { self.pos = len.unwrap_or(self.pos) }
+                if shift { self.select_segment(self.shift_target()); self.record_new(EditKind::Reset(self.active)); self.offset = 0.0 } else { self.pos = len.unwrap_or(self.pos) }
             } else if let Some(d) = digit {
                 if let Some(len) = len {
                     self.pos = len * 0.1 * (d + 1) as f64;
@@ -107,6 +113,12 @@ impl PitchApp {
             }
         }
         self.clamp_pos();
+    }
+
+    /// Shift + a movement key: selects the segment to move and starts or continues its undo step.
+    fn begin_move(&mut self) {
+        self.select_segment(self.shift_target());
+        self.record(EditKind::Move(self.active));
     }
 
     /// Steps of the four movement key pairs, in seconds.

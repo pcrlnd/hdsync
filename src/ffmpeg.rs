@@ -1,5 +1,6 @@
 //! Finding and running ffmpeg / ffprobe.
 
+use crate::tools;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,15 +30,17 @@ fn works_with(path: &Path, arg: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Looks for ffmpeg in the configured path, next to the program, in PATH,
-/// then in the usual Homebrew folders (macOS apps don't get the shell's PATH).
+/// Looks for ffmpeg (and ffprobe next to it) in the configured path, the tools folder (where
+/// "Download tools" saves them), the folder of the program, in PATH, then in the usual Homebrew
+/// folders (macOS apps don't get the shell's PATH).
 pub fn locate(configured: &str) -> Option<Tools> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if !configured.trim().is_empty() {
         let p = PathBuf::from(configured.trim());
         candidates.push(if p.is_dir() { p.join(exe_name("ffmpeg")) } else { p });
     }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+    // The tools folder, then the folder of the program.
+    for dir in tools::search_dirs("") {
         candidates.push(dir.join(exe_name("ffmpeg")));
     }
     candidates.push(PathBuf::from(exe_name("ffmpeg")));
@@ -53,20 +56,18 @@ pub fn locate(configured: &str) -> Option<Tools> {
             None => PathBuf::from(exe_name("ffprobe")),
         };
         if works(&ffprobe) {
-            let sox = locate_sox(ffmpeg.parent());
+            let sox = locate_sox(configured, ffmpeg.parent());
             return Some(Tools { ffmpeg, ffprobe, sox });
         }
     }
     None
 }
 
-/// Looks for sox next to ffmpeg, next to the program, then in PATH.
-fn locate_sox(ffmpeg_dir: Option<&Path>) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+/// Looks for sox the same way: the configured folder, the tools folder, the folder of the
+/// program, next to ffmpeg, then PATH and the Homebrew folders.
+fn locate_sox(configured: &str, ffmpeg_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = tools::search_dirs(configured).into_iter().map(|d| d.join(exe_name("sox"))).collect();
     if let Some(dir) = ffmpeg_dir.filter(|d| !d.as_os_str().is_empty()) {
-        candidates.push(dir.join(exe_name("sox")));
-    }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         candidates.push(dir.join(exe_name("sox")));
     }
     candidates.push(PathBuf::from(exe_name("sox")));

@@ -1,14 +1,38 @@
-<p align="center"><img src="assets/icon-256.png" width="128" alt="pitchcompare icon"></p>
+<p align="center"><img src="assets/icon-256.png" width="128" alt="hdsync icon"></p>
 
-# pitchcompare
+# hdsync
 
 Compare the pitch and speed of two audio tracks on an overlaid spectrogram.
 
 ![img](assets/image.png)
 
+## Install
+
+Windows (PowerShell):
+
+```powershell
+irm https://pcro.land/hdsync-install.ps1 | iex
+```
+
+Linux / macOS:
+
+```sh
+curl -fsSL https://pcro.land/hdsync-install | sh
+```
+
+The scripts download the latest release from GitHub (checking its SHA-256), install it, then run `hdsync --get-tools` to download ffmpeg, ffprobe and sox. Run the command again to update. They never use sudo.
+
+- Windows: `%LOCALAPPDATA%\Programs\hdsync\hdsync.exe`; the folder is added to the user PATH (not the machine PATH) and a Start menu shortcut is created.
+- Linux (x86-64): `~/.local/share/hdsync/hdsync`, with config.toml and the downloaded tools next to it (so they never shadow your system's ffmpeg or sox), a symlink `~/.local/bin/hdsync` to it (add `~/.local/bin` to your PATH if it is not there) and an application menu entry, `~/.local/share/applications/hdsync.desktop`. An older install in `~/.local/bin` is migrated (its config.toml is moved).
+- macOS: `/Applications/hdsync.app`, or `~/Applications/hdsync.app` if `/Applications` is not writable; the quarantine flag is removed. A small launcher script `~/.local/bin/hdsync` starts it from a terminal.
+
+Options: `--no-tools` (`-NoTools` on Windows, or `$env:HDSYNC_NO_TOOLS = 1` before `irm | iex`) skips the tools; `-NoPath` / `-NoShortcut` skip the PATH and shortcut changes on Windows. Piping into sh: `curl -fsSL https://pcro.land/hdsync-install | sh -s -- --no-tools`.
+
+To install by hand, see [Download](#download).
+
 ## What it is for
 
-pitchcompare helps you check whether a dub or any second audio track was resampled (for example a PAL speed-up, where pitch and speed change together) or time-stretched (speed changes, pitch is kept) relative to the original. It draws the spectrograms of both tracks on top of each other:
+hdsync helps you check whether a dub or any second audio track was resampled (for example a PAL speed-up, where pitch and speed change together) or time-stretched (speed changes, pitch is kept) relative to the original. It draws the spectrograms of both tracks on top of each other:
 
 - red: the original track
 - green: the second track
@@ -26,8 +50,9 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 - Stretch modes: Resample, Time-stretch and Untouched (press R to cycle).
 - Stretch factor from input fps to output fps, with presets NTSC (24000/1001), PAL (25), 24, or a manually typed value. The default is PAL to NTSC. The program warns you that 23.976 is not 24000/1001.
 - Delay search: S (one column precision), Shift+S (1 ms), Ctrl+S (1 sample); it searches the highlighted segment (under the mouse, else at the position line) around the mouse position (around the position line when the mouse is not over the picture), and the searched range flashes for a second.
+- Dynamic range compression is never applied: every ffmpeg decode (spectrogram, playback and export) runs with `-drc_scale 0`, which only matters for AC-3 and E-AC-3.
 - Two decoding modes, switchable at any time in the Decoding menu:
-  - Upfront: a mono mixdown of the whole file at 16, 32 or 48 kHz is decoded once and cached in the system temp folder (`pitchcompare`, one cache file per rate; the per-file volumes are stored there too, in a `.settings` file). Seeking is instant and exact. A progress bar shows the decoding. Memory use is about 115 MB (16 kHz), 230 MB (32 kHz) or 346 MB (48 kHz) per hour of audio. The mixdown covers frequencies up to half its rate, and choosing an upfront rate also sets the frequency axis to 0 to half that rate (8, 16 or 24 kHz).
+  - Upfront: a mono mixdown of the whole file at 16, 32 or 48 kHz is decoded once and cached in the system temp folder (`hdsync`; a `pitchcompare` folder from 0.8.0 is renamed to it on the first start; one cache file per rate; the per-file volumes are stored there too, in a `.settings` file). Seeking is instant and exact. A progress bar shows the decoding. Memory use is about 115 MB (16 kHz), 230 MB (32 kHz) or 346 MB (48 kHz) per hour of audio. The mixdown covers frequencies up to half its rate, and choosing an upfront rate also sets the frequency axis to 0 to half that rate (8, 16 or 24 kHz).
   - On demand: ffmpeg decodes the visible part at the full sample rate. It starts instantly, but seeking in raw elementary streams can be slightly off. While the picture is still being computed for longer than a moment, a "decoding" label appears at the bottom-left of the spectrogram (on-demand mode only).
 - Time ruler and frequency axis (linear or logarithmic).
 - Frequency zoom: minus and plus buttons (steps of a square root of 2, up to 32x) in the control row, and a scrollbar right of the spectrogram to move the visible frequency range. The frequency labels adapt to the visible range.
@@ -41,16 +66,18 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 - View > Scaling (80% to 150%) and View > Font (Inter + JetBrains Mono by default, IBM Plex Sans + Mono, Geist + Geist Mono, Fira Sans + Fira Code, egui's built-in fonts or the system default fonts). View > Icon colors turns the icon colours off.
 - The position line can be hidden in the View menu.
 - Zoom and brightness controls (minus and plus buttons) below the overview bar. The row also has 4k, 8k, 16k and 24k frequency presets that show 0 to 4, 8, 16 or 24 kHz at once; in upfront mode, a preset above half the current upfront rate switches the rate up automatically (never down) and re-decodes the files.
-- Four comparison colour schemes, chosen in View > Comparison colors. hdaudio-tools: track 1 red, track 2 green, yellow where they match. hdaudio-tools improved: the same with a darker yellow where they match. pitchcompare: track 1 orange, track 2 blue, and neutral grey (the same as the level meter's overlap) where the tracks match; this scheme is colour-blind friendly. Custom...: pick your own colours for track 1, the overlap and track 2 with three colour wheels and brightness sliders; they are remembered when you switch to another scheme.
+- Four comparison colour schemes, chosen in View > Comparison colors. hdaudio-tools: track 1 red, track 2 green, yellow where they match. hdaudio-tools improved: the same with a darker yellow where they match. hdsync: track 1 orange, track 2 blue, and neutral grey (the same as the level meter's overlap) where the tracks match; this scheme is colour-blind friendly. Custom...: pick your own colours for track 1, the overlap and track 2 with three colour wheels and brightness sliders; they are remembered when you switch to another scheme.
 - Lucide icons.
 
 ## Command line
 
 ```
-pitchcompare [original] [second track]
+hdsync [original] [second track]
 ```
 
-opens the files given, like compare2. A project file written by Export can be given instead of the two tracks (`pitchcompare file.pitchcompare`): it opens both tracks and restores the cuts (see "The project file" below). Started from a command line, pitchcompare keeps the console until the window is closed and prints a short log there (opened files, cut points, export, errors); Ctrl+C in the console closes the window. On Windows 11 24H2 and later no console window opens when it is started from Explorer; on older Windows a console window may flash up briefly.
+opens the files given, like compare2. A project file written by Export can be given instead of the two tracks (`hdsync file.hdsync`): it opens both tracks and restores the cuts (see "The project file" below). Started from a command line, hdsync keeps the console until the window is closed and prints a short log there (opened files, cut points, export, errors); Ctrl+C in the console closes the window. On Windows 11 24H2 and later no console window opens when it is started from Explorer; on older Windows a console window may flash up briefly.
+
+`hdsync --get-tools` (`-gt`) downloads ffmpeg, ffprobe and sox, the ones that are missing or out of date, shows the progress and exits (exit code 0 if everything is fine, 1 if something failed). `hdsync --get-tools --force` downloads all of them again. See [Requirements](#requirements).
 
 ## Keyboard shortcuts
 
@@ -82,6 +109,8 @@ These are the default steps. The Steps button below the overview bar sets all fo
 | Shift+C | Line the segment under the mouse up with the segment before it |
 | Backspace | Jump to the last cut, and back |
 | Delete | Remove the cut nearest to the position line |
+| Ctrl+Z | Undo the last change of the cuts, delays and gaps |
+| Ctrl+Y / Ctrl+Shift+Z | Redo |
 | Ctrl+E | Export the cut second track as audio, with its project file |
 | Ctrl+Shift+E | Write only the project file |
 | Ctrl+O / Ctrl+Shift+O | Open the original / second track |
@@ -115,7 +144,7 @@ The second track is cut into segments, and every segment has its own delay. Movi
 1. Line up the second track at the start (Shift + arrows, S).
 2. Go along the track. Where the tracks drift apart, cut the second track: press C or the scissors button in the toolbar. By default this switches to the cut tool: the cursor becomes a crosshair, a line with a scissors follows the mouse, and one click cuts there and leaves the tool (Esc leaves it without cutting; clicking in a gap or overlap or too close to another cut shows an error and stays in the tool). A good place is a pause right before speech or a sudden sound. The menu right of the scissors button, or `cut_at` in `config.toml`, switches to "Cut at the position line": then C and the button cut at once at the position line and there is no cut tool.
 3. The segment at the position line is the active one, marked by a bar along the top edge of the comparison. Shift + arrows, Shift+drag, Shift+0 and Shift+C act on the segment under the mouse (or the one at the position line when the mouse is not over the picture; the bar shows which), and so do S, Shift+S and Ctrl+S, which search the highlighted segment around the mouse position (around the position line when the mouse is not over the picture); the searched range flashes for a second. The delay in the toolbar is that of the active segment. The active segment changes when the position line moves, never when you move the second track. Shift+C lines the segment up with the one before it, which removes the gap or overlap between them.
-4. Press Export (or Ctrl+E) and choose the output file. The Export button (and File menu) offers two choices: "Audio and project..." (Ctrl+E) writes the WAV and the project file; "Project only..." (Ctrl+Shift+E) writes just the project file, to a file you choose (default `<second track name>.pitchcompare` next to the second track). The project file only needs the second track open and works without ffmpeg's sox. While the audio is exported, the status bar shows the progress and, after 2 seconds, the estimated time left (`ETA 1:23`).
+4. Press Export (or Ctrl+E) and choose the output file. The Export button (and File menu) offers two choices: "Audio and project..." (Ctrl+E) writes the WAV and the project file; "Project only..." (Ctrl+Shift+E) writes just the project file, to a file you choose (default `<second track name>.hdsync` next to the second track). The project file only needs the second track open and works without ffmpeg's sox. While the audio is exported, the status bar shows the progress and, after 2 seconds, the estimated time left (`ETA 1:23`).
 
 What happens where two segments meet:
 
@@ -129,21 +158,48 @@ What happens where two segments meet:
 - An overlap (the right segment starts before the left one ends): the two are crossfaded (equal power) over the whole overlap, which is at least 5 ms (a shorter overlap is widened around its middle). It is drawn as a shaded band with an X and its length.
 - Segments shorter than 10 ms get shorter fades. At the start, a positive delay puts silence before the second track and a negative one cuts its beginning.
 
+### Undo and redo
+
+Ctrl+Z undoes and Ctrl+Y (or Ctrl+Shift+Z) redoes, also in the Edit menu, which names the step ("Undo move segment 2"). Everything that changes the cuts, the delays or the gaps can be undone: making and removing cuts, Clear cut points, Shift+C, moving a segment (Shift + arrows, Shift+drag), Shift+0 and Reset delay, S, Shift+S and Ctrl+S, and every change in a gap's popup. The position line, the view, the stretch settings and the volumes are not part of it. One continuous gesture is one step: a whole Shift+drag, or a whole drag of a slider or value in the gap popup. Repeated key presses that move the same segment less than a second apart are one step too; everything else is a step of its own. A new change clears the redo steps, and 200 steps are kept. Opening a second track or a project, swapping or closing the tracks clears the history. The keys do nothing while a text field has the keyboard.
+
 Backspace jumps to the start of the segment after the last cut made, and back. Delete removes the cut nearest to the position line (within 5 columns); the merged segment keeps the delay of the left one. Cuts, gaps and overlaps are also marked in the overview bar. The spectrogram, the level meter and the playback follow the segments, so the picture and what you hear are what is exported.
 
-The export reads the second track's original file and stream at full quality (all channels, its own sample rate, `-drc_scale 0` for AC-3 and E-AC-3), not the mono mixdown. It stretches it with sox like the stretch mode in the toolbar: Resample uses `sox speed`, Time-stretch uses `sox tempo`, both with the factor shown in the toolbar (output fps / input fps); Untouched does not stretch. When a gap is filled from the original, it also decodes the original track's file and stream with ffmpeg (at the export's sample rate and channels, not stretched) and mixes it into the fills. Then it places the segments on every channel and writes a 24-bit PCM WAV (`pcm_s24le`, RF64 if it is over 4 GB). The output starts at the start of the original's timeline and ends where the last segment ends. Next to it, `<second track name>.pitchcompare` is the project file (see below). It is only written when you export. Opening another second track, swapping or closing the tracks clears the cuts.
+The export reads the second track's original file and stream at full quality (all channels, its own sample rate), not the mono mixdown. It stretches it with sox like the stretch mode in the toolbar: Resample uses `sox speed`, Time-stretch uses `sox tempo`, both with the factor shown in the toolbar (output fps / input fps); Untouched does not stretch. When a gap is filled from the original, it also decodes the original track's file and stream with ffmpeg (at the export's sample rate and channels, not stretched) and mixes it into the fills. When the original has other channels than the second track (for example 5.1 and 2.0), they are converted with ffmpeg (`-ac N`, normalized) or, with Decoding > Gap original fill downmix set to Dolby coefficients (`fill_downmix = "dolby"`), with fixed Dolby coefficients that are not normalized: 5.1 to 2.0 (Lo/Ro) is L = FL + 0.7071 FC + 0.7071 SL (BL), R likewise on the right, LFE dropped; 7.1 to 2.0 does the same with both the side and the back surrounds at 0.7071; 7.1 to 5.1 keeps FL, FR, FC and LFE and sums the side and back surrounds at 0.7071 into SL and SR; mono is 0.5 L + 0.5 R of the stereo mix; stereo to 5.1 or 7.1 puts FL and FR on FL and FR and leaves the other channels silent. For any other layout combination ffmpeg's conversion is used, and a note is printed in the console. The in-app playback of fills uses the mono mixdown and is not affected. Then it places the segments on every channel and writes a 24-bit PCM WAV (`pcm_s24le`, RF64 if it is over 4 GB). The output starts at the start of the original's timeline and ends where the last segment ends. Next to it, `<second track name>.hdsync` is the project file (see below). It is only written when you export. Opening another second track, swapping or closing the tracks clears the cuts.
 
 ### The project file
 
-The project file (`.pitchcompare`) holds both tracks (absolute paths and audio streams), the stretch settings, the position line and the exact edit: one line per cut with its position, delay, action (`repeat`, `silence`, `original`, `overlap` or `seamless`), fade and level. It is plain text with `key=value` lines and can be edited in any text editor. The format is described in [project_file.md](project_file.md).
+The project file (`.hdsync`) holds both tracks (absolute paths and audio streams), the stretch settings, the position line and the exact edit: one line per cut with its position, delay, action (`repeat`, `silence`, `original`, `overlap` or `seamless`), fade and level. It is plain text with `key=value` lines and can be edited in any text editor. The format is described in [project_file.md](project_file.md). Project files written by 0.8.0, when the program was still called pitchcompare (`.pitchcompare`), open as well.
 
 Open a project file by dropping it on the window, giving it as the only command-line argument, or File > Open project.... It opens the original and the second track (with the stored audio streams, no stream question), sets the stretch mode and frame rates, restores the cuts, delays and gap settings, and moves the position line. A track whose stored path does not exist is looked for next to the project file by its file name. If anything is wrong (a missing file, a missing stream, not a project file), an error is shown and nothing is changed.
 
 ## Requirements
 
-ffmpeg and ffprobe. They are looked up next to the program, then in PATH, or you can set `ffmpeg_path` in `config.toml`. The folder can also be chosen in Decoding > ffmpeg folder….
+ffmpeg and ffprobe are needed to open files; sox is needed to export with Resample or Time-stretch. hdsync can download all three (see below), or you can install them yourself.
 
-sox is needed to export with Resample or Time-stretch. It is looked up next to ffmpeg, next to the program, then in PATH.
+### Downloading the tools
+
+Decoding > Download tools… (also in the Help menu, in the welcome box and in the message bar when a tool is missing) opens a window that lists ffmpeg, ffprobe and sox with the installed version and where it is, the latest version and a Download / Update button with a progress bar (and Cancel) for each. `hdsync --get-tools` (`-gt`) does the same from a command line: it downloads what is missing or out of date, with a progress line, and exits; `--force` downloads everything again. Every download is verified with its SHA-256. After a download hdsync uses the new tools at once.
+
+- ffmpeg and ffprobe: the latest stable GPL static build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) on Windows and Linux (x86-64), from [ffmpeg.martin-riedl.de](https://ffmpeg.martin-riedl.de/) on macOS (the build for the Mac's architecture, arm64 or x86-64).
+- sox: [pcrlnd/sox-builds](https://github.com/pcrlnd/sox-builds), static builds of [sox_ng](https://codeberg.org/sox_ng/sox_ng) (the maintained fork of SoX) for Windows x86-64, Linux x86-64 and macOS (universal).
+
+Only what is missing or out of date is downloaded. A tool that is only found in PATH or next to the program but not in the tools folder counts as not installed, so it is downloaded (a build that does not come from the sources above, such as a distribution's ffmpeg, is replaced too, but only in the tools folder: nothing outside it is touched).
+
+Where the tools are saved:
+
+- Windows and Linux: the folder of the hdsync executable, next to `config.toml`.
+- macOS: `~/Library/Application Support/hdsync/tools` when hdsync runs from an `.app` bundle (the signed bundle is never written to); otherwise the folder of the executable.
+
+A new file is written next to the destination and renamed into place. On Windows a running (locked) tool is renamed to `<name>.exe.old` first; the leftover is removed the next time.
+
+Where hdsync looks for the tools, in this order:
+
+1. the folder set as `ffmpeg_path` in `config.toml` (Decoding > ffmpeg folder…), if any (the Download tools window says so and has a button to clear it);
+2. the tools folder (above);
+3. the folder of the hdsync executable;
+4. PATH (and, on macOS, `/opt/homebrew/bin` and `/usr/local/bin`).
+
+ffprobe is taken from the folder of the ffmpeg that was found, sox is looked up the same way (and next to ffmpeg).
 
 ## Configuration
 
@@ -156,6 +212,7 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `font` | `inter-jetbrains`, `ibm-plex`, `geist`, `fira` (bundled font pairs), `egui` (Ubuntu and Hack) or `system` (the system's UI and monospace fonts) | `inter-jetbrains` |
 | `icon_colors` | Draw the menu and button icons in colour | `true` |
 | `decode_mode` | `upfront` or `on-demand` | `upfront` |
+| `fill_downmix` | How the original's channels are converted for gaps filled from it when they differ from the second track's: `ffmpeg` (`-ac N`) or `dolby` (Dolby coefficients) | `ffmpeg` |
 | `stretch_mode` | `resample`, `time-stretch` or `untouched` | `resample` |
 | `input_fps` | Frame rate the second track was made for | `"25"` |
 | `output_fps` | Frame rate to compare against | `"24000/1001"` |
@@ -165,7 +222,7 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `normalize` | Level meter normalisation: `off`, `peak` or `lufs` (upfront decoding only) | `off` |
 | `normalize_peak_db` | Peak target in dB (-20 to 0) | `0.0` |
 | `normalize_lufs` | Loudness target in LUFS (-40 to -5) | `-23.0` |
-| `color_scheme` | Comparison colours: `hdaudio-tools`, `hdaudio-tools-improved`, `pitchcompare` or `custom` | `hdaudio-tools` |
+| `color_scheme` | Comparison colours: `hdaudio-tools`, `hdaudio-tools-improved`, `hdsync` or `custom` (`pitchcompare`, the old name of `hdsync`, is still accepted) | `hdaudio-tools` |
 | `custom_original` | Track 1 colour of the `custom` scheme, as `"#rrggbb"` | `"#ff0000"` |
 | `custom_overlap` | Colour of the `custom` scheme where both tracks match | `"#f2cc00"` |
 | `custom_second` | Track 2 colour of the `custom` scheme | `"#00ff00"` |
@@ -191,20 +248,26 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `low_frequencies_at_top` | Low frequencies at the top of the spectrogram | `false` |
 | `meter_grows_down` | Level meter bars grow downward from the top edge | `false` |
 | `meter_on_top` | Level meter above the spectrogram | `false` |
-| `ffmpeg_path` | Path to ffmpeg; empty means next to the program, then PATH (also set by Decoding > ffmpeg folder…) | `""` |
+| `ffmpeg_path` | Path to ffmpeg; empty means the tools folder, then next to the program, then PATH (also set by Decoding > ffmpeg folder…) | `""` |
 | `last_dir` | Last folder used in the open dialog | `""` |
 | `window_width` | Window width | `1400.0` |
 | `window_height` | Window height | `820.0` |
 
 ## Download
 
-Prebuilt packages are on the [GitHub Releases](https://github.com/pcrlnd/pitchcompare/releases) page:
+Prebuilt packages are on the [GitHub Releases](https://github.com/pcrlnd/hdsync/releases) page:
 
 - Windows x64
 - Linux x64
 - macOS universal
 
-The macOS app is not signed. On first launch, right-click it and choose Open, or allow it in System Settings > Privacy & Security.
+The one-line installers in [Install](#install) do this for you. The macOS app is not signed. On first launch, right-click it and choose Open, or allow it in System Settings > Privacy & Security.
+
+## Troubleshooting: graphics backend
+
+hdsync draws with wgpu. On Windows it uses DirectX 12 by default. If the window stays blank or white (for example over remote desktop tools such as RustDesk) or the rendering is wrong, set the environment variable `WGPU_BACKEND` to `dx12`, `vulkan` or `gl` before starting hdsync. When `WGPU_BACKEND` is set, it overrides the default and wgpu uses the backend you named. When it is not set, Windows uses DX12; on Linux wgpu chooses between Vulkan and OpenGL (`vulkan` or `gl` can be forced the same way) and on macOS it uses Metal.
+
+PowerShell example: `$env:WGPU_BACKEND = "vulkan"; .\hdsync.exe`
 
 ## Building from source
 

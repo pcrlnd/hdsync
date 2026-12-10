@@ -8,10 +8,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Loads the files named by PITCHCOMPARE_TEST_A / PITCHCOMPARE_TEST_B and waits for decoding.
+/// Loads the files named by HDSYNC_TEST_A / HDSYNC_TEST_B and waits for decoding.
 pub fn load_tracks() -> Option<Tracks> {
-    let (Ok(a), Ok(b)) = (std::env::var("PITCHCOMPARE_TEST_A"), std::env::var("PITCHCOMPARE_TEST_B")) else {
-        println!("skipped: set PITCHCOMPARE_TEST_A and PITCHCOMPARE_TEST_B");
+    let (Ok(a), Ok(b)) = (std::env::var("HDSYNC_TEST_A"), std::env::var("HDSYNC_TEST_B")) else {
+        println!("skipped: set HDSYNC_TEST_A and HDSYNC_TEST_B");
         return None;
     };
     let tools = ffmpeg::locate("").expect("ffmpeg not found");

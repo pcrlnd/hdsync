@@ -10,14 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const STAGING_DIR: &str = ".pitchcompare-update";
-const OLD_BUNDLE: &str = ".pitchcompare-old.app";
+const STAGING_DIR: &str = ".hdsync-update";
+const OLD_BUNDLE: &str = ".hdsync-old.app";
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
 
 // Release asset names. They must match the assets uploaded by .github/workflows/build.yaml.
-const ASSET_WINDOWS: &str = "pitchcompare.exe";
-const ASSET_LINUX: &str = "pitchcompare-linux-x86_64.tar.gz";
-const ASSET_MACOS: &str = "pitchcompare-macos-universal.zip";
+const ASSET_WINDOWS: &str = "hdsync.exe";
+const ASSET_LINUX: &str = "hdsync-linux-x86_64.tar.gz";
+const ASSET_MACOS: &str = "hdsync-macos-universal.zip";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Platform {
@@ -76,7 +76,7 @@ impl Progress {
 }
 
 /// `<X>.app` for an exe at `<X>.app/Contents/MacOS/<exe>`.
-fn bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+pub(crate) fn bundle_from_exe(exe: &Path) -> Option<PathBuf> {
     let macos = exe.parent()?;
     let contents = macos.parent()?;
     let app = contents.parent()?;
@@ -226,9 +226,9 @@ fn install_linux(exe: &Path, archive: &Path, staging: &Path) -> Result<PathBuf, 
     if !out.status.success() {
         return Err(format!("tar failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let new = staging.join("pitchcompare");
+    let new = staging.join("hdsync");
     if !new.is_file() {
-        return Err("The downloaded archive does not contain pitchcompare.".to_owned());
+        return Err("The downloaded archive does not contain hdsync.".to_owned());
     }
     make_executable(&new).map_err(|e| format!("Cannot set permissions: {e}"))?;
     // Atomic replace, fine while the old binary is running.
@@ -247,9 +247,9 @@ fn install_macos(bundle: &Path, archive: &Path, staging: &Path) -> Result<PathBu
     if !out.status.success() {
         return Err(format!("ditto failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let new = staging.join("pitchcompare.app");
-    if !new.join("Contents/MacOS/pitchcompare").is_file() {
-        return Err("The downloaded archive does not contain pitchcompare.app.".to_owned());
+    let new = staging.join("hdsync.app");
+    if !new.join("Contents/MacOS/hdsync").is_file() {
+        return Err("The downloaded archive does not contain hdsync.app.".to_owned());
     }
     let old = bundle.parent().unwrap_or(Path::new(".")).join(OLD_BUNDLE);
     let _ = fs::remove_dir_all(&old);
@@ -277,7 +277,7 @@ fn download(url: &str, dest: &Path, version: &str, progress: &Progress, ctx: &eg
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_per_read(Some(Duration::from_secs(30)))
-        .user_agent(concat!("pitchcompare/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("hdsync/", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false)
         .build()
         .into();
@@ -325,18 +325,18 @@ mod tests {
     fn url_builder() {
         assert_eq!(
             download_url("0.3.0", ASSET_LINUX),
-            format!("{}/releases/download/0.3.0/pitchcompare-linux-x86_64.tar.gz", env!("CARGO_PKG_REPOSITORY"))
+            format!("{}/releases/download/0.3.0/hdsync-linux-x86_64.tar.gz", env!("CARGO_PKG_REPOSITORY"))
         );
     }
 
     #[test]
     fn bundle_detection() {
         assert_eq!(
-            bundle_from_exe(Path::new("/Applications/pitchcompare.app/Contents/MacOS/pitchcompare")),
-            Some(PathBuf::from("/Applications/pitchcompare.app"))
+            bundle_from_exe(Path::new("/Applications/hdsync.app/Contents/MacOS/hdsync")),
+            Some(PathBuf::from("/Applications/hdsync.app"))
         );
-        assert_eq!(bundle_from_exe(Path::new("/usr/local/bin/pitchcompare")), None);
-        assert_eq!(bundle_from_exe(Path::new("/opt/x/Contents/MacOS/pitchcompare")), None);
-        assert_eq!(bundle_from_exe(Path::new("pitchcompare")), None);
+        assert_eq!(bundle_from_exe(Path::new("/usr/local/bin/hdsync")), None);
+        assert_eq!(bundle_from_exe(Path::new("/opt/x/Contents/MacOS/hdsync")), None);
+        assert_eq!(bundle_from_exe(Path::new("hdsync")), None);
     }
 }

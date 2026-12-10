@@ -217,9 +217,9 @@ const HT_BOTH: Color32 = Color32::from_rgb(255, 255, 0);
 const HT_IMPROVED_BOTH: Color32 = Color32::from_rgb(242, 204, 0);
 const GREEN_L: Color32 = Color32::from_rgb(0, 255, 0);
 
-/// Track 1 colour of the pitchcompare scheme (orange).
+/// Track 1 colour of the hdsync scheme (orange).
 const PC_C1: Color32 = Color32::from_rgb(255, 140, 0);
-/// Track 2 colour of the pitchcompare scheme (blue).
+/// Track 2 colour of the hdsync scheme (blue).
 const PC_C2: Color32 = Color32::from_rgb(0, 115, 255);
 
 impl ColorScheme {
@@ -230,7 +230,7 @@ impl ColorScheme {
         match self {
             ColorScheme::HdaudioTools => [TRACK1, HT_BOTH, TRACK2],
             ColorScheme::HdaudioToolsImproved => [TRACK1, HT_IMPROVED_BOTH, TRACK2],
-            ColorScheme::Pitchcompare => [PC_C1, if light { PC_BOTH_LIGHT } else { PC_BOTH_DARK }, PC_C2],
+            ColorScheme::Hdsync => [PC_C1, if light { PC_BOTH_LIGHT } else { PC_BOTH_DARK }, PC_C2],
             ColorScheme::Custom => custom,
         }
     }
@@ -257,12 +257,12 @@ fn dark_pixel(v1: u8, v2: u8, pending: bool, both: Color32) -> Color32 {
     )
 }
 
-/// Colour of the pitchcompare scheme where both tracks match, dark theme (also the level meter's overlap).
+/// Colour of the hdsync scheme where both tracks match, dark theme (also the level meter's overlap).
 const PC_BOTH_DARK: Color32 = Color32::from_rgb(215, 215, 215);
-/// Colour of the pitchcompare scheme where both tracks match, light theme (also the level meter's overlap).
+/// Colour of the hdsync scheme where both tracks match, light theme (also the level meter's overlap).
 const PC_BOTH_LIGHT: Color32 = Color32::from_rgb(45, 45, 45);
 
-/// Palette scheme pixel (pitchcompare, custom): `pal` = [original, overlap, second], original -> overlap -> second
+/// Palette scheme pixel (hdsync, custom): `pal` = [original, overlap, second], original -> overlap -> second
 /// by v2/(v1+v2), blended from the background by max(v1, v2).
 fn pc_pixel(v1: u8, v2: u8, bg: Color32, pal: [Color32; 3]) -> Color32 {
     let [c1, both, c2] = pal;
@@ -391,10 +391,10 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
         slots[1].iter().map(|s| env_level(s, view.gain_db[1])).collect(),
     ];
 
-    // Overlap colour of the hdaudio-tools schemes and palette of the pitchcompare / custom schemes.
+    // Overlap colour of the hdaudio-tools schemes and palette of the hdsync / custom schemes.
     let ht_both = if view.scheme == ColorScheme::HdaudioToolsImproved { HT_IMPROVED_BOTH } else { HT_BOTH };
     let palette = match view.scheme {
-        ColorScheme::Pitchcompare => Some(view.scheme.sample_colors(light, view.custom)),
+        ColorScheme::Hdsync => Some(view.scheme.sample_colors(light, view.custom)),
         ColorScheme::Custom => Some(view.custom),
         _ => None,
     };
@@ -413,7 +413,7 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
                 let both = if !light && view.scheme == ColorScheme::HdaudioTools { scale_215(HT_BOTH) } else { ht_both };
                 [dim(RED_L), both, dim(GREEN_L)]
             }
-            ColorScheme::Pitchcompare => [dim(PC_C1), if light { PC_BOTH_LIGHT } else { PC_BOTH_DARK }, dim(PC_C2)],
+            ColorScheme::Hdsync => [dim(PC_C1), if light { PC_BOTH_LIGHT } else { PC_BOTH_DARK }, dim(PC_C2)],
             ColorScheme::Custom => view.custom,
         };
         ([c1, c2, both], bg)

@@ -1,10 +1,10 @@
 [package]
-name = "pitchcompare"
-version = "0.8.0"
+name = "hdsync"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Compare the pitch and speed of two audio tracks on an overlaid spectrogram"
-repository = "https://github.com/pcrlnd/pitchcompare"
+repository = "https://github.com/pcrlnd/hdsync"
 readme = "README.md"
 publish = false
 
@@ -21,6 +21,10 @@ ureq = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 fontique = { version = "0.13", default-features = false, features = ["system", "fontconfig-dlopen"] }
 cpal = "0.18.2"
+sha2 = "0.11"
+zip = { version = "9.5", default-features = false, features = ["deflate"] }
+tar = { version = "0.4", default-features = false }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz", "optimization"] }
 
 [build-dependencies]
 winresource = "0.1"

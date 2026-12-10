@@ -4,6 +4,7 @@ use crate::export;
 use crate::project;
 use crate::playback::{self, Filter, Which};
 use crate::ffmpeg::{self, AudioStream, Tools};
+use crate::history::{History, Kind as EditKind};
 use crate::icons;
 use crate::render::{self, Renderer, View};
 use crate::search;
@@ -24,6 +25,7 @@ mod colors;
 mod gaps;
 mod input;
 mod menus;
+mod tools_window;
 mod windows;
 
 use canvas::{freq_window, step_seconds};
@@ -134,6 +136,11 @@ pub struct PitchApp {
     custom_hsv: [[f32; 3]; 3],
     show_changelog: bool,
     changelog: ChangelogState,
+    /// The Download tools window and its state (kept while hidden so a download goes on).
+    show_tools: bool,
+    tools_window: Option<tools_window::ToolsWindow>,
+    /// The message bar offers to download the tools (the message is about a missing tool).
+    message_download: bool,
     show_update: bool,
     update: UpdateState,
     logo: Option<TextureHandle>,
@@ -144,6 +151,8 @@ pub struct PitchApp {
     last_area: Option<(Rect, usize)>,
     /// The segments of the second track. `offset` is the editable offset of segment `active`.
     edit: Edit,
+    /// Undo and redo of `edit` (see `record`).
+    history: History<Edit>,
     /// The segment at the position line (see `sync_edit`).
     active: usize,
     /// The position `active` was computed for.
@@ -221,7 +230,7 @@ impl PitchApp {
             #[cfg(debug_assertions)]
             debug: DebugState {
                 started: Instant::now(),
-                shot_path: std::env::var_os("PITCHCOMPARE_DEBUG_SCREENSHOT").map(PathBuf::from),
+                shot_path: std::env::var_os("HDSYNC_DEBUG_SCREENSHOT").map(PathBuf::from),
                 requested: false,
             },
             ctx: cc.egui_ctx.clone(),
@@ -253,6 +262,7 @@ impl PitchApp {
             show_custom_colors: false,
             custom_hsv: [[0.0; 3]; 3],
             edit: Edit::new(0.0),
+            history: History::default(),
             active: 0,
             active_pos: 0.0,
             hover_t: None,
@@ -270,6 +280,9 @@ impl PitchApp {
             pending_open: if project_file.is_some() { Vec::new() } else { files.into_iter().enumerate().take(2).collect() },
             show_changelog: false,
             changelog: ChangelogState::Idle,
+            show_tools: false,
+            tools_window: None,
+            message_download: false,
             show_update: false,
             update: UpdateState::Idle,
             logo,
@@ -287,17 +300,17 @@ impl PitchApp {
         app.start_changelog_fetch();
         #[cfg(debug_assertions)]
         {
-            if let Ok(files) = std::env::var("PITCHCOMPARE_DEBUG_FILES") {
+            if let Ok(files) = std::env::var("HDSYNC_DEBUG_FILES") {
                 for (slot, path) in files.split(';').filter(|p| !p.is_empty()).take(2).enumerate() {
                     app.open_path(slot, PathBuf::from(path));
                 }
             }
-            if let Some(pos) = std::env::var("PITCHCOMPARE_DEBUG_POS").ok().and_then(|v| v.parse::<f64>().ok()) {
+            if let Some(pos) = std::env::var("HDSYNC_DEBUG_POS").ok().and_then(|v| v.parse::<f64>().ok()) {
                 app.pos = pos;
             }
         }
         if app.tools.is_none() {
-            app.error("ffmpeg and ffprobe were not found. Put them next to pitchcompare or in your PATH, or choose their folder in Decoding > ffmpeg folder…");
+            app.error_download("ffmpeg and ffprobe were not found. Download them with Decoding > Download tools…, or put them next to hdsync or in your PATH, or choose their folder in Decoding > ffmpeg folder…");
         }
         if let Some(list) = project_file {
             app.open_project(&list);
@@ -338,12 +351,20 @@ impl PitchApp {
         let text = text.into();
         crate::console::log(&text);
         self.message = Some((text, false, Instant::now()));
+        self.message_download = false;
     }
 
     fn error(&mut self, text: impl Into<String>) {
         let text = text.into();
         crate::console::log(format!("error: {text}"));
         self.message = Some((text, true, Instant::now()));
+        self.message_download = false;
+    }
+
+    /// An error about a missing tool: the message bar gets a "Download tools" button.
+    fn error_download(&mut self, text: impl Into<String>) {
+        self.error(text);
+        self.message_download = true;
     }
 
     fn update_ratio(&mut self) {
@@ -494,6 +515,7 @@ impl PitchApp {
         if slot == 1 {
             self.offset = 0.0;
             self.clear_cuts();
+            self.history.clear();
         }
         if self.tracks.iter().all(Option::is_none) {
             self.pos = 0.0;
@@ -562,6 +584,7 @@ impl PitchApp {
         self.pos = 0.0;
         self.offset = 0.0;
         self.clear_cuts();
+        self.history.clear();
     }
 
     fn clear_cache(&mut self) {
@@ -615,6 +638,83 @@ impl PitchApp {
         }
     }
 
+    // ---------------------------------------------------------------- undo
+
+    /// The edit as it is now, with the active segment's pending offset applied (see `sync_edit`).
+    fn edit_snapshot(&self) -> Edit {
+        let mut e = self.edit.clone();
+        if let Some(o) = e.offsets.get_mut(self.active) {
+            *o = self.offset;
+        }
+        e
+    }
+
+    /// Call before changing the edit by hand. Changes of the same kind less than a second apart are one step.
+    pub(super) fn record(&mut self, kind: EditKind) {
+        let before = self.edit_snapshot();
+        self.history.record(kind, Instant::now(), &before, false);
+    }
+
+    /// Like `record`, for a drag: all changes up to `end_gesture` are one step, however long it takes.
+    pub(super) fn record_held(&mut self, kind: EditKind) {
+        let before = self.edit_snapshot();
+        self.history.record(kind, Instant::now(), &before, true);
+    }
+
+    /// Call before a change that is a step of its own.
+    pub(super) fn record_new(&mut self, kind: EditKind) {
+        let before = self.edit_snapshot();
+        self.history.record_new(kind, &before);
+    }
+
+    /// The end of a drag: the next change is a new step.
+    pub(super) fn end_gesture(&mut self) {
+        self.history.break_group();
+    }
+
+    pub(super) fn undo(&mut self) {
+        let current = self.edit_snapshot();
+        match self.history.undo(&current) {
+            Some((edit, kind)) => {
+                self.restore_edit(edit, kind);
+                self.info(format!("Undo: {}", kind.label()));
+            }
+            None => self.info("Nothing to undo"),
+        }
+    }
+
+    pub(super) fn redo(&mut self) {
+        let current = self.edit_snapshot();
+        match self.history.redo(&current) {
+            Some((edit, kind)) => {
+                self.restore_edit(edit, kind);
+                self.info(format!("Redo: {}", kind.label()));
+            }
+            None => self.info("Nothing to redo"),
+        }
+    }
+
+    /// Puts back an edit from the history and brings the derived state in line with it.
+    fn restore_edit(&mut self, edit: Edit, kind: EditKind) {
+        self.edit = edit;
+        self.gap_popup = None;
+        self.cut_mode = false;
+        if let Some(u) = self.last_cut {
+            if !self.edit.cuts.iter().any(|c| (c - u).abs() < 1e-9) {
+                self.last_cut = None;
+                self.jump_back = None;
+            }
+        }
+        match kind {
+            EditKind::Move(k) | EditKind::Reset(k) if k < self.edit.len() => {
+                self.active = k;
+                self.active_pos = self.pos;
+                self.offset = self.edit.offsets[k];
+            }
+            _ => self.recompute_active(),
+        }
+    }
+
     /// Makes segment `k` the editable one and keeps it until the position line moves.
     fn select_segment(&mut self, k: usize) {
         self.sync_edit();
@@ -657,8 +757,10 @@ impl PitchApp {
     fn cut_at(&mut self, t: f64) {
         self.sync_edit();
         let fill = self.cfg.new_gap_fill();
+        let before = self.edit_snapshot();
         match self.edit.split(t, 0.010, fill) {
             Ok(j) => {
+                self.history.record_new(EditKind::Cut, &before);
                 self.cfg.remember_gap(&fill);
                 self.cut_mode = false;
                 self.gap_popup = None;
@@ -676,6 +778,7 @@ impl PitchApp {
         if self.active == 0 {
             return;
         }
+        self.record_new(EditKind::Align);
         self.offset = self.edit.offsets[self.active - 1];
         self.edit.offsets[self.active] = self.offset;
         self.info(format!("Segment {} lined up with the one before: delay {:+.3} ms", self.active + 1, -self.offset * 1000.0));
@@ -708,6 +811,7 @@ impl PitchApp {
             Some((j, _)) => {
                 let u = self.edit.cuts[j];
                 let t = self.edit.join(j).e;
+                self.record_new(EditKind::Delete);
                 self.edit.remove_cut(j);
                 self.gap_popup = None;
                 if self.last_cut.is_some_and(|l| (l - u).abs() < 1e-9) {
@@ -828,7 +932,7 @@ impl PitchApp {
             return;
         };
         if self.cfg.stretch_mode != StretchMode::Untouched && tools.sox.is_none() {
-            self.error("sox was not found: put it next to ffmpeg or pitchcompare, or add it to PATH.");
+            self.error_download("sox was not found: download it with Download tools, or put it next to hdsync or add it to PATH.");
             return;
         }
         let stem = track.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -867,6 +971,7 @@ impl PitchApp {
             output,
             duration: track.duration(),
             original: self.tracks[0].as_ref().map(|t| (t.path.clone(), t.stream.clone())),
+            fill_downmix: self.cfg.fill_downmix,
         }
     }
 
@@ -900,7 +1005,7 @@ impl PitchApp {
     // ---------------------------------------------------------------- project files
 
     pub(super) fn open_project_dialog(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Open project").add_filter("Project", &[project::PROJECT_EXT]).add_filter("All files", &["*"]);
+        let mut dialog = rfd::FileDialog::new().set_title("Open project").add_filter("Project", &[project::PROJECT_EXT, project::LEGACY_PROJECT_EXT]).add_filter("All files", &["*"]);
         if !self.cfg.last_dir.is_empty() && Path::new(&self.cfg.last_dir).is_dir() {
             dialog = dialog.set_directory(&self.cfg.last_dir);
         }
@@ -959,6 +1064,7 @@ impl PitchApp {
         self.cfg.output_fps = project.fps_out;
         self.update_ratio();
         self.clear_cuts();
+        self.history.clear();
         self.edit = project.edit;
         self.pos = project.pos;
         self.recompute_active();
@@ -1033,6 +1139,7 @@ impl PitchApp {
                 Ok(found) => {
                     let delta = found.delta;
                     self.select_segment(self.search_segment);
+                    self.record_new(EditKind::Search);
                     self.offset += delta;
                     self.info(format!("Search moved the second track by {:+.3} ms", -delta * 1000.0));
                 }
@@ -1169,6 +1276,7 @@ impl eframe::App for PitchApp {
         self.poll_play();
         self.poll_changelog();
         self.poll_update(&ctx);
+        self.poll_tools_window(&ctx);
         if crate::console::quit_requested() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

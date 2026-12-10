@@ -2,7 +2,7 @@
 //! with sox (`speed` for Resample, `tempo` for Time-stretch, nothing for
 //! Untouched), applies the segments (to every channel) and writes a pcm_s24le WAV with ffmpeg.
 
-use crate::config::StretchMode;
+use crate::config::{FillDownmix, StretchMode};
 use crate::cut::{self, Edit, Progress};
 use crate::ffmpeg::{self, AudioStream, Tools};
 use crossbeam_channel::Receiver;
@@ -25,6 +25,8 @@ pub struct Job {
     pub duration: Option<f64>,
     /// The original track's file and stream, for the gaps filled from it (None: there is no original).
     pub original: Option<(PathBuf, AudioStream)>,
+    /// How the original's channels are brought to the second track's for those gaps.
+    pub fill_downmix: FillDownmix,
 }
 
 pub struct Running {
@@ -135,7 +137,7 @@ pub fn start(tools: &Tools, job: Job, ctx: eframe::egui::Context) -> Result<Runn
         StretchMode::Untouched => None,
     };
     let sox = match (stretch, &tools.sox) {
-        (Some(_), None) => return Err("sox was not found: put it next to ffmpeg or pitchcompare, or add it to PATH".into()),
+        (Some(_), None) => return Err("sox was not found: download it with Download tools, or put it next to hdsync or add it to PATH".into()),
         (_, sox) => sox.clone(),
     };
     if stretch.is_some() && !(job.factor.is_finite() && job.factor > 0.0) {
@@ -166,10 +168,7 @@ fn run(tools: &Tools, sox: Option<&Path>, stretch: Option<&str>, job: &Job, chan
     let rate = job.stream.sample_rate;
     // Decoder: the chosen stream at full rate, all channels, no dynamic range compression.
     let mut dec = ffmpeg::command(&tools.ffmpeg);
-    dec.args(["-nostdin", "-hide_banner", "-v", "error"]);
-    if matches!(job.stream.codec.as_str(), "ac3" | "eac3") {
-        dec.args(["-drc_scale", "0"]);
-    }
+    dec.args(["-nostdin", "-hide_banner", "-v", "error", "-drc_scale", "0"]);
     dec.arg("-i").arg(&job.input);
     dec.args(["-map", &format!("0:a:{}", job.stream.audio_index), "-vn", "-sn", "-dn"]);
     if stretch.is_some() {
@@ -230,12 +229,26 @@ fn run(tools: &Tools, sox: Option<&Path>, stretch: Option<&str>, job: &Job, chan
     let mut orig_keep = None;
     if let (Some((path, stream)), true) = (&job.original, job.edit.joins().iter().any(|j| j.fill_range().is_some())) {
         let mut cmd = ffmpeg::command(&tools.ffmpeg);
-        cmd.args(["-nostdin", "-hide_banner", "-v", "error"]);
-        if matches!(stream.codec.as_str(), "ac3" | "eac3") {
-            cmd.args(["-drc_scale", "0"]);
-        }
+        cmd.args(["-nostdin", "-hide_banner", "-v", "error", "-drc_scale", "0"]);
         cmd.arg("-i").arg(path);
-        cmd.args(["-map", &format!("0:a:{}", stream.audio_index), "-vn", "-sn", "-dn", "-ar", &rate.to_string(), "-ac", &channels.to_string()]);
+        cmd.args(["-map", &format!("0:a:{}", stream.audio_index), "-vn", "-sn", "-dn", "-ar", &rate.to_string()]);
+        // Different channels than the second track: ffmpeg's conversion (-ac), or the Dolby matrix as a pan filter.
+        let pan = if job.fill_downmix == FillDownmix::Dolby && stream.channels as usize != channels {
+            let pan = dolby_pan(&stream.layout, channels);
+            if pan.is_none() {
+                crate::console::log(format!(
+                    "export: no Dolby downmix from {} to {channels} channels, using ffmpeg's conversion for the gaps filled from the original",
+                    if stream.layout.is_empty() { "an unknown layout" } else { &stream.layout }
+                ));
+            }
+            pan
+        } else {
+            None
+        };
+        match &pan {
+            Some(pan) => cmd.args(["-af", pan.as_str()]),
+            None => cmd.args(["-ac", &channels.to_string()]),
+        };
         if !job.stream.layout.is_empty() {
             cmd.args(["-ch_layout", &job.stream.layout]);
         }
@@ -316,6 +329,84 @@ fn run(tools: &Tools, sox: Option<&Path>, stretch: Option<&str>, job: &Job, chan
     }
 }
 
+/// The channels (in ffmpeg's names) of the layouts `dolby_pan` knows.
+fn layout_channels(layout: &str) -> Option<&'static [&'static str]> {
+    Some(match layout {
+        "mono" => &["FC"],
+        "stereo" => &["FL", "FR"],
+        "5.1" => &["FL", "FR", "FC", "LFE", "BL", "BR"],
+        "5.1(side)" => &["FL", "FR", "FC", "LFE", "SL", "SR"],
+        "7.1" => &["FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"],
+        _ => return None,
+    })
+}
+
+/// An ffmpeg `pan` filter that brings audio of channel layout `from` to `to_channels` channels with the Dolby
+/// coefficients (not normalized, unlike ffmpeg's `-ac`), or None for a layout or combination it does not know.
+/// Down to stereo (Lo/Ro): L = FL + 0.7071 FC + 0.7071 surround left (side and back), R likewise, LFE dropped.
+/// 7.1 to 5.1: the side and back surrounds are summed at 0.7071. Mono: 0.5 L + 0.5 R of the stereo mix.
+/// Stereo up to 5.1 or 7.1: FL and FR stay, the others are silent.
+pub fn dolby_pan(from: &str, to_channels: usize) -> Option<String> {
+    const K: f64 = 0.7071;
+    let src = layout_channels(from)?;
+    // Output layout and, per output channel, the input channels with their gains.
+    let (layout, outs): (&str, Vec<(&str, Vec<(&str, f64)>)>) = match (src.len(), to_channels) {
+        (n, 1 | 2) if n > 2 || (n == 2 && to_channels == 1) => {
+            let side = |names: [&'static str; 2], front: &'static str| {
+                let mut v = vec![(front, 1.0)];
+                if src.contains(&"FC") {
+                    v.push(("FC", K));
+                }
+                v.extend(names.into_iter().filter(|c| src.contains(c)).map(|c| (c, K)));
+                v
+            };
+            let (l, r) = if n == 2 {
+                (vec![("FL", 1.0)], vec![("FR", 1.0)])
+            } else {
+                (side(["SL", "BL"], "FL"), side(["SR", "BR"], "FR"))
+            };
+            if to_channels == 2 {
+                ("stereo", vec![("FL", l), ("FR", r)])
+            } else {
+                let mono = l.into_iter().chain(r).map(|(c, g)| (c, g * 0.5)).collect();
+                ("mono", vec![("FC", mono)])
+            }
+        }
+        (2, 6) => ("5.1(side)", vec![("FL", vec![("FL", 1.0)]), ("FR", vec![("FR", 1.0)])]),
+        (2, 8) => ("7.1", vec![("FL", vec![("FL", 1.0)]), ("FR", vec![("FR", 1.0)])]),
+        (8, 6) => (
+            "5.1(side)",
+            vec![
+                ("FL", vec![("FL", 1.0)]),
+                ("FR", vec![("FR", 1.0)]),
+                ("FC", vec![("FC", 1.0)]),
+                ("LFE", vec![("LFE", 1.0)]),
+                ("SL", vec![("SL", K), ("BL", K)]),
+                ("SR", vec![("SR", K), ("BR", K)]),
+            ],
+        ),
+        _ => return None,
+    };
+    let gain = |g: f64| {
+        let t = format!("{g:.5}");
+        t.trim_end_matches('0').trim_end_matches('.').to_owned()
+    };
+    let mut text = format!("pan={layout}");
+    for (out, terms) in outs {
+        // Same channel twice (mono from stereo and centre): add the gains up.
+        let mut sum: Vec<(&str, f64)> = Vec::new();
+        for (c, g) in terms {
+            match sum.iter_mut().find(|(n, _)| *n == c) {
+                Some(e) => e.1 += g,
+                None => sum.push((c, g)),
+            }
+        }
+        let expr: Vec<String> = sum.iter().map(|(c, g)| if *g == 1.0 { (*c).to_owned() } else { format!("{}*{c}", gain(*g)) }).collect();
+        text += &format!("|{out}={}", expr.join("+"));
+    }
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,21 +448,21 @@ mod tests {
 
     #[test]
     fn untouched_export_is_sample_exact() {
-        let dir = std::env::temp_dir().join(format!("pitchcompare-export-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hdsync-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let Some((tools, input, stream)) = make_input(&dir) else {
             println!("skipped: ffmpeg not found");
             return;
         };
         let edit = Edit { cuts: vec![4.0], offsets: vec![-0.1, 0.25], gaps: vec![GapFill::default()] };
-        let job = Job { input: input.clone(), stream: stream.clone(), mode: StretchMode::Untouched, factor: 1.0, edit, output: dir.join("untouched.wav"), duration: Some(10.0), original: None };
+        let job = Job { input: input.clone(), stream: stream.clone(), mode: StretchMode::Untouched, factor: 1.0, edit, output: dir.join("untouched.wav"), duration: Some(10.0), original: None, fill_downmix: FillDownmix::Ffmpeg };
         let seconds = export(&tools, job);
         assert_eq!((seconds * 48000.0).round() as i64, 480_000 - 12_000);
 
         if tools.sox.is_some() {
             let factor = (24000.0 / 1001.0) / 25.0;
             let edit = Edit { cuts: vec![5.0], offsets: vec![0.5, 0.2], gaps: vec![GapFill::default()] };
-            let job = Job { input, stream, mode: StretchMode::Resample, factor, edit, output: dir.join("resample.wav"), duration: Some(10.0), original: None };
+            let job = Job { input, stream, mode: StretchMode::Resample, factor, edit, output: dir.join("resample.wav"), duration: Some(10.0), original: None, fill_downmix: FillDownmix::Ffmpeg };
             let seconds = export(&tools, job);
             assert!((seconds - (10.0 / factor - 0.2)).abs() < 0.002, "{seconds}");
         } else {
@@ -389,7 +480,7 @@ mod tests {
         let edit = Edit { cuts: vec![2.0], offsets: vec![0.25, -0.1], gaps: vec![GapFill { mode: GapMode::Repeat, fade: 0.01, crossfade: 0.3, level_db: -2.0 }] };
         let stream = AudioStream { audio_index: 1, codec: "flac".into(), channels: 2, sample_rate: 48000, layout: String::new(), language: String::new(), title: String::new(), duration: None };
         let orig = AudioStream { audio_index: 2, ..stream.clone() };
-        let job = Job { input: std::env::temp_dir().join("b.mkv"), stream, mode: StretchMode::Resample, factor: 25.0 / 24.0, edit: edit.clone(), output: "o.wav".into(), duration: None, original: Some((std::env::temp_dir().join("a.mkv"), orig)) };
+        let job = Job { input: std::env::temp_dir().join("b.mkv"), stream, mode: StretchMode::Resample, factor: 25.0 / 24.0, edit: edit.clone(), output: "o.wav".into(), duration: None, original: Some((std::env::temp_dir().join("a.mkv"), orig)), fill_downmix: FillDownmix::Ffmpeg };
         let p = crate::project::parse(&project_text(&job, &meta())).unwrap();
         assert_eq!(p.edit.cuts, edit.cuts);
         assert_eq!(p.edit.gaps, vec![GapFill { mode: GapMode::Repeat, ..GapFill::default() }]);
@@ -408,7 +499,7 @@ mod tests {
     fn project_text_has_only_the_project_data() {
         let edit = Edit { cuts: vec![2.0], offsets: vec![0.0, -0.5], gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.02, ..GapFill::default() }] };
         let stream = AudioStream { audio_index: 0, codec: "flac".into(), channels: 2, sample_rate: 48000, layout: String::new(), language: String::new(), title: String::new(), duration: None };
-        let job = Job { input: "a.mkv".into(), stream, mode: StretchMode::Untouched, factor: 1.0, edit, output: "o.wav".into(), duration: Some(10.0), original: None };
+        let job = Job { input: "a.mkv".into(), stream, mode: StretchMode::Untouched, factor: 1.0, edit, output: "o.wav".into(), duration: Some(10.0), original: None, fill_downmix: FillDownmix::Ffmpeg };
         let text = project_text(&job, &meta());
         assert!(text.starts_with(crate::project::FIRST_LINE));
         assert!(text.ends_with("cut=2.0,        00:00:02.000s, 0.5,   silence, 0.02,\n"), "{text}");
@@ -429,7 +520,7 @@ mod tests {
 
     #[test]
     fn export_fills_a_gap_from_the_original() {
-        let dir = std::env::temp_dir().join(format!("pitchcompare-export-fill-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hdsync-export-fill-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let Some((tools, input, stream)) = make_input(&dir) else {
             println!("skipped: ffmpeg not found");
@@ -446,6 +537,7 @@ mod tests {
             output: dir.join(name),
             duration: Some(10.0),
             original,
+            fill_downmix: FillDownmix::Ffmpeg,
         };
         export(&tools, job(Some((input.clone(), stream.clone())), "filled.wav"));
         let filled = rms(&tools, &dir.join("filled.wav"), 4.3, 0.6);
@@ -456,5 +548,27 @@ mod tests {
         let silent = rms(&tools, &dir.join("silent.wav"), 4.3, 0.6);
         assert!(silent < 1e-4, "silent gap: {silent}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dolby_matrices() {
+        assert_eq!(dolby_pan("5.1", 2).unwrap(), "pan=stereo|FL=FL+0.7071*FC+0.7071*BL|FR=FR+0.7071*FC+0.7071*BR");
+        assert_eq!(dolby_pan("5.1(side)", 2).unwrap(), "pan=stereo|FL=FL+0.7071*FC+0.7071*SL|FR=FR+0.7071*FC+0.7071*SR");
+        assert_eq!(
+            dolby_pan("7.1", 2).unwrap(),
+            "pan=stereo|FL=FL+0.7071*FC+0.7071*SL+0.7071*BL|FR=FR+0.7071*FC+0.7071*SR+0.7071*BR"
+        );
+        assert_eq!(
+            dolby_pan("7.1", 6).unwrap(),
+            "pan=5.1(side)|FL=FL|FR=FR|FC=FC|LFE=LFE|SL=0.7071*SL+0.7071*BL|SR=0.7071*SR+0.7071*BR"
+        );
+        assert_eq!(dolby_pan("5.1", 1).unwrap(), "pan=mono|FC=0.5*FL+0.7071*FC+0.35355*BL+0.5*FR+0.35355*BR");
+        assert_eq!(dolby_pan("stereo", 1).unwrap(), "pan=mono|FC=0.5*FL+0.5*FR");
+        assert_eq!(dolby_pan("stereo", 6).unwrap(), "pan=5.1(side)|FL=FL|FR=FR");
+        assert_eq!(dolby_pan("stereo", 8).unwrap(), "pan=7.1|FL=FL|FR=FR");
+        assert_eq!(dolby_pan("quad", 2), None);
+        assert_eq!(dolby_pan("", 2), None);
+        assert_eq!(dolby_pan("5.1", 8), None);
+        assert_eq!(dolby_pan("5.1", 3), None);
     }
 }

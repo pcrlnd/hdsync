@@ -63,6 +63,15 @@ pub enum DecodeMode {
     OnDemand,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FillDownmix {
+    /// ffmpeg's own conversion (`-ac N`, normalized).
+    Ffmpeg,
+    /// Dolby Lo/Ro coefficients (see `export::dolby_pan`).
+    Dolby,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StretchMode {
@@ -136,7 +145,8 @@ pub enum ColorScheme {
     #[serde(rename = "hdaudio-tools-improved")]
     HdaudioToolsImproved,
     /// Track 1 orange, track 2 blue, neutral (white on dark, black on light) where they match.
-    Pitchcompare,
+    #[serde(alias = "pitchcompare")] // the name before 0.9.0
+    Hdsync,
     /// The user's own colours: `custom_original`, `custom_overlap` and `custom_second`.
     #[serde(rename = "custom")]
     Custom,
@@ -239,6 +249,8 @@ pub struct Config {
     pub ui_scale: u32,
     pub font: FontChoice,
     pub decode_mode: DecodeMode,
+    /// How the original is brought to the second track's channels for gaps filled from it: `ffmpeg` or `dolby`.
+    pub fill_downmix: FillDownmix,
     /// Sample rate of the upfront mixdown: 16000, 32000 or 48000 (anything else falls back to 16000).
     pub upfront_rate: u32,
     pub stretch_mode: StretchMode,
@@ -257,7 +269,7 @@ pub struct Config {
     pub normalize_peak_db: f32,
     /// Loudness target in LUFS, -40..=-5.
     pub normalize_lufs: f32,
-    /// Colours of the two tracks in the comparison: `hdaudio-tools`, `hdaudio-tools-improved`, `pitchcompare` or `custom`.
+    /// Colours of the two tracks in the comparison: `hdaudio-tools`, `hdaudio-tools-improved`, `hdsync` or `custom`.
     pub color_scheme: ColorScheme,
     /// Custom scheme: track 1 colour.
     pub custom_original: Rgb,
@@ -321,6 +333,7 @@ impl Default for Config {
             ui_scale: 100,
             font: FontChoice::InterJetBrains,
             decode_mode: DecodeMode::Upfront,
+            fill_downmix: FillDownmix::Ffmpeg,
             upfront_rate: 16_000,
             stretch_mode: StretchMode::Resample,
             input_fps: "25".into(),
@@ -485,6 +498,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_color_scheme_name_still_loads() {
+        let c: Config = toml::from_str("color_scheme = \"pitchcompare\"\n").unwrap();
+        assert_eq!(c.color_scheme, ColorScheme::Hdsync);
+    }
+
+    #[test]
     fn rgb_round_trip_and_invalid() {
         for c in [[0, 0, 0], [255, 255, 255], [242, 204, 0], [1, 2, 3]] {
             let text: String = Rgb(c).into();
@@ -499,7 +518,7 @@ mod tests {
     #[test]
     fn custom_colours_survive_other_scheme() {
         let c = Config {
-            color_scheme: ColorScheme::Pitchcompare,
+            color_scheme: ColorScheme::Hdsync,
             custom_original: Rgb([1, 2, 3]),
             custom_overlap: Rgb([4, 5, 6]),
             custom_second: Rgb([250, 251, 252]),
@@ -517,11 +536,11 @@ mod tests {
 
     #[test]
     fn old_config_gets_default_custom_colours() {
-        let c: Config = toml::from_str("color_scheme = \"pitchcompare\"\nzoom = 2\n").unwrap();
+        let c: Config = toml::from_str("color_scheme = \"hdsync\"\nzoom = 2\n").unwrap();
         assert_eq!(c.custom_original, Rgb([255, 0, 0]));
         assert_eq!(c.custom_overlap, Rgb([242, 204, 0]));
         assert_eq!(c.custom_second, Rgb([0, 255, 0]));
-        assert_eq!(c.color_scheme, ColorScheme::Pitchcompare);
+        assert_eq!(c.color_scheme, ColorScheme::Hdsync);
     }
 
     #[test]

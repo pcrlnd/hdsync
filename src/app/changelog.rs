@@ -28,7 +28,7 @@ fn parse_version(s: &str) -> Option<[u64; 3]> {
     if it.next().is_some() { None } else { Some(v) }
 }
 
-/// Version in a changelog heading like `# pitchcompare 0.2.0 - 2026.12.06.:`.
+/// Version in a changelog heading like `# hdsync 0.2.0 - 2026.12.06.:`.
 fn heading_version(line: &str) -> Option<[u64; 3]> {
     let h = line.strip_prefix("# ")?;
     parse_version(h.split_whitespace().nth(1)?)
@@ -64,7 +64,7 @@ pub(super) fn changelog_since_current(text: &str) -> String {
 pub(super) fn fetch_changelog() -> Result<String, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
-        .user_agent(concat!("pitchcompare/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("hdsync/", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false)
         .build()
         .into();

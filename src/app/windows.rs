@@ -12,11 +12,12 @@ impl PitchApp {
     pub(super) fn windows(&mut self, ctx: &egui::Context) {
         self.custom_colors_window(ctx);
         self.gap_popup_window(ctx);
+        self.tools_window_ui(ctx);
 
         if let Some(picker) = &mut self.picker {
             let mut open = true;
             let mut chosen = None;
-            egui::Window::new(RichText::new(format!("{}  Choose an audio stream", icons::AUDIO_WAVEFORM)))
+            egui::Window::new(title(ctx, format!("{}  Choose an audio stream", icons::AUDIO_WAVEFORM)))
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(false)
@@ -78,7 +79,7 @@ impl PitchApp {
             let bar = style.spacing.scroll.bar_width + style.spacing.scroll.bar_inner_margin + style.spacing.scroll.bar_outer_margin;
             let want_w = (key_w + what_w + 18.0 + margin.x + bar + 8.0).ceil();
             let want_h = (content_h + margin.y + title_h + bar + 8.0).ceil().min((ctx.content_rect().height() * 0.85).floor());
-            egui::Window::new(RichText::new(format!("{}  Keyboard shortcuts", icons::KEYBOARD)))
+            egui::Window::new(title(ctx, format!("{}  Keyboard shortcuts", icons::KEYBOARD)))
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(true)
@@ -111,7 +112,7 @@ impl PitchApp {
 
         if self.show_about {
             let mut open = true;
-            egui::Window::new("About")
+            egui::Window::new(title(ctx, "About"))
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(false)
@@ -122,7 +123,7 @@ impl PitchApp {
                         if let Some(logo) = &self.logo {
                             ui.add(egui::Image::new((logo.id(), Vec2::splat(96.0))));
                         }
-                        ui.label(RichText::new(format!("pitchcompare {VERSION}")).size(20.0).strong());
+                        ui.label(RichText::new(format!("hdsync {VERSION}")).size(20.0).strong());
                         ui.label("Compare the pitch and speed of two audio tracks.");
                         ui.label(RichText::new("Based on the ideas of compare2 from hdaudio-tools.").weak());
                         let repo = env!("CARGO_PKG_REPOSITORY");
@@ -142,7 +143,7 @@ impl PitchApp {
             let mut open = true;
             let mut retry = false;
             let changelog = &self.changelog;
-            egui::Window::new(RichText::new(format!("{}  Changelog", icons::SCROLL_TEXT)))
+            egui::Window::new(title(ctx, format!("{}  Changelog", icons::SCROLL_TEXT)))
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(true)
@@ -183,7 +184,7 @@ impl PitchApp {
                 ChangelogState::Loaded(t) => changelog_since_current(t),
                 _ => String::new(),
             };
-            egui::Window::new(RichText::new(format!("{}  Update available", icons::SCROLL_TEXT)))
+            egui::Window::new(title(ctx, format!("{}  Update available", icons::SCROLL_TEXT)))
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(true)
@@ -201,7 +202,7 @@ impl PitchApp {
                                     ui.label("Installing\u{2026}");
                                     ui.add(egui::ProgressBar::new(1.0));
                                 } else {
-                                    ui.label(format!("Downloading pitchcompare {version}\u{2026}"));
+                                    ui.label(format!("Downloading hdsync {version}\u{2026}"));
                                     if total > 0 {
                                         ui.add(egui::ProgressBar::new((done as f32 / total as f32).min(1.0)).show_percentage());
                                     } else {
@@ -282,6 +283,8 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["Shift+C"], "Line the segment under the mouse up with the one before it"),
     (&["Backspace"], "Jump to the last cut and back"),
     (&["Delete"], "Remove the cut nearest to the position line"),
+    (&["Ctrl+Z"], "Undo the last change of the cuts, delays and gaps"),
+    (&["Ctrl+Y", "Ctrl+Shift+Z"], "Redo"),
     (&["Ctrl+E / Ctrl+Shift+E"], "Export the cut second track with its project file / write only the project file"),
     (&["Ctrl+O / Ctrl+Shift+O"], "Open the original / second track"),
     (&["Wheel on the frequency scrollbar"], "Scroll the frequency range"),
@@ -295,4 +298,10 @@ pub(super) fn title_frame(ctx: &egui::Context) -> egui::Frame {
     let style = ctx.global_style();
     let x = style.spacing.window_margin.left;
     egui::Frame::window(&style).inner_margin(egui::Margin::symmetric(x, 1))
+}
+
+/// Title text of the windows: the heading size at 85%, so every window's title bar matches.
+pub(super) fn title(ctx: &egui::Context, text: impl Into<String>) -> RichText {
+    let size = egui::TextStyle::Heading.resolve(&ctx.global_style()).size * 0.85;
+    RichText::new(text).size(size)
 }

@@ -204,7 +204,17 @@ impl SampleSource for PcmSource {
 }
 
 pub fn cache_dir() -> PathBuf {
-    std::env::temp_dir().join("pitchcompare")
+    std::env::temp_dir().join("hdsync")
+}
+
+/// Before 0.9.0 (when the program was called pitchcompare) the cache lived in `<temp>/pitchcompare`.
+/// Moves it to the new place, so the per-file volumes and the decoded audio carry over. Errors are ignored.
+pub fn migrate_legacy_cache() {
+    let new = cache_dir();
+    let old = std::env::temp_dir().join("pitchcompare");
+    if !new.exists() && old.is_dir() {
+        let _ = std::fs::rename(old, new);
+    }
 }
 
 /// Hasher seeded with what identifies the audio stream of a file (path, size, modified time, stream index).
@@ -371,7 +381,7 @@ fn decode_upfront(
     ctx: &egui::Context,
 ) -> Result<(), String> {
     let mut child = ffmpeg::command(&tools.ffmpeg)
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-drc_scale", "0", "-i"])
         .arg(path)
         .args(["-map", &format!("0:a:{audio_index}"), "-vn", "-sn", "-dn"])
         .args(["-ac", "1", "-ar", &src.rate.to_string(), "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"])
@@ -656,7 +666,7 @@ fn decode_chunk(shared: &OdShared, k: i64) -> (Vec<f32>, usize, Option<String>) 
     let start = (k * CHUNK) as f64 / rate;
     let dur = (CHUNK + 4096) as f64 / rate;
     let output = ffmpeg::command(&shared.ffmpeg)
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-ss", &format!("{start:.6}"), "-i"])
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-drc_scale", "0", "-ss", &format!("{start:.6}"), "-i"])
         .arg(&shared.path)
         .args(["-map", &format!("0:a:{}", shared.audio_index), "-vn", "-sn", "-dn"])
         .args(["-t", &format!("{dur:.6}"), "-ac", "1", "-ar", &shared.rate.to_string()])

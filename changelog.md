@@ -1,3 +1,15 @@
+# hdsync 0.9.0 - 2026.12.10.:
+- renamed to hdsync (repository: https://github.com/pcrlnd/hdsync); the self-update from pitchcompare 0.8.0 still works, and the cache with the per-file playback volumes is moved over on the first start
+- project files are now `.hdsync` files; `.pitchcompare` files made by 0.8.0 still open
+- README: how the `WGPU_BACKEND` environment variable chooses the graphics backend (e.g. when the window stays blank)
+- undo and redo (Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z, and the new Edit menu) for cuts, deleted cuts, segment moves, delay resets, searches and gap settings; a whole drag or quickly repeated nudges are one step; the history starts over when a second track or a project is opened
+- DRC is never applied: `-drc_scale 0` is used for every decode (spectrogram, playback and both tracks in the export)
+- Decoding -> "Gap original fill downmix": how the original is brought to the second track's channels when a gap is filled from it, e.g. 5.1 original with a 2.0 dub: "ffmpeg (-ac N)" (default) or "Dolby coefficients" (center and surrounds at -3 dB, LFE dropped, not normalized); saved as `fill_downmix` in `config.toml`
+- the titles of the in-app windows (Keyboard shortcuts, Gap and the others) use slightly smaller text
+- Download tools: Decoding -> "Download tools…" (also in Help, and offered when ffmpeg or sox is missing) downloads ffmpeg, ffprobe and sox, only what is missing or out of date, checked against their SHA-256: ffmpeg/ffprobe are the latest stable GPL builds from BtbN (Windows, Linux) and martin-riedl.de (macOS), sox is sox_ng from https://github.com/pcrlnd/sox-builds; they are saved next to hdsync (macOS app: `~/Library/Application Support/hdsync/tools`) and used right away
+- command line: `hdsync --get-tools` (`-gt`) downloads the tools in the console, `--get-tools --force` downloads them again
+- install scripts: `irm https://pcro.land/hdsync-install.ps1 | iex` (Windows) and `curl -fsSL https://pcro.land/hdsync-install | sh` (macOS, Linux) install or update hdsync and download the tools
+
 # pitchcompare 0.8.0 - 2026.12.09.:
 - Windows: the window is no longer blank white when used through remote desktop software such as RustDesk; the program now draws with DirectX 12 (the `WGPU_BACKEND` environment variable can still choose another backend)
 - Cutting: C or the scissors button (left of Export) cuts the second track into segments

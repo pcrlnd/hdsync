@@ -1,15 +1,15 @@
-# The pitchcompare project file
+# The hdsync project file
 
-Export writes `<second track name>.pitchcompare` (the extension and the default name are set in one place in the program; you can rename the file). It is plain text. Open it by dropping it on the window, as the only command-line argument (`pitchcompare file.pitchcompare`) or File > Open project....
+Export writes `<second track name>.hdsync` (the extension and the default name are set in one place in the program; you can rename the file). It is plain text. Open it by dropping it on the window, as the only command-line argument (`hdsync file.hdsync`) or File > Open project.... Files written by 0.8.0, when the program was still called pitchcompare, have the extension `.pitchcompare` and the first line `# .pitchcompare file documentation: https://github.com/pcrlnd/pitchcompare/blob/main/project_file.md`; they have the same content (version=1) and still open.
 
 Example:
 
 ```
-# .pitchcompare file documentation: https://github.com/pcrlnd/pitchcompare/blob/main/project_file.md
+# .hdsync file documentation: https://github.com/pcrlnd/hdsync/blob/main/project_file.md
 version=1
-original=X:\code\pitchcompare\test\eng.ec3
+original=X:\code\hdsync\test\eng.ec3
 original_stream=0
-second=X:\code\pitchcompare\test\hun_pal_tempo.wav
+second=X:\code\hdsync\test\hun_pal_tempo.wav
 second_stream=0
 stretch_mode=resample
 fps_in=25
@@ -38,7 +38,7 @@ Lines starting with `#`, empty lines and unknown keys are ignored. Spaces around
 One `cut=` line per cut, in order of position, with these fields:
 
 1. `pos (input)`: the cut position `u` in seconds, full precision.
-2. `in timeline`: where the cut is on the original's timeline, `HH:MM:SS.mmms`. Only for reading and for other programs; pitchcompare ignores it.
+2. `in timeline`: where the cut is on the original's timeline, `HH:MM:SS.mmms`. Only for reading and for other programs; hdsync ignores it.
 3. `delay`: the offset of the segment before the cut minus the offset of the segment after it, in seconds, rounded to 1 ns. Positive: a gap, negative: an overlap, 0: a seamless join. The offset of every segment after the first is the previous one minus this delay.
 4. `action`: what happens at the join: `repeat`, `silence` or `original` for a gap (what fills it), `overlap` or `seamless` otherwise.
 5. `(cross)fade`: in seconds, the one length the action uses: `silence` its fade, `original` its crossfade, `repeat` the fixed 0.005. `0` for `overlap` and `seamless`.
@@ -46,4 +46,4 @@ One `cut=` line per cut, in order of position, with these fields:
 
 ## Moving files
 
-If a stored path does not exist, pitchcompare looks for a file with the same name next to the project file.
+If a stored path does not exist, hdsync looks for a file with the same name next to the project file.

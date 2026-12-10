@@ -6,8 +6,8 @@ fn main() {
         let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico")
-            .set("ProductName", "pitchcompare")
-            .set("FileDescription", "pitchcompare - compare the pitch and speed of two audio tracks")
+            .set("ProductName", "hdsync")
+            .set("FileDescription", "hdsync - compare the pitch and speed of two audio tracks")
             .set("ProductVersion", &version)
             .set("FileVersion", &version);
         // A console program (so shells wait for it) that gets no console window when started from

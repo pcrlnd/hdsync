@@ -15,9 +15,13 @@ use crate::cut::{self, Edit, GapFill, GapMode};
 use std::path::{Path, PathBuf};
 
 /// The project file extension and the default name's extension. The only place it is spelled out.
-pub const PROJECT_EXT: &str = "pitchcompare";
+pub const PROJECT_EXT: &str = "hdsync";
 /// First line of every project file.
-pub const FIRST_LINE: &str = "# .pitchcompare file documentation: https://github.com/pcrlnd/pitchcompare/blob/main/project_file.md";
+/// First line of the files written by 0.8.0, when the program was still called pitchcompare. Still accepted when reading.
+pub const LEGACY_FIRST_LINE: &str = "# .pitchcompare file documentation: https://github.com/pcrlnd/pitchcompare/blob/main/project_file.md";
+/// Extension of the project files written by 0.8.0.
+pub const LEGACY_PROJECT_EXT: &str = "pitchcompare";
+pub const FIRST_LINE: &str = "# .hdsync file documentation: https://github.com/pcrlnd/hdsync/blob/main/project_file.md";
 
 /// `<second track's name without extension>.<PROJECT_EXT>` in `dir`.
 pub fn project_path_for(second: &Path, dir: &Path) -> PathBuf {
@@ -125,10 +129,10 @@ pub fn write(p: &Project) -> String {
 /// Whether `text` starts like a project file.
 pub fn is_project_text(text: &str) -> bool {
     let t = text.trim_start_matches('\u{feff}');
-    t.starts_with(FIRST_LINE)
+    t.starts_with(FIRST_LINE) || t.starts_with(LEGACY_FIRST_LINE)
 }
 
-/// Whether the file at `path` is a pitchcompare project file (only its first bytes are read).
+/// Whether the file at `path` is an hdsync project file (only its first bytes are read).
 pub fn is_project(path: &Path) -> bool {
     use std::io::Read;
     let mut buf = [0u8; 256];
@@ -143,7 +147,7 @@ fn num<T: std::str::FromStr>(key: &str, v: &str) -> Result<T, String> {
 
 pub fn parse(text: &str) -> Result<Project, String> {
     if !is_project_text(text) {
-        return Err("this is not a pitchcompare project file".into());
+        return Err("this is not an hdsync project file".into());
     }
     let mut version = None;
     let (mut original, mut original_stream) = (None, 0usize);
@@ -320,7 +324,7 @@ mod tests {
         let text = write(&sample()).replace("version=1", "future=1\nversion=1").replace('\n', "\r\n");
         let q = parse(&text).unwrap();
         assert_eq!((&q.edit.cuts, &q.second), (&sample().edit.cuts, &sample().second));
-        assert!(parse("hello\nversion=1\n").unwrap_err().contains("not a pitchcompare project file"));
+        assert!(parse("hello\nversion=1\n").unwrap_err().contains("not an hdsync project file"));
         let bad = write(&sample()).replace("offset=-0.1\n", "");
         assert!(parse(&bad).is_err());
         let too_new = write(&sample()).replace("version=1", "version=3");
@@ -329,8 +333,8 @@ mod tests {
 
     fn example() -> Project {
         Project {
-            original: Some((PathBuf::from("X:\\code\\pitchcompare\\test\\eng.ec3"), 0)),
-            second: (PathBuf::from("X:\\code\\pitchcompare\\test\\hun_pal_tempo.wav"), 0),
+            original: Some((PathBuf::from("X:\\code\\hdsync\\test\\eng.ec3"), 0)),
+            second: (PathBuf::from("X:\\code\\hdsync\\test\\hun_pal_tempo.wav"), 0),
             stretch_mode: StretchMode::Resample,
             fps_in: "25".into(),
             fps_out: "24000/1001".into(),
@@ -343,11 +347,11 @@ mod tests {
         }
     }
 
-    const EXAMPLE: &str = "# .pitchcompare file documentation: https://github.com/pcrlnd/pitchcompare/blob/main/project_file.md
+    const EXAMPLE: &str = "# .hdsync file documentation: https://github.com/pcrlnd/hdsync/blob/main/project_file.md
 version=1
-original=X:\\code\\pitchcompare\\test\\eng.ec3
+original=X:\\code\\hdsync\\test\\eng.ec3
 original_stream=0
-second=X:\\code\\pitchcompare\\test\\hun_pal_tempo.wav
+second=X:\\code\\hdsync\\test\\hun_pal_tempo.wav
 second_stream=0
 stretch_mode=resample
 fps_in=25
@@ -379,12 +383,22 @@ cut=3.5037500228732825, 00:00:04.004s, 0.49625, repeat, 0.005,
     }
 
     #[test]
+    fn parses_the_pitchcompare_era_first_line() {
+        let old = EXAMPLE.replacen(FIRST_LINE, LEGACY_FIRST_LINE, 1);
+        assert!(old.starts_with("# .pitchcompare file documentation: https://github.com/pcrlnd/pitchcompare/blob/main/project_file.md\n"));
+        let q = parse(&old).unwrap();
+        assert_eq!(q.second, example().second);
+        assert_eq!(q.edit.gaps, example().edit.gaps);
+    }
+
+    #[test]
     fn detects_project_text_and_rejects_five_field_cuts() {
         assert!(is_project_text(FIRST_LINE));
+        assert!(is_project_text(LEGACY_FIRST_LINE));
         assert!(is_project_text(EXAMPLE));
         assert!(!is_project_text("hello"));
         assert!(!is_project_text("# .project file documentation: x\n"));
-        assert!(!is_project_text("# pitchcompare cut list\n"));
+        assert!(!is_project_text("# hdsync cut list\n"));
         let five = EXAMPLE.replace("cut=2.0012500096857555, 00:00:02.001s, ", "cut=2.0012500096857555, ");
         assert!(parse(&five).unwrap_err().contains("expected 6 fields"));
     }

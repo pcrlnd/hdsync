@@ -1,7 +1,7 @@
 # Run this after changing assets/AppIcon.icon.
 # It commits assets/macos/Assets.car (macOS 26: light, dark, clear and tinted)
 # and AppIcon.icns (older macOS), which build.yaml copies into the app.
-# It also exports PNG previews of every icon style as an artifact (pitchcompare-macos-icon-previews).
+# It also exports PNG previews of every icon style as an artifact (hdsync-macos-icon-previews).
 name: Build macOS icon
 on:
   workflow_dispatch:
@@ -54,7 +54,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: pitchcompare-macos-icon
+          name: hdsync-macos-icon
           path: build/icon
 
       - name: Export previews
@@ -76,6 +76,6 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: pitchcompare-macos-icon-previews
+          name: hdsync-macos-icon-previews
           path: build/icon-previews
           if-no-files-found: warn

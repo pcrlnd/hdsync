@@ -399,6 +399,9 @@ impl PitchApp {
     }
 
     fn mouse_input(&mut self, ui: &mut egui::Ui, response: &egui::Response, blocked: bool, area: Rect, cols: usize, ppp: f32, view: &View) {
+        if response.drag_started() {
+            self.end_gesture();
+        }
         if response.drag_started() && !blocked && ui.input(|i| i.modifiers.shift) {
             if let Some(p) = response.interact_pointer_pos().filter(|p| area.contains(*p)) {
                 let t = view.pos + ((p.x - area.left()) as f64 * ppp as f64 - (cols / 2) as f64) * view.step;
@@ -407,8 +410,17 @@ impl PitchApp {
         }
         if response.dragged() && !blocked {
             let dx = response.drag_delta().x as f64 * ppp as f64 * view.step;
-            if ui.input(|i| i.modifiers.shift) { self.offset -= dx } else { self.pos -= dx }
+            if ui.input(|i| i.modifiers.shift) {
+                self.sync_edit();
+                self.record_held(crate::history::Kind::Move(self.active));
+                self.offset -= dx
+            } else {
+                self.pos -= dx
+            }
             self.clamp_pos();
+        }
+        if response.drag_stopped() {
+            self.end_gesture();
         }
         if response.hovered() {
             let (scroll, zoom, shift, notches) = ui.input(|i| {

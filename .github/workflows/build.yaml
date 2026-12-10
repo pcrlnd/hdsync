@@ -23,12 +23,12 @@ jobs:
         run: cargo build --release --locked
       - name: Package
         run: |
-          chmod +x target/release/pitchcompare
-          tar -C target/release -czf pitchcompare-linux-x86_64.tar.gz pitchcompare
+          chmod +x target/release/hdsync
+          tar -C target/release -czf hdsync-linux-x86_64.tar.gz hdsync
       - uses: actions/upload-artifact@v7
         with:
-          name: pitchcompare-linux-x86_64
-          path: pitchcompare-linux-x86_64.tar.gz
+          name: hdsync-linux-x86_64
+          path: hdsync-linux-x86_64.tar.gz
 
   windows:
     runs-on: windows-latest
@@ -40,8 +40,8 @@ jobs:
         run: cargo build --release --locked
       - uses: actions/upload-artifact@v7
         with:
-          name: pitchcompare-windows-x86_64
-          path: target/release/pitchcompare.exe
+          name: hdsync-windows-x86_64
+          path: target/release/hdsync.exe
 
   macos:
     runs-on: macos-latest
@@ -59,28 +59,28 @@ jobs:
         run: |
           mkdir -p universal
           lipo -create \
-            target/aarch64-apple-darwin/release/pitchcompare \
-            target/x86_64-apple-darwin/release/pitchcompare \
-            -output universal/pitchcompare
-          lipo -info universal/pitchcompare
+            target/aarch64-apple-darwin/release/hdsync \
+            target/x86_64-apple-darwin/release/hdsync \
+            -output universal/hdsync
+          lipo -info universal/hdsync
       - name: Create app bundle
         run: |
           VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          APP=dist/pitchcompare.app
+          APP=dist/hdsync.app
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp universal/pitchcompare "$APP/Contents/MacOS/pitchcompare"
-          chmod +x "$APP/Contents/MacOS/pitchcompare"
+          cp universal/hdsync "$APP/Contents/MacOS/hdsync"
+          chmod +x "$APP/Contents/MacOS/hdsync"
           cat > "$APP/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>CFBundleName</key><string>pitchcompare</string>
-            <key>CFBundleDisplayName</key><string>pitchcompare</string>
-            <key>CFBundleIdentifier</key><string>io.github.pcrlnd.pitchcompare</string>
+            <key>CFBundleName</key><string>hdsync</string>
+            <key>CFBundleDisplayName</key><string>hdsync</string>
+            <key>CFBundleIdentifier</key><string>io.github.pcrlnd.hdsync</string>
             <key>CFBundleVersion</key><string>${VERSION}</string>
             <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-            <key>CFBundleExecutable</key><string>pitchcompare</string>
+            <key>CFBundleExecutable</key><string>hdsync</string>
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundleIconName</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
@@ -96,17 +96,37 @@ jobs:
           [ "$(plutil -extract CFBundleIconName raw -o - "$APP/Contents/Info.plist")" = AppIcon ] || { echo "::error::CFBundleIconName is not AppIcon"; exit 1; }
       - name: Sign the app (ad-hoc)
         run: |
-          codesign --force --deep --sign - --timestamp=none dist/pitchcompare.app
-          codesign --verify --deep --strict --verbose=2 dist/pitchcompare.app
-          codesign -dv dist/pitchcompare.app 2>&1
-          test -d dist/pitchcompare.app/Contents/_CodeSignature || { echo "::error::the app has no _CodeSignature"; exit 1; }
+          codesign --force --deep --sign - --timestamp=none dist/hdsync.app
+          codesign --verify --deep --strict --verbose=2 dist/hdsync.app
+          codesign -dv dist/hdsync.app 2>&1
+          test -d dist/hdsync.app/Contents/_CodeSignature || { echo "::error::the app has no _CodeSignature"; exit 1; }
       - name: Package
         run: |
-          ditto -c -k --keepParent dist/pitchcompare.app pitchcompare-macos-universal.zip
+          ditto -c -k --keepParent dist/hdsync.app hdsync-macos-universal.zip
+      # Legacy asset, only so that pitchcompare <= 0.8.0 can update itself (their updater downloads
+      # pitchcompare-macos-universal.zip and expects pitchcompare.app/Contents/MacOS/pitchcompare in it).
+      # It is the same app under the old names (and the old bundle identifier). Can be dropped later.
+      - name: Package the legacy bundle (pitchcompare names)
+        run: |
+          OLD=legacy/pitchcompare.app
+          mkdir -p legacy
+          cp -R dist/hdsync.app "$OLD"
+          rm -rf "$OLD/Contents/_CodeSignature"
+          mv "$OLD/Contents/MacOS/hdsync" "$OLD/Contents/MacOS/pitchcompare"
+          plutil -replace CFBundleExecutable -string pitchcompare "$OLD/Contents/Info.plist"
+          plutil -replace CFBundleName -string pitchcompare "$OLD/Contents/Info.plist"
+          plutil -replace CFBundleDisplayName -string pitchcompare "$OLD/Contents/Info.plist"
+          plutil -replace CFBundleIdentifier -string io.github.pcrlnd.pitchcompare "$OLD/Contents/Info.plist"
+          codesign --force --deep --sign - --timestamp=none "$OLD"
+          codesign --verify --deep --strict --verbose=2 "$OLD"
+          test -d "$OLD/Contents/_CodeSignature" || { echo "::error::the legacy app has no _CodeSignature"; exit 1; }
+          ditto -c -k --keepParent "$OLD" pitchcompare-macos-universal.zip
       - uses: actions/upload-artifact@v7
         with:
-          name: pitchcompare-macos-universal
-          path: pitchcompare-macos-universal.zip
+          name: hdsync-macos-universal
+          path: |
+            hdsync-macos-universal.zip
+            pitchcompare-macos-universal.zip
 
   release:
     needs: [linux, windows, macos]
@@ -119,13 +139,13 @@ jobs:
         id: notes
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          # The changelog section of this version: from its "# pitchcompare X" heading to the next heading.
+          # The changelog section of this version: from its "# hdsync X" heading to the next heading.
           awk -v v="$version" '
-            /^# / { if (found) exit; if (index($0, "# pitchcompare " v " ") == 1 || $0 == "# pitchcompare " v ":") { found = 1; next } }
+            /^# / { if (found) exit; if (index($0, "# hdsync " v " ") == 1 || $0 == "# hdsync " v ":") { found = 1; next } }
             found { print }
           ' changelog.md > notes.md
           if [ ! -s notes.md ]; then
-            echo "::error::changelog.md has no section for $version (# pitchcompare $version ...)"
+            echo "::error::changelog.md has no section for $version (# hdsync $version ...)"
             exit 1
           fi
           cat notes.md
@@ -134,14 +154,28 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      # Legacy assets, only so that pitchcompare <= 0.8.0 can update itself: their updater downloads
+      # pitchcompare.exe and pitchcompare-linux-x86_64.tar.gz (which must contain a file named pitchcompare).
+      # They are the same binaries as the hdsync ones. The macOS legacy zip is made in the macos job
+      # (it needs re-signing). All of these can be dropped later.
+      - name: Legacy assets (pitchcompare names)
+        run: |
+          cp artifacts/hdsync.exe artifacts/pitchcompare.exe
+          mkdir legacy-linux
+          tar -xzf artifacts/hdsync-linux-x86_64.tar.gz -C legacy-linux
+          mv legacy-linux/hdsync legacy-linux/pitchcompare
+          tar -C legacy-linux -czf artifacts/pitchcompare-linux-x86_64.tar.gz pitchcompare
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.notes.outputs.version }}
           target_commitish: ${{ github.sha }}
-          name: pitchcompare ${{ steps.notes.outputs.version }}
+          name: hdsync ${{ steps.notes.outputs.version }}
           body_path: notes.md
           fail_on_unmatched_files: true
           files: |
+            artifacts/hdsync.exe
+            artifacts/hdsync-linux-x86_64.tar.gz
+            artifacts/hdsync-macos-universal.zip
             artifacts/pitchcompare.exe
             artifacts/pitchcompare-linux-x86_64.tar.gz
             artifacts/pitchcompare-macos-universal.zip

@@ -1,4 +1,4 @@
-//! The console: a short log when pitchcompare is started from a command line, and Ctrl+C to quit.
+//! The console: a short log when hdsync is started from a command line, and Ctrl+C to quit.
 //!
 //! On Windows the program is a console program, so a shell waits for it and
 //! shows its log. Its manifest asks Windows 11 24H2 and later not to open a

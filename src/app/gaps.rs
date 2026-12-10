@@ -84,12 +84,12 @@ impl PitchApp {
         let mut fill = self.edit.gaps[j];
         let mut changed = false;
         let join = self.edit.join(j);
-        let title = if join.kind == crate::cut::JoinKind::Gap {
+        let caption = if join.kind == crate::cut::JoinKind::Gap {
             format!("Gap {}  ({:.3} ms)", j + 1, (join.s - join.e) * 1000.0)
         } else {
             format!("Cut {}  (no gap now)", j + 1)
         };
-        let shown = egui::Window::new(title)
+        let shown = egui::Window::new(super::windows::title(ctx, caption))
             .id(egui::Id::NULL.with(("gap_popup", j)))
             .collapsible(false)
             .title_frame(super::windows::title_frame(ctx))
@@ -99,9 +99,19 @@ impl PitchApp {
             .show(ctx, |ui| {
                 changed = gap_controls(ui, &mut fill, true);
             });
-        self.edit.gaps[j] = fill;
         if changed {
+            // A drag of a slider or value is one step; clicks and typed values are steps of their own.
+            let dragging = ctx.input(|i| i.pointer.any_down());
+            if dragging {
+                self.record_held(crate::history::Kind::Gap(j));
+            } else {
+                self.record_new(crate::history::Kind::Gap(j));
+            }
             self.cfg.remember_gap(&fill);
+        }
+        self.edit.gaps[j] = fill;
+        if ctx.input(|i| i.pointer.any_released()) {
+            self.end_gesture();
         }
         let outside = shown.is_some_and(|r| {
             ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.response.rect.contains(p)))
