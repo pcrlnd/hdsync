@@ -3,8 +3,9 @@
 #   irm https://pcro.land/hdsync-install.ps1 | iex
 #
 # Downloads the latest hdsync release from GitHub (and verifies its SHA-256
-# when GitHub lists one), installs it, then runs "hdsync --get-tools" to
-# download ffmpeg, ffprobe and sox. Run it again to update an existing install.
+# when GitHub lists one) and installs it. ffmpeg, ffprobe and sox are only
+# downloaded (with "hdsync --get-tools") when you give -Tools. Run it again to
+# update an existing install.
 # While it works it shows "Installing hdsync X..." with cycling dots (only on a
 # real console; redirected output gets the line once). The output of the tools
 # download is only shown when it fails.
@@ -14,15 +15,17 @@
 # config.toml and the tools already there are never removed.
 #
 # Options. With "irm | iex" use the environment variables (set them first,
-# e.g.  $env:HDSYNC_NO_TOOLS = 1 ); run as a file, use the parameters:
-#   -NoTools      HDSYNC_NO_TOOLS=1       do not download ffmpeg, ffprobe and sox
+# e.g.  $env:HDSYNC_TOOLS = 1 ); run as a file, use the parameters:
+#   -Tools        HDSYNC_TOOLS=1          also download ffmpeg, ffprobe and sox (hdsync --get-tools)
 #   -NoPath       HDSYNC_NO_PATH=1        do not change the user PATH
 #   -NoShortcut   HDSYNC_NO_SHORTCUT=1    do not create the Start menu and desktop shortcuts
 #   -Dir DIR      HDSYNC_INSTALL_DIR=DIR  install into DIR (for testing)
+# (-NoTools / HDSYNC_NO_TOOLS=1 are still accepted: skipping the tools is now the default.)
 #
 # Example:  .\hdsync-install.ps1 -NoPath -NoShortcut -Dir C:\temp\hdsync
 
 param(
+    [switch]$Tools,
     [switch]$NoTools,
     [switch]$NoPath,
     [switch]$NoShortcut,
@@ -223,7 +226,9 @@ function Get-FileWithSpin([string]$Url, [string]$File) {
 
 function Invoke-Install {
     # ---- options ------------------------------------------------------------
-    $skipTools = $NoTools.IsPresent -or (Test-EnvFlag 'HDSYNC_NO_TOOLS')
+    # tools are opt-in; -NoTools / HDSYNC_NO_TOOLS still win over -Tools / HDSYNC_TOOLS
+    $wantTools = $Tools.IsPresent -or (Test-EnvFlag 'HDSYNC_TOOLS')
+    $skipTools = (-not $wantTools) -or $NoTools.IsPresent -or (Test-EnvFlag 'HDSYNC_NO_TOOLS')
     $skipPath = $NoPath.IsPresent -or (Test-EnvFlag 'HDSYNC_NO_PATH')
     $skipShortcut = $NoShortcut.IsPresent -or (Test-EnvFlag 'HDSYNC_NO_SHORTCUT')
 

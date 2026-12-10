@@ -14,7 +14,8 @@
 - music note marks at the right side of the spectrogram, labelled as densely as they fit; View -> "Note marks": A = 440 Hz (default), A = 432 Hz or Off (`note_marks` in `config.toml`)
 - scrolling and zooming: the spectrogram moves together with the time ruler, grid and lines instead of lagging behind until the new picture is ready
 - Windows install script: also creates a desktop shortcut (`-NoShortcut` / `HDSYNC_NO_SHORTCUT=1` skips both shortcuts)
-- Windows install script: shorter output like deew's installer: one "Installing hdsync X..." line with cycling dots while it downloads, installs and fetches the tools, then where it was installed and the PATH change (the tools download output is only shown when it fails)
+- Windows install script: shorter output like deew's installer: one "Installing hdsync X..." line with cycling dots while it downloads and installs, then where it was installed and the PATH change
+- install scripts: the tools (ffmpeg, ffprobe, sox) are no longer downloaded by default; `--tools` (`-Tools` or `HDSYNC_TOOLS=1` on Windows) downloads them too (on Windows the download's output is only shown when it fails); `--no-tools` / `-NoTools` are still accepted
 
 # hdsync 0.9.0 - 2026.12.10.:
 - renamed to hdsync (repository: https://github.com/pcrlnd/hdsync); the self-update from pitchcompare 0.8.0 still works, and the cache with the per-file playback volumes is moved over on the first start

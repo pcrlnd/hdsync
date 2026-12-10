@@ -20,13 +20,13 @@ Linux / macOS:
 curl -fsSL https://pcro.land/hdsync-install | sh
 ```
 
-The scripts download the latest release from GitHub (checking its SHA-256), install it, then run `hdsync --get-tools` to download ffmpeg, ffprobe and sox. Run the command again to update. They never use sudo.
+The scripts download the latest release from GitHub (checking its SHA-256) and install it. With `--tools` (`-Tools` on Windows, or `$env:HDSYNC_TOOLS = 1` before `irm | iex`) they also run `hdsync --get-tools` to download ffmpeg, ffprobe and sox; otherwise download them later with `hdsync --get-tools` or in the app (Decoding > Tools setup). Run the command again to update. They never use sudo.
 
 - Windows: `%LOCALAPPDATA%\Programs\hdsync\hdsync.exe`; the folder is added to the user PATH (not the machine PATH) and a Start menu and a desktop shortcut are created.
 - Linux (x86-64): `~/.local/share/hdsync/hdsync`, with config.toml and the downloaded tools next to it (so they never shadow your system's ffmpeg or sox), a symlink `~/.local/bin/hdsync` to it (add `~/.local/bin` to your PATH if it is not there) and an application menu entry, `~/.local/share/applications/hdsync.desktop`. An older install in `~/.local/bin` is migrated (its config.toml is moved).
 - macOS: `/Applications/hdsync.app`, or `~/Applications/hdsync.app` if `/Applications` is not writable; the quarantine flag is removed. A small launcher script `~/.local/bin/hdsync` starts it from a terminal.
 
-Options: `--no-tools` (`-NoTools` on Windows, or `$env:HDSYNC_NO_TOOLS = 1` before `irm | iex`) skips the tools; `-NoPath` / `-NoShortcut` skip the PATH and shortcut changes on Windows. Piping into sh: `curl -fsSL https://pcro.land/hdsync-install | sh -s -- --no-tools`.
+Options: `--tools` (`-Tools` on Windows, or `$env:HDSYNC_TOOLS = 1` before `irm | iex`) also downloads the tools; `-NoPath` / `-NoShortcut` skip the PATH and shortcut changes on Windows. Piping into sh: `curl -fsSL https://pcro.land/hdsync-install | sh -s -- --tools`.
 
 To install by hand, see [Download](#download).
 

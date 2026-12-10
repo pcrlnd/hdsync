@@ -2,16 +2,17 @@
 # hdsync installer for Linux (x86-64) and macOS.
 #
 #   curl -fsSL https://pcro.land/hdsync-install | sh
-#   curl -fsSL https://pcro.land/hdsync-install | sh -s -- --no-tools
+#   curl -fsSL https://pcro.land/hdsync-install | sh -s -- --tools
 #
 # Downloads the latest hdsync release from GitHub (and verifies its SHA-256
-# when GitHub lists one), installs it, then runs "hdsync --get-tools" to
-# download ffmpeg, ffprobe and sox. Run it again to update an existing install.
-# Nothing is installed with sudo.
+# when GitHub lists one) and installs it. ffmpeg, ffprobe and sox are only
+# downloaded (with "hdsync --get-tools") when you give --tools. Run it again
+# to update an existing install. Nothing is installed with sudo.
 #
 # Options:
-#   --no-tools     do not download ffmpeg, ffprobe and sox
+#   --tools        also download ffmpeg, ffprobe and sox (hdsync --get-tools)
 #   -h, --help     show this help
+# (--no-tools is still accepted: skipping the tools is now the default.)
 #
 # Install locations:
 #   Linux: $HOME/.local/share/hdsync/hdsync (config.toml and the downloaded
@@ -55,10 +56,12 @@ die()  { printf '%sERROR:%s %s\n' "$E_ERR" "$E_0" "$*" >&2; exit 1; }
 
 # ---- arguments -------------------------------------------------------------
 
-WANT_TOOLS=1
+WANT_TOOLS=0
+NO_TOOLS=0
 while [ $# -gt 0 ]; do
     case "$1" in
-        --no-tools) WANT_TOOLS=0 ;;
+        --tools) WANT_TOOLS=1 ;;
+        --no-tools) NO_TOOLS=1 ;;
         -h|--help)
             sed -n '2,/^$/p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
             exit 0 ;;
@@ -66,6 +69,8 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+# --no-tools wins over --tools
+[ "$NO_TOOLS" = 0 ] || WANT_TOOLS=0
 
 # ---- platform --------------------------------------------------------------
 
@@ -291,7 +296,7 @@ TOOLS_OK=1
 if [ "$WANT_TOOLS" = 1 ]; then
     step "Downloading ffmpeg, ffprobe and sox (${C_BC}hdsync --get-tools$C_0)"
     "$HDSYNC" --get-tools || TOOLS_OK=0
-    [ "$TOOLS_OK" = 1 ] || warn "some tools could not be downloaded; run ${E_BY}hdsync --get-tools${E_0} again later (or use Download tools in the app)"
+    [ "$TOOLS_OK" = 1 ] || warn "some tools could not be downloaded; run ${E_BY}hdsync --get-tools${E_0} again later (or use Decoding > Tools setup in the app)"
 fi
 
 # ---- summary ---------------------------------------------------------------
