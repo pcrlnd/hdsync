@@ -277,9 +277,9 @@ fn help() -> String {
             &format!("{}, {}", g("-gt"), g("--get-tools")),
             16,
             &[
-                "download ffmpeg, ffprobe and sox next to hdsync,".to_string(),
-                "only what is missing or out of date, then exit".to_string(),
-                "the macOS app saves them in".to_string(),
+                "download ffmpeg, ffprobe and sox, only what is".to_string(),
+                "missing or out of date, then exit; Linux: the".to_string(),
+                "tools folder next to hdsync; the macOS app:".to_string(),
                 "~/Library/Application Support/hdsync/tools".to_string(),
             ],
         ),

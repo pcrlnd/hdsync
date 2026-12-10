@@ -1,5 +1,5 @@
 //! The "Tools setup" window: how ffmpeg, ffprobe and sox are found (automatically, set manually or
-//! downloaded next to hdsync), with the installed and latest versions and the downloads (in
+//! downloaded to the tools folder), with the installed and latest versions and the downloads (in
 //! background threads).
 
 use super::windows::{title, title_frame};
@@ -230,7 +230,7 @@ impl PitchApp {
                 if ui.radio(mode == ToolsMode::Auto, "Find automatically").clicked() {
                     picked_mode = Some(ToolsMode::Auto);
                 }
-                ui.label(RichText::new("Looks in the tools folder, next to hdsync, in PATH (and Homebrew on macOS).").small().weak());
+                ui.label(RichText::new("Looks in the tools folder, the folder of hdsync, in PATH (and Homebrew on macOS).").small().weak());
                 ui.add_space(6.0);
 
                 if ui.radio(mode == ToolsMode::Manual, "Set up manually").clicked() {
@@ -269,7 +269,7 @@ impl PitchApp {
                 }
                 ui.add_space(6.0);
 
-                if ui.radio(mode == ToolsMode::Downloaded, "Download next to hdsync").clicked() {
+                if ui.radio(mode == ToolsMode::Downloaded, "Download to the tools folder").clicked() {
                     picked_mode = Some(ToolsMode::Downloaded);
                 }
                 ui.scope(|ui| {

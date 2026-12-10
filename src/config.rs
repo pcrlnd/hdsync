@@ -200,7 +200,7 @@ impl TryFrom<String> for Rgb {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolsMode {
-    /// The tools folder, next to hdsync, PATH, Homebrew.
+    /// The tools folder, the folder of hdsync, PATH, Homebrew.
     Auto,
     /// Only `ffmpeg_path` and `sox_path`.
     Manual,
@@ -353,7 +353,7 @@ pub struct Config {
     pub play_seconds: f64,
     /// What P, O, L and the play button play.
     pub play_mode: PlayMode,
-    /// How ffmpeg, ffprobe and sox are found: `auto` (the tools folder, next to hdsync, PATH,
+    /// How ffmpeg, ffprobe and sox are found: `auto` (the tools folder, the folder of hdsync, PATH,
     /// Homebrew), `manual` (`ffmpeg_path` and `sox_path`), `downloaded` (only the tools folder
     /// where Tools setup downloads them).
     pub tools_mode: ToolsMode,

@@ -92,9 +92,10 @@ impl Platform {
     }
 }
 
-/// Where the downloaded tools are saved. Windows and Linux: the folder of the program (like
-/// config.toml). macOS: the same, except inside an `.app` bundle, which must stay untouched
-/// (it is signed): then `~/Library/Application Support/hdsync/tools`.
+/// Where the downloaded tools are saved. Windows: the folder of the program (like config.toml).
+/// Linux: the `tools` folder in the folder of the program (which is on the PATH, so the tools
+/// must not be in it). macOS: the folder of the program, except inside an `.app` bundle, which
+/// must stay untouched (it is signed): then `~/Library/Application Support/hdsync/tools`.
 pub fn tools_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -105,7 +106,8 @@ fn tools_dir_for(os: Os, exe: &Path, home: Option<&Path>) -> Option<PathBuf> {
     if os == Os::MacOs && crate::update::bundle_from_exe(exe).is_some() {
         return Some(home?.join("Library/Application Support/hdsync/tools"));
     }
-    exe.parent().map(Path::to_path_buf)
+    let dir = exe.parent()?;
+    Some(if os == Os::Linux { dir.join("tools") } else { dir.to_path_buf() })
 }
 
 fn exe_name(name: &str) -> String {
@@ -1284,9 +1286,10 @@ mod tests {
         assert_eq!(tools_dir_for(Os::MacOs, bundle, None), None);
         let plain = Path::new("/usr/local/bin/hdsync");
         assert_eq!(tools_dir_for(Os::MacOs, plain, Some(home)), Some(PathBuf::from("/usr/local/bin")));
-        assert_eq!(tools_dir_for(Os::Linux, plain, Some(home)), Some(PathBuf::from("/usr/local/bin")));
-        // never into a bundle path on other systems either: the folder of the program
-        assert_eq!(tools_dir_for(Os::Linux, bundle, Some(home)), Some(PathBuf::from("/Applications/hdsync.app/Contents/MacOS")));
+        // Linux: the tools folder next to the program, never PATH itself
+        assert_eq!(tools_dir_for(Os::Linux, plain, Some(home)), Some(PathBuf::from("/usr/local/bin/tools")));
+        // never into a bundle path on other systems either
+        assert_eq!(tools_dir_for(Os::Linux, bundle, Some(home)), Some(PathBuf::from("/Applications/hdsync.app/Contents/MacOS/tools")));
         let win = Path::new("C:\\Users\\me\\hdsync\\hdsync.exe");
         assert_eq!(tools_dir_for(Os::Windows, win, None), win.parent().map(Path::to_path_buf));
     }

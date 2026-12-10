@@ -14,17 +14,20 @@
 #
 # Options:
 #   --tools        also download ffmpeg, ffprobe and sox (hdsync --get-tools)
+#   --no-path      do not add the program's folder to PATH in the shell's startup
+#                  file (~/.bashrc, ~/.zshrc, fish conf.d/hdsync.fish or ~/.profile)
 #   -h, --help     show this help
 # (--no-tools is still accepted: skipping the tools is now the default.)
 #
 # Install locations:
-#   Linux: $HOME/.local/share/hdsync/hdsync (config.toml and the downloaded
-#          tools go next to it, so they do not shadow the system's ffmpeg or
-#          sox), a symlink $HOME/.local/bin/hdsync to it, and
-#          $HOME/.local/share/applications/hdsync.desktop
+#   Linux: $HOME/.local/share/hdsync/hdsync (config.toml next to it, downloaded
+#          tools in its tools subfolder, so they do not shadow the system's
+#          ffmpeg or sox), that folder added to PATH in the shell's startup
+#          file, and the menu entry $HOME/.local/share/applications/hdsync.desktop
+#          with its icon
 #   macOS: /Applications/hdsync.app, or $HOME/Applications/hdsync.app when
-#          /Applications is not writable; a small launcher script
-#          $HOME/.local/bin/hdsync starts it from a terminal; the tools go to
+#          /Applications is not writable, with its Contents/MacOS folder added
+#          to PATH in the shell's startup file; the tools go to
 #          $HOME/Library/Application Support/hdsync/tools
 #
 # config.toml and the tools already there are never removed.
@@ -127,10 +130,12 @@ spin_end() {
 
 WANT_TOOLS=0
 NO_TOOLS=0
+NO_PATH=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --tools) WANT_TOOLS=1 ;;
         --no-tools) NO_TOOLS=1 ;;
+        --no-path) NO_PATH=1 ;;
         -h|--help)
             sed -n '2,/^$/p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
             exit 0 ;;
@@ -293,7 +298,7 @@ spin_tick
 LOCAL_BIN="$HOME/.local/bin"
 SUMMARY_LOC=''
 HDSYNC=''
-PATH_LINE=''
+PATH_DIR=''
 
 # put_bin SRC DEST: copy and replace atomically (works while the old one runs)
 put_bin() {
@@ -307,7 +312,7 @@ if [ "$PLATFORM" = linux ]; then
     spin_tick
     [ -f "$TMP/x/hdsync" ] || die "$ASSET does not contain hdsync"
     DATA_DIR="$HOME/.local/share/hdsync"
-    mkdir -p "$LOCAL_BIN" "$DATA_DIR" || die "cannot create $LOCAL_BIN or $DATA_DIR"
+    mkdir -p "$DATA_DIR" || die "cannot create $DATA_DIR"
     # Old layout: a regular file hdsync (and config.toml) in ~/.local/bin.
     # Move the config over (if there is none yet) and remove the old file; other
     # files there (e.g. downloaded tools) are left alone.
@@ -318,8 +323,21 @@ if [ "$PLATFORM" = linux ]; then
         rm -f "$LOCAL_BIN/hdsync" || die "cannot remove the old $LOCAL_BIN/hdsync"
     fi
     put_bin "$TMP/x/hdsync" "$DATA_DIR/hdsync"
-    ln -sfn "$DATA_DIR/hdsync" "$LOCAL_BIN/hdsync" || die "cannot create the symlink $LOCAL_BIN/hdsync"
+    # Previous layout: a symlink ~/.local/bin/hdsync to our binary (now the folder
+    # is on PATH instead); anything else there is left alone.
+    if [ -L "$LOCAL_BIN/hdsync" ] && [ "$(readlink "$LOCAL_BIN/hdsync" 2>/dev/null)" = "$DATA_DIR/hdsync" ]; then
+        rm -f "$LOCAL_BIN/hdsync" || add_warn "could not remove the old symlink $LOCAL_BIN/hdsync"
+    fi
+    # Downloaded tools now live in $DATA_DIR/tools: move them there.
+    for t in ffmpeg ffprobe sox; do
+        if [ -f "$DATA_DIR/$t" ] && [ ! -L "$DATA_DIR/$t" ] && [ ! -e "$DATA_DIR/tools/$t" ]; then
+            if mkdir -p "$DATA_DIR/tools" && mv "$DATA_DIR/$t" "$DATA_DIR/tools/$t"; then :; else
+                add_warn "could not move $DATA_DIR/$t to $DATA_DIR/tools"
+            fi
+        fi
+    done
     HDSYNC="$DATA_DIR/hdsync"
+    PATH_DIR="$DATA_DIR"
     SUMMARY_LOC="$HDSYNC"
     spin_tick
 
@@ -362,27 +380,69 @@ else
     SUMMARY_LOC="$APPS/hdsync.app"
     spin_tick
 
-    # a launcher for terminals (a script, not a symlink: hdsync must see the path inside the app)
-    LAUNCHER="$LOCAL_BIN/hdsync"
-    if [ ! -e "$LAUNCHER" ] || grep -qF "$LAUNCHER_MARK" "$LAUNCHER" 2>/dev/null; then
-        if mkdir -p "$LOCAL_BIN" 2>/dev/null; then
-            {
-                printf '#!/bin/sh\n%s\n' "$LAUNCHER_MARK"
-                printf 'exec "%s" "$@"\n' "$HDSYNC"
-            } >"$LAUNCHER.new" && chmod +x "$LAUNCHER.new" && mv -f "$LAUNCHER.new" "$LAUNCHER"
-        fi
-    else
-        add_warn "$LAUNCHER exists and is not from this installer: left alone"
-        PATH_LINE="the terminal command was not installed ($C_BY$LAUNCHER$C_0 exists)."
+    # Previous layout: a launcher script ~/.local/bin/hdsync (now the app's
+    # Contents/MacOS folder is on PATH instead); anything else there is left alone.
+    if [ -f "$LOCAL_BIN/hdsync" ] && grep -qF "$LAUNCHER_MARK" "$LOCAL_BIN/hdsync" 2>/dev/null; then
+        rm -f "$LOCAL_BIN/hdsync" || add_warn "could not remove the old launcher $LOCAL_BIN/hdsync"
     fi
+    PATH_DIR="$APPS/hdsync.app/Contents/MacOS"
     spin_tick
 fi
 
-if [ -z "$PATH_LINE" ]; then
+# ---- PATH ------------------------------------------------------------------
+
+PATH_NOTE=''
+MARK_BEGIN='# >>> hdsync >>>'
+MARK_END='# <<< hdsync <<<'
+
+# quote a folder for a POSIX shell: 'a'\''b'
+sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+add_to_path() {
     case ":$PATH:" in
-        *":$LOCAL_BIN:"*) PATH_LINE="$C_BY$LOCAL_BIN$C_0 is on your PATH." ;;
-        *) PATH_LINE="$C_BY$LOCAL_BIN$C_0 is not on your PATH; add it, e.g.: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+        *":$PATH_DIR:"*) PATH_NOTE="$C_BY$PATH_DIR$C_0 is already on ${C_BY}PATH$C_0."; return 0 ;;
     esac
+    shname=$(basename "${SHELL:-sh}")
+    rc_fish=0
+    case "$shname" in
+        zsh)  rc="$HOME/.zshrc" ;;
+        bash) if [ "$PLATFORM" = macos ]; then rc="$HOME/.bash_profile"; else rc="$HOME/.bashrc"; fi ;;
+        fish) rc="$HOME/.config/fish/conf.d/hdsync.fish"; rc_fish=1 ;;
+        *)    rc="$HOME/.profile" ;;
+    esac
+    qdir=$(sq "$PATH_DIR")
+    if [ -f "$rc" ] && grep -qF "$MARK_BEGIN" "$rc"; then
+        # drop the old block (any folder) so exactly one block remains
+        awk -v b="$MARK_BEGIN" -v e="$MARK_END" '
+            $0 == b { skip = 1; pend = 0; next }
+            skip { if ($0 == e) skip = 0; next }
+            $0 == "" { if (pend) print ""; pend = 1; next }
+            { if (pend) print ""; pend = 0; print }
+            END { if (pend) print "" }' "$rc" >"$TMP/rc.new" || die "cannot update $rc"
+        cat "$TMP/rc.new" >"$rc"
+    fi
+    mkdir -p "$(dirname "$rc")"
+    {
+        printf '\n%s\n' "$MARK_BEGIN"
+        if [ "$rc_fish" = 1 ]; then
+            printf 'contains -- %s $PATH; or set -gx PATH %s $PATH\n' "$qdir" "$qdir"
+        else
+            printf 'case ":$PATH:" in *":"%s":"*) ;; *) export PATH=%s:"$PATH" ;; esac\n' "$qdir" "$qdir"
+        fi
+        printf '%s\n' "$MARK_END"
+    } >>"$rc"
+    PATH_NOTE="Added $C_BY$PATH_DIR$C_0 to ${C_BY}PATH$C_0 in $C_BY$rc$C_0."
+    if [ "$rc_fish" = 1 ]; then
+        PATH_NOTE="$PATH_NOTE Open a new terminal, or run: set -gx PATH $qdir \$PATH"
+    else
+        PATH_NOTE="$PATH_NOTE Open a new terminal, or run: export PATH=$qdir:\"\$PATH\""
+    fi
+}
+
+if [ "$NO_PATH" = 1 ]; then
+    PATH_NOTE="${C_BY}PATH$C_0 left unchanged (--no-path)."
+else
+    add_to_path
 fi
 
 # ---- tools -----------------------------------------------------------------
@@ -421,7 +481,7 @@ fi
 # ---- summary ---------------------------------------------------------------
 
 printf '  %sInstalled: %s%s%s%s\n' "$C_D" "$C_0" "$C_BY" "$SUMMARY_LOC" "$C_0"
-printf '  %sPATH:      %s%s\n' "$C_D" "$C_0" "$PATH_LINE"
+printf '  %sPATH:      %s%s\n' "$C_D" "$C_0" "$PATH_NOTE"
 say ""
 if [ "$PLATFORM" = linux ]; then
     say "Start it from the application menu, or from a terminal: hdsync [original] [second track]"

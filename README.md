@@ -23,10 +23,10 @@ curl -fsSL https://pcro.land/hdsync-install | sh
 The scripts download the latest release from GitHub (checking its SHA-256) and install it. With `--tools` (`-Tools` on Windows, or `$env:HDSYNC_TOOLS = 1` before `irm | iex`) they also run `hdsync --get-tools` to download ffmpeg, ffprobe and sox; otherwise download them later with `hdsync --get-tools` or in the app (Decoding > Tools setup). Run the command again to update. They never use sudo.
 
 - Windows: `%LOCALAPPDATA%\Programs\hdsync\hdsync.exe`; the folder is added to the user PATH (not the machine PATH) and a Start menu and a desktop shortcut are created.
-- Linux (x86-64): `~/.local/share/hdsync/hdsync`, with config.toml and the downloaded tools next to it (so they never shadow your system's ffmpeg or sox), a symlink `~/.local/bin/hdsync` to it (add `~/.local/bin` to your PATH if it is not there) and an application menu entry, `~/.local/share/applications/hdsync.desktop`. An older install in `~/.local/bin` is migrated (its config.toml is moved).
-- macOS: `/Applications/hdsync.app`, or `~/Applications/hdsync.app` if `/Applications` is not writable; the quarantine flag is removed. A small launcher script `~/.local/bin/hdsync` starts it from a terminal.
+- Linux (x86-64): `~/.local/share/hdsync/hdsync`, with config.toml next to it and the downloaded tools in `~/.local/share/hdsync/tools` (so they never shadow your system's ffmpeg or sox); that folder is added to your PATH in `~/.bashrc`, `~/.zshrc`, fish's `conf.d/hdsync.fish` or `~/.profile`, like deew, plus an application menu entry, `~/.local/share/applications/hdsync.desktop`. An older install in `~/.local/bin` (regular file or symlink) is migrated (its config.toml is moved).
+- macOS: `/Applications/hdsync.app`, or `~/Applications/hdsync.app` if `/Applications` is not writable; the quarantine flag is removed. The app's `Contents/MacOS` folder is added to your PATH (in `~/.bash_profile`, `~/.zshrc`, fish's `conf.d/hdsync.fish` or `~/.profile`) so `hdsync` starts it from a terminal; an old launcher script in `~/.local/bin` is removed.
 
-Options: `--tools` (`-Tools` on Windows, or `$env:HDSYNC_TOOLS = 1` before `irm | iex`) also downloads the tools; `-NoPath` / `-NoShortcut` skip the PATH and shortcut changes on Windows. Piping into sh: `curl -fsSL https://pcro.land/hdsync-install | sh -s -- --tools`.
+Options: `--tools` (`-Tools` on Windows, or `$env:HDSYNC_TOOLS = 1` before `irm | iex`) also downloads the tools; `--no-path` (`-NoPath` on Windows) does not touch PATH; `-NoShortcut` skips the shortcuts on Windows. Piping into sh: `curl -fsSL https://pcro.land/hdsync-install | sh -s -- --tools`.
 
 To install by hand, see [Download](#download).
 
@@ -181,7 +181,7 @@ ffmpeg and ffprobe are needed to open files; sox is needed to export with Resamp
 
 ### Downloading the tools
 
-Decoding > Tools setup… (also in the Help menu, in the welcome box and in the message bar when a tool is missing) opens a window where you choose how ffmpeg, ffprobe and sox are found: *Find automatically* (the places listed below), *Set up manually* (choose the folder of ffmpeg and ffprobe, and optionally sox's file) or *Download next to hdsync* (only the downloaded tools are used). The choice applies at once, and the window always shows which ffmpeg, ffprobe and sox are in use. In the download mode the window lists the three tools with the installed version and where it is, the latest version and a Download / Update button with a progress bar (and Cancel) for each. `hdsync --get-tools` (`-gt`) does the same from a command line: it downloads what is missing or out of date, with a progress line, and exits; `--force` downloads everything again. Every download is verified with its SHA-256. After a download hdsync uses the new tools at once.
+Decoding > Tools setup… (also in the Help menu, in the welcome box and in the message bar when a tool is missing) opens a window where you choose how ffmpeg, ffprobe and sox are found: *Find automatically* (the places listed below), *Set up manually* (choose the folder of ffmpeg and ffprobe, and optionally sox's file) or *Download to the tools folder* (only the downloaded tools are used). The choice applies at once, and the window always shows which ffmpeg, ffprobe and sox are in use. In the download mode the window lists the three tools with the installed version and where it is, the latest version and a Download / Update button with a progress bar (and Cancel) for each. `hdsync --get-tools` (`-gt`) does the same from a command line: it downloads what is missing or out of date, with a progress line, and exits; `--force` downloads everything again. Every download is verified with its SHA-256. After a download hdsync uses the new tools at once.
 
 - ffmpeg and ffprobe: the latest stable GPL static build (the release tagged `latest`) from [BtbN's FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) on Windows and Linux (x86-64), from [ffmpeg.martin-riedl.de](https://ffmpeg.martin-riedl.de/) on macOS (the build for the Mac's architecture, arm64 or x86-64).
 - sox: [pcrlnd/sox-builds](https://github.com/pcrlnd/sox-builds), static builds of [sox_ng](https://codeberg.org/sox_ng/sox_ng) (the maintained fork of SoX) for Windows x86-64, Linux x86-64 and macOS (universal).
@@ -190,7 +190,8 @@ Only what is missing or out of date is downloaded. A tool that is only found in 
 
 Where the tools are saved:
 
-- Windows and Linux: the folder of the hdsync executable, next to `config.toml`.
+- Windows: the folder of the hdsync executable, next to `config.toml`.
+- Linux: the `tools` folder in the folder of the hdsync executable (`~/.local/share/hdsync/tools`), so the tools are not on the PATH.
 - macOS: `~/Library/Application Support/hdsync/tools` when hdsync runs from an `.app` bundle (the signed bundle is never written to); otherwise the folder of the executable.
 
 A new file is written next to the destination and renamed into place. On Windows a running (locked) tool is renamed to `<name>.exe.old` first; the leftover is removed the next time.
@@ -201,7 +202,7 @@ In *Find automatically* mode hdsync looks for the tools in this order:
 2. the folder of the hdsync executable;
 3. PATH (and, on macOS, `/opt/homebrew/bin` and `/usr/local/bin`).
 
-ffprobe is taken from the folder of the ffmpeg that was found, sox is looked up the same way (and next to ffmpeg). *Set up manually* uses only the chosen ffmpeg folder (and ffprobe in it), and sox from the chosen file, or searched as above if none is chosen. *Download next to hdsync* uses only the tools folder.
+ffprobe is taken from the folder of the ffmpeg that was found, sox is looked up the same way (and next to ffmpeg). *Set up manually* uses only the chosen ffmpeg folder (and ffprobe in it), and sox from the chosen file, or searched as above if none is chosen. *Download to the tools folder* uses only the tools folder.
 
 ## Configuration
 

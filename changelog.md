@@ -1,3 +1,7 @@
+# hdsync 0.10.1 - 2026.12.10.:
+- Linux/macOS install script: adds the program's folder to PATH in the shell's startup file (`~/.bashrc`, `~/.zshrc`, fish's `conf.d/hdsync.fish` or `~/.profile`, macOS: `~/.bash_profile` for bash), like deew's installer, instead of a symlink (Linux) or a launcher script (macOS) in `~/.local/bin`; the old symlink or launcher is removed; `--no-path` leaves PATH unchanged
+- Linux: downloaded tools (ffmpeg, ffprobe, sox) are saved in the `tools` folder next to hdsync (`~/.local/share/hdsync/tools`), so they are not on the PATH; the install script moves tools from the old place there; the Tools setup mode is now called "Download to the tools folder"
+
 # hdsync 0.10.0 - 2026.12.10.:
 - Windows: the window contents no longer jitter while the window is resized; DX12 now shows its frames through DirectComposition (`WGPU_DX12_PRESENTATION_SYSTEM=hwnd` switches back to the older swap chain)
 - command line: the graphics settings as options, overriding the environment variables: `-wb`/`--wgpu-backend` (`WGPU_BACKEND`), `-wp`/`--wgpu-power` (`WGPU_POWER_PREF`) and on Windows `-wd`/`--wgpu-dx12-present` (`WGPU_DX12_PRESENTATION_SYSTEM`)
