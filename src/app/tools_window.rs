@@ -1,5 +1,6 @@
-//! The "Download tools" window: ffmpeg, ffprobe and sox with their installed and latest versions,
-//! and the downloads (in background threads).
+//! The "Tools setup" window: how ffmpeg, ffprobe and sox are found (automatically, set manually or
+//! downloaded next to hdsync), with the installed and latest versions and the downloads (in
+//! background threads).
 
 use super::windows::{title, title_frame};
 use super::PitchApp;
@@ -7,7 +8,8 @@ use crate::ffmpeg;
 use crate::icons;
 use crate::tools::{self, Action, Check, Status, ToolInfo};
 use crossbeam_channel::{Receiver, TryRecvError};
-use eframe::egui::{self, Align2, Color32, RichText, Vec2};
+use crate::config::ToolsMode;
+use eframe::egui::{self, Align2, Color32, RichText};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -153,7 +155,7 @@ impl PitchApp {
             }
         }
         if !saved.is_empty() {
-            self.tools = ffmpeg::locate(&self.cfg.ffmpeg_path);
+            self.tools = ffmpeg::locate(self.cfg.tools_mode, &self.cfg.ffmpeg_path, &self.cfg.sox_path);
         }
         if !problems.is_empty() {
             self.error(format!("Download failed: {}", problems.join("; ")));
@@ -165,111 +167,231 @@ impl PitchApp {
         }
     }
 
-    /// Stops using the ffmpeg folder of the settings, so the downloaded tools are found.
-    fn use_downloaded_tools(&mut self, ctx: &egui::Context) {
-        self.cfg.ffmpeg_path.clear();
-        self.tools = ffmpeg::locate("");
+    /// Switches to `mode`: finds the tools that way, saves the config and says what was found.
+    fn apply_tools_mode(&mut self, ctx: &egui::Context, mode: ToolsMode) {
+        self.cfg.tools_mode = mode;
+        self.tools = ffmpeg::locate(mode, &self.cfg.ffmpeg_path, &self.cfg.sox_path);
         match self.tools.as_ref().and_then(|t| t.ffmpeg.parent()).map(|d| d.display().to_string()) {
             Some(d) => self.info(format!("Using ffmpeg from {d}")),
-            None => self.error("ffmpeg and ffprobe were not found"),
+            None => match mode {
+                ToolsMode::Downloaded => self.error("ffmpeg and ffprobe are not downloaded yet: use Download below"),
+                ToolsMode::Manual if self.cfg.ffmpeg_path.trim().is_empty() => self.error("ffmpeg and ffprobe were not found: choose their folder below"),
+                _ => self.error("ffmpeg and ffprobe were not found"),
+            },
         }
         self.save_config(ctx, true);
+    }
+
+    /// Asks for sox's file; uses it only if it runs.
+    fn choose_sox(&mut self, ctx: &egui::Context) {
+        let mut dialog = rfd::FileDialog::new();
+        let current = std::path::Path::new(self.cfg.sox_path.trim());
+        if let Some(dir) = current.parent().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        } else if current.is_dir() {
+            dialog = dialog.set_directory(current);
+        }
+        let Some(file) = dialog.pick_file() else { return };
+        if !ffmpeg::sox_works(&file) {
+            self.error(format!("{} does not run as sox", file.display()));
+            return;
+        }
+        self.cfg.sox_path = file.to_string_lossy().into_owned();
+        self.tools = ffmpeg::locate(self.cfg.tools_mode, &self.cfg.ffmpeg_path, &self.cfg.sox_path);
+        self.save_config(ctx, true);
+        self.info(format!("Using sox from {}", file.display()));
     }
 
     pub(super) fn tools_window_ui(&mut self, ctx: &egui::Context) {
         if !self.show_tools {
             return;
         }
-        let configured = self.cfg.ffmpeg_path.trim().to_owned();
         let Some(win) = &self.tools_window else { return };
         let mut open = true;
         let mut start: Vec<usize> = Vec::new();
         let mut cancel: Option<usize> = None;
-        let mut clear_path = false;
-        egui::Window::new(title(ctx, format!("{}  Download tools", icons::FILE_INPUT)))
+        let mut picked_mode: Option<ToolsMode> = None;
+        let mut choose_folder = false;
+        let mut choose_sox = false;
+        let mut sox_auto = false;
+        let mode = self.cfg.tools_mode;
+        let ffmpeg_path = self.cfg.ffmpeg_path.trim().to_owned();
+        let sox_path = self.cfg.sox_path.trim().to_owned();
+        let tools_dir = tools::tools_dir().map_or("-".to_owned(), |d| d.display().to_string());
+        let in_use = self.tools.clone();
+        egui::Window::new(title(ctx, icons::prefixed(icons::FILE_INPUT, "Tools setup")))
             .collapsible(false)
             .title_frame(title_frame(ctx))
             .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .open(&mut open)
             .show(ctx, |ui| {
-                let dir = tools::tools_dir().map_or("-".to_owned(), |d| d.display().to_string());
-                ui.label(RichText::new(format!("Downloads go to: {dir}")).small().weak());
+                if ui.radio(mode == ToolsMode::Auto, "Find automatically").clicked() {
+                    picked_mode = Some(ToolsMode::Auto);
+                }
+                ui.label(RichText::new("Looks in the tools folder, next to hdsync, in PATH (and Homebrew on macOS).").small().weak());
                 ui.add_space(6.0);
-                let CheckState::Ready(check) = &win.check else {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Checking the installed and the latest versions\u{2026}");
-                    });
-                    return;
-                };
-                let running_job = |job: usize| win.running.iter().any(|r| r.job == job);
-                egui::Grid::new("tools_grid").num_columns(5).spacing([16.0, 8.0]).striped(true).show(ui, |ui| {
-                    for h in ["Tool", "Installed", "Latest", "Status", ""] {
-                        ui.label(RichText::new(h).strong());
-                    }
-                    ui.end_row();
-                    for (i, info) in check.tools.iter().enumerate() {
-                        let row = win.rows[i].snapshot();
-                        ui.label(RichText::new(info.name).strong());
-                        ui.vertical(|ui| {
-                            ui.label(info.current.text());
-                            if let Some(p) = info.current.path() {
-                                ui.label(RichText::new(p.display().to_string()).small().weak());
+
+                if ui.radio(mode == ToolsMode::Manual, "Set up manually").clicked() {
+                    picked_mode = Some(ToolsMode::Manual);
+                }
+                ui.label(RichText::new("Uses the ffmpeg, ffprobe and sox you choose.").small().weak());
+                if mode == ToolsMode::Manual {
+                    ui.add_space(2.0);
+                    egui::Grid::new("tools_manual_grid").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("ffmpeg and ffprobe");
+                        if ffmpeg_path.is_empty() {
+                            ui.label(RichText::new("not set").weak());
+                        } else {
+                            ui.add(egui::Label::new(&ffmpeg_path).extend());
+                        }
+                        if ui.button("Choose folder\u{2026}").clicked() {
+                            choose_folder = true;
+                        }
+                        ui.end_row();
+                        ui.label("sox");
+                        if sox_path.is_empty() {
+                            ui.label(RichText::new("found automatically").weak());
+                        } else {
+                            ui.add(egui::Label::new(&sox_path).extend());
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Choose\u{2026}").clicked() {
+                                choose_sox = true;
+                            }
+                            if ui.add_enabled(!sox_path.is_empty(), egui::Button::new("Automatic")).clicked() {
+                                sox_auto = true;
                             }
                         });
-                        ui.label(info.latest.as_deref().unwrap_or("-"));
-                        if row.status.running() {
-                            let bar = match row.fraction() {
-                                Some(f) => egui::ProgressBar::new(f as f32).show_percentage(),
-                                None => egui::ProgressBar::new(0.0).animate(true),
-                            };
-                            ui.add(bar.desired_width(150.0).text(row.status.text()));
-                        } else if row.status == Status::Failed {
-                            ui.colored_label(icons::RED, "failed");
-                        } else if row.status == Status::Cancelled {
-                            ui.label("cancelled");
-                        } else {
-                            let (text, color) = status_cell(info);
-                            ui.label(match color {
-                                Some(c) => RichText::new(text).color(c),
-                                None => RichText::new(text).weak(),
+                        ui.end_row();
+                    });
+                }
+                ui.add_space(6.0);
+
+                if ui.radio(mode == ToolsMode::Downloaded, "Download next to hdsync").clicked() {
+                    picked_mode = Some(ToolsMode::Downloaded);
+                }
+                ui.scope(|ui| {
+                    ui.set_max_width(700.0);
+                    ui.label(RichText::new(format!("Downloads ffmpeg, ffprobe and sox to {tools_dir} and uses only those.")).small().weak());
+                });
+                if mode == ToolsMode::Downloaded {
+                    ui.add_space(4.0);
+                    match &win.check {
+                        CheckState::Checking(_) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Checking the installed and the latest versions\u{2026}");
                             });
                         }
-                        let running = running_job(info.job);
-                        if running {
-                            if ui.button("Cancel").clicked() {
-                                cancel = Some(info.job);
+                        CheckState::Ready(check) => {
+                            let running_job = |job: usize| win.running.iter().any(|r| r.job == job);
+                            egui::Grid::new("tools_grid").num_columns(5).spacing([16.0, 8.0]).striped(true).show(ui, |ui| {
+                                for h in ["Tool", "Installed", "Latest", "Status", ""] {
+                                    ui.label(RichText::new(h).strong());
+                                }
+                                ui.end_row();
+                                for (i, info) in check.tools.iter().enumerate() {
+                                    let row = win.rows[i].snapshot();
+                                    ui.label(RichText::new(info.name).strong());
+                                    ui.vertical(|ui| {
+                                        ui.add(egui::Label::new(info.current.text()).extend());
+                                        if let Some(p) = info.current.path() {
+                                            ui.add(egui::Label::new(RichText::new(p.display().to_string()).small().weak()).extend());
+                                        }
+                                    });
+                                    ui.add(egui::Label::new(info.latest.as_deref().unwrap_or("-")).extend());
+                                    if row.status.running() {
+                                        let bar = match row.fraction() {
+                                            Some(f) => egui::ProgressBar::new(f as f32).show_percentage(),
+                                            None => egui::ProgressBar::new(0.0).animate(true),
+                                        };
+                                        ui.add(bar.desired_width(150.0).text(row.status.text()));
+                                    } else if row.status == Status::Failed {
+                                        ui.add(egui::Label::new(RichText::new("failed").color(icons::RED)).extend());
+                                    } else if row.status == Status::Cancelled {
+                                        ui.add(egui::Label::new("cancelled").extend());
+                                    } else {
+                                        let (text, color) = status_cell(info);
+                                        let text = match color {
+                                            Some(c) => RichText::new(text).color(c),
+                                            None => RichText::new(text).weak(),
+                                        };
+                                        ui.add(egui::Label::new(text).extend());
+                                    }
+                                    if running_job(info.job) {
+                                        if ui.button("Cancel").clicked() {
+                                            cancel = Some(info.job);
+                                        }
+                                    } else if ui.add_enabled(check.job_available(info.job), egui::Button::new(button_label(info.action))).clicked() {
+                                        start.push(info.job);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                            ui.scope(|ui| {
+                                ui.set_max_width(700.0);
+                                for (i, info) in check.tools.iter().enumerate() {
+                                    let failure = win.rows[i].snapshot().error.or_else(|| info.error.clone());
+                                    if let Some(e) = failure {
+                                        ui.add_space(4.0);
+                                        ui.add(egui::Label::new(RichText::new(format!("{}: {e}", info.name)).color(icons::RED)).wrap());
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("ffmpeg and ffprobe are downloaded together (except on macOS).").small().weak());
+                            ui.add_space(8.0);
+                            let todo: Vec<usize> = (0..check.jobs.len()).filter(|&j| check.job_todo(j) && check.job_available(j) && !running_job(j)).collect();
+                            if ui.add_enabled(!todo.is_empty(), egui::Button::new("Download all that are missing or out of date")).clicked() {
+                                start.extend(todo);
                             }
-                        } else if ui.add_enabled(check.job_available(info.job), egui::Button::new(button_label(info.action))).clicked() {
-                            start.push(info.job);
                         }
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new("In use").strong());
+                egui::Grid::new("tools_in_use_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                    let rows = [
+                        ("ffmpeg", in_use.as_ref().map(|t| t.ffmpeg.display().to_string()), "not found"),
+                        ("ffprobe", in_use.as_ref().map(|t| t.ffprobe.display().to_string()), "not found"),
+                        ("sox", in_use.as_ref().and_then(|t| t.sox.as_ref()).map(|p| p.display().to_string()), "not found (only the export's stretching needs it)"),
+                    ];
+                    for (name, path, missing) in rows {
+                        ui.label(name);
+                        match path {
+                            Some(p) => ui.add(egui::Label::new(p).extend()),
+                            None => ui.add(egui::Label::new(RichText::new(missing).weak()).extend()),
+                        };
                         ui.end_row();
                     }
                 });
-                for (i, info) in check.tools.iter().enumerate() {
-                    let failure = win.rows[i].snapshot().error.or_else(|| info.error.clone());
-                    if let Some(e) = failure {
-                        ui.add_space(4.0);
-                        ui.add(egui::Label::new(RichText::new(format!("{}: {e}", info.name)).color(icons::RED)).wrap());
-                    }
-                }
-                ui.add_space(8.0);
-                ui.label(RichText::new("ffmpeg and ffprobe are downloaded together (except on macOS).").small().weak());
-                if !configured.is_empty() {
-                    ui.add_space(6.0);
-                    ui.add(egui::Label::new(RichText::new(format!("{}  The ffmpeg folder set in Decoding is used first: {configured}", icons::TRIANGLE_ALERT)).color(icons::ORANGE)).wrap());
-                    if ui.button("Use the downloaded tools instead").clicked() {
-                        clear_path = true;
-                    }
-                }
-                ui.add_space(8.0);
-                let todo: Vec<usize> = (0..check.jobs.len()).filter(|&j| check.job_todo(j) && check.job_available(j) && !running_job(j)).collect();
-                if ui.add_enabled(!todo.is_empty(), egui::Button::new("Download all that are missing or out of date")).clicked() {
-                    start.extend(todo);
-                }
             });
         self.show_tools = open;
+        if let Some(mode) = picked_mode.filter(|&m| m != self.cfg.tools_mode) {
+            self.apply_tools_mode(ctx, mode);
+        }
+        if choose_folder {
+            let mut dialog = rfd::FileDialog::new();
+            let current = std::path::Path::new(self.cfg.ffmpeg_path.trim());
+            if !self.cfg.ffmpeg_path.trim().is_empty() && current.is_dir() {
+                dialog = dialog.set_directory(current);
+            }
+            if let Some(dir) = dialog.pick_folder() {
+                self.choose_ffmpeg_dir(ctx, dir);
+            }
+        }
+        if choose_sox {
+            self.choose_sox(ctx);
+        }
+        if sox_auto {
+            self.cfg.sox_path.clear();
+            self.tools = ffmpeg::locate(self.cfg.tools_mode, &self.cfg.ffmpeg_path, &self.cfg.sox_path);
+            self.save_config(ctx, true);
+        }
         for job in start {
             self.start_tool_job(job);
         }
@@ -277,9 +399,6 @@ impl PitchApp {
             for r in win.running.iter().filter(|r| r.job == job) {
                 r.cancel.store(true, Ordering::Relaxed);
             }
-        }
-        if clear_path {
-            self.use_downloaded_tools(ctx);
         }
     }
 }

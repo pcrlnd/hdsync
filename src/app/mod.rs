@@ -1,4 +1,4 @@
-use crate::config::{ColorScheme, Config, DecodeMode, FontChoice, Normalize, PlayMode, StretchMode, Theme};
+use crate::config::{ColorScheme, Config, DecodeMode, FontChoice, Normalize, PlayMode, StretchMode, Theme, ToolsMode};
 use crate::cut::Edit;
 use crate::export;
 use crate::project;
@@ -118,6 +118,8 @@ pub struct PitchApp {
     cache: Arc<ColumnCache>,
     renderer: Renderer,
     texture: Option<TextureHandle>,
+    /// The view and column count the texture was rendered for.
+    shown_view: Option<(View, usize)>,
     generation: u64,
     shown_generation: u64,
     last_key: Option<RenderKey>,
@@ -136,7 +138,7 @@ pub struct PitchApp {
     custom_hsv: [[f32; 3]; 3],
     show_changelog: bool,
     changelog: ChangelogState,
-    /// The Download tools window and its state (kept while hidden so a download goes on).
+    /// The Tools setup window and its state (kept while hidden so a download goes on).
     show_tools: bool,
     tools_window: Option<tools_window::ToolsWindow>,
     /// The message bar offers to download the tools (the message is about a missing tool).
@@ -211,7 +213,7 @@ impl PitchApp {
         let font_problem = icons::install_fonts(&cc.egui_ctx, cfg.font);
         cc.egui_ctx.set_zoom_factor(cfg.ui_scale as f32 / 100.0);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let tools = ffmpeg::locate(&cfg.ffmpeg_path);
+        let tools = ffmpeg::locate(cfg.tools_mode, &cfg.ffmpeg_path, &cfg.sox_path);
         let cache = Arc::new(ColumnCache::default());
         let logo = image::load_from_memory(include_bytes!("../../assets/icon-256.png")).ok().map(|img| {
             let img = img.to_rgba8();
@@ -247,6 +249,7 @@ impl PitchApp {
             renderer: Renderer::new(&cc.egui_ctx, cache.clone()),
             cache,
             texture: None,
+            shown_view: None,
             generation: 0,
             shown_generation: 0,
             last_key: None,
@@ -310,7 +313,7 @@ impl PitchApp {
             }
         }
         if app.tools.is_none() {
-            app.error_download("ffmpeg and ffprobe were not found. Download them with Decoding > Download tools…, or put them next to hdsync or in your PATH, or choose their folder in Decoding > ffmpeg folder…");
+            app.error_download("ffmpeg and ffprobe were not found. Download them with Decoding > Tools setup…, or put them next to hdsync or in your PATH, or choose their folder in Decoding > Tools setup…");
         }
         if let Some(list) = project_file {
             app.open_project(&list);
@@ -361,7 +364,7 @@ impl PitchApp {
         self.message_download = false;
     }
 
-    /// An error about a missing tool: the message bar gets a "Download tools" button.
+    /// An error about a missing tool: the message bar gets a "Tools setup" button.
     fn error_download(&mut self, text: impl Into<String>) {
         self.error(text);
         self.message_download = true;
@@ -580,6 +583,7 @@ impl PitchApp {
             }
         }
         self.texture = None;
+        self.shown_view = None;
         self.last_key = None;
         self.pos = 0.0;
         self.offset = 0.0;
@@ -932,7 +936,7 @@ impl PitchApp {
             return;
         };
         if self.cfg.stretch_mode != StretchMode::Untouched && tools.sox.is_none() {
-            self.error_download("sox was not found: download it with Download tools, or put it next to hdsync or add it to PATH.");
+            self.error_download("sox was not found: download it with Tools setup, or put it next to hdsync or add it to PATH.");
             return;
         }
         let stem = track.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1229,12 +1233,13 @@ impl PitchApp {
         }
     }
 
-    /// Uses the ffmpeg in `dir` if it and ffprobe really are there; otherwise changes nothing.
-    fn choose_ffmpeg_dir(&mut self, ctx: &egui::Context, dir: PathBuf) {
-        let found = ffmpeg::locate(&dir.to_string_lossy()).filter(|t| t.ffmpeg.parent() == Some(dir.as_path()));
+    /// Uses the ffmpeg in `dir` (manual mode) if it and ffprobe really are there; otherwise changes nothing.
+    pub(super) fn choose_ffmpeg_dir(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        let found = ffmpeg::locate(ToolsMode::Manual, &dir.to_string_lossy(), &self.cfg.sox_path).filter(|t| t.ffmpeg.parent() == Some(dir.as_path()));
         match found {
             Some(tools) => {
                 self.cfg.ffmpeg_path = dir.to_string_lossy().into_owned();
+                self.cfg.tools_mode = ToolsMode::Manual;
                 self.tools = Some(tools);
                 self.save_config(ctx, true);
                 self.info(format!("Using ffmpeg from {}", dir.display()));
@@ -1267,7 +1272,7 @@ impl PitchApp {
 
 impl eframe::App for PitchApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        icons::set_icon_colors(self.cfg.icon_colors);
+        icons::set_icon_style(self.cfg.icons);
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
         self.apply_view(&ctx);

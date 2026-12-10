@@ -96,7 +96,7 @@ impl PitchApp {
             return;
         }
         let mut open = true;
-        egui::Window::new(super::windows::title(ctx, format!("{}  Custom colors", icons::PALETTE)))
+        egui::Window::new(super::windows::title(ctx, icons::prefixed(icons::PALETTE, "Custom colors")))
             .collapsible(false)
             .title_frame(super::windows::title_frame(ctx))
             .resizable(false)

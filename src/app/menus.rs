@@ -3,13 +3,11 @@
 use super::canvas::{format_step, format_time};
 use super::changelog::newer_version;
 use super::{ChangelogState, PitchApp, VERSION};
-use crate::config::{ColorScheme, DecodeMode, Envelope, FillDownmix, FontChoice, Normalize, StretchMode, Theme};
+use crate::config::{ColorScheme, DecodeMode, Envelope, FillDownmix, FontChoice, IconStyle, Normalize, NoteMarks, StretchMode, Theme};
 use crate::fps;
 use crate::icons::{self, icon};
 use crate::source;
-use crate::ffmpeg;
 use eframe::egui::{self, Align, Align2, Color32, Layout, Pos2, RichText, Sense, Vec2, WidgetText, text::LayoutJob};
-use std::path::Path;
 use std::time::Duration;
 
 /// `m:ss`, or `h:mm:ss` from an hour on.
@@ -25,8 +23,12 @@ fn format_eta(seconds: f64) -> String {
 pub(super) fn rich(glyph: &str, color: Color32, text: &str, ui: &egui::Ui) -> WidgetText {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let mut job = LayoutJob::default();
-    job.append(glyph, 0.0, egui::TextFormat::simple(font.clone(), icons::icon_color(color, ui.visuals().text_color())));
-    job.append(&format!("  {text}"), 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
+    if icons::icons_shown() {
+        job.append(glyph, 0.0, egui::TextFormat::simple(font.clone(), icons::icon_color(color, ui.visuals().text_color())));
+        job.append(&format!("  {text}"), 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
+    } else {
+        job.append(text, 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
+    }
     job.into()
 }
 
@@ -34,8 +36,19 @@ pub(super) fn rich_after(text: &str, glyph: &str, color: Color32, ui: &egui::Ui)
     let font = egui::TextStyle::Button.resolve(ui.style());
     let mut job = LayoutJob::default();
     job.append(text, 0.0, egui::TextFormat::simple(font.clone(), ui.visuals().text_color()));
-    job.append(glyph, 3.0, egui::TextFormat::simple(font, icons::icon_color(color, ui.visuals().text_color())));
+    if icons::icons_shown() {
+        job.append(glyph, 3.0, egui::TextFormat::simple(font, icons::icon_color(color, ui.visuals().text_color())));
+    }
     job.into()
+}
+
+/// Top-level menu title: glyph and text, or only the text when icons are hidden.
+fn menu_title(glyph: &str, color: Color32, text: &str) -> egui::Atoms<'static> {
+    if icons::icons_shown() {
+        egui::Atoms::new((icon(glyph, color), text.to_owned()))
+    } else {
+        egui::Atoms::new(text.to_owned())
+    }
 }
 
 impl PitchApp {
@@ -59,7 +72,6 @@ impl PitchApp {
                 if ui.radio(self.cfg.color_scheme == scheme, job).clicked() {
                     self.cfg.color_scheme = scheme;
                     self.show_custom_colors = true;
-                    ui.close();
                 }
             } else {
                 ui.radio_value(&mut self.cfg.color_scheme, scheme, job);
@@ -70,8 +82,10 @@ impl PitchApp {
     pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let [tc1, _, tc2] = self.sample_colors(self.cfg.color_scheme, !ui.visuals().dark_mode);
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button((icon(icons::FOLDER_OPEN, icons::AMBER), "File"), |ui| {
+        egui::MenuBar::new()
+            .config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+            .ui(ui, |ui| {
+            ui.menu_button(menu_title(icons::FOLDER_OPEN, icons::AMBER, "File"), |ui| {
                 if ui.button(rich(icons::FILE_MUSIC, tc1, "Open original...    Ctrl+O", ui)).clicked() {
                     ui.close();
                     self.open_dialog(0);
@@ -118,11 +132,12 @@ impl PitchApp {
                 }
                 ui.separator();
                 if ui.button(rich(icons::LOG_OUT, icons::SLATE, "Quit", ui)).clicked() {
+                    ui.close();
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
 
-            ui.menu_button((icon(icons::ROTATE_CCW, icons::ORANGE), "Edit"), |ui| {
+            ui.menu_button(menu_title(icons::ROTATE_CCW, icons::ORANGE, "Edit"), |ui| {
                 let undo = match self.history.undo_kind() {
                     Some(k) => format!("Undo {}    Ctrl+Z", k.label()),
                     None => "Undo    Ctrl+Z".to_owned(),
@@ -141,7 +156,7 @@ impl PitchApp {
                 }
             });
 
-            ui.menu_button((icon(icons::SLIDERS, icons::VIOLET), "View"), |ui| {
+            ui.menu_button(menu_title(icons::SLIDERS, icons::VIOLET, "View"), |ui| {
                 ui.menu_button(rich(icons::PALETTE, icons::PINK, "Theme", ui), |ui| {
                     ui.radio_value(&mut self.cfg.theme, Theme::System, rich(icons::MONITOR, icons::SKY, "System", ui));
                     ui.radio_value(&mut self.cfg.theme, Theme::Dark, rich(icons::MOON, icons::INDIGO, "Dark", ui));
@@ -158,7 +173,11 @@ impl PitchApp {
                         ui.radio_value(&mut self.cfg.font, font, font.label());
                     }
                 });
-                ui.checkbox(&mut self.cfg.icon_colors, rich(icons::PAINTBRUSH, icons::PINK, "Icon colors", ui));
+                ui.menu_button(rich(icons::PAINTBRUSH, icons::PINK, "Icons", ui), |ui| {
+                    ui.radio_value(&mut self.cfg.icons, IconStyle::Colored, "Icons with colors");
+                    ui.radio_value(&mut self.cfg.icons, IconStyle::Monochrome, "Monochrome icons");
+                    ui.radio_value(&mut self.cfg.icons, IconStyle::None, "No icons");
+                });
                 ui.menu_button(rich(icons::CHART_COLUMN, icons::GREEN, "Level meter (E)", ui), |ui| {
                     for e in [Envelope::Rms, Envelope::Peak, Envelope::Off] {
                         ui.radio_value(&mut self.cfg.envelope, e, e.label());
@@ -210,6 +229,11 @@ impl PitchApp {
                         ui.label(RichText::new(format!("The {} kHz mixdown stops at {} kHz.", rate / 1000, rate / 2000)).small().weak());
                     }
                 });
+                ui.menu_button(rich(icons::AUDIO_LINES, icons::VIOLET, "Note marks", ui), |ui| {
+                    ui.radio_value(&mut self.cfg.note_marks, NoteMarks::A440, "A = 440 Hz");
+                    ui.radio_value(&mut self.cfg.note_marks, NoteMarks::A432, "A = 432 Hz");
+                    ui.radio_value(&mut self.cfg.note_marks, NoteMarks::Off, "Off");
+                });
                 ui.menu_button(rich(icons::TIMER, icons::TEAL, "FFT window", ui), |ui| {
                     for ms in [21.0f32, 32.0, 43.0, 64.0, 85.0, 128.0] {
                         ui.radio_value(&mut self.cfg.fft_window_ms, ms, format!("{ms:.0} ms"));
@@ -230,6 +254,7 @@ impl PitchApp {
                 if ui.button(rich(icons::ROTATE_CCW, icons::ORANGE, "Reset delay    Shift+0", ui)).clicked() {
                     self.record_new(crate::history::Kind::Reset(self.active));
                     self.offset = 0.0;
+                    ui.close();
                 }
                 ui.separator();
                 if ui.button(rich(icons::ROTATE_CCW, icons::ORANGE, "Reset to defaults", ui)).clicked() {
@@ -238,7 +263,7 @@ impl PitchApp {
                 }
             });
 
-            ui.menu_button((icon(icons::HARD_DRIVE, icons::TEAL), "Decoding"), |ui| {
+            ui.menu_button(menu_title(icons::HARD_DRIVE, icons::TEAL, "Decoding"), |ui| {
                 let (mut mode, mut rate) = (self.cfg.decode_mode, self.cfg.upfront_rate);
                 for r in [16_000u32, 32_000, 48_000] {
                     let selected = mode == DecodeMode::Upfront && rate == r;
@@ -261,7 +286,6 @@ impl PitchApp {
                 }
                 if mode != self.cfg.decode_mode || rate != self.cfg.upfront_rate {
                     self.set_decode(mode, rate);
-                    ui.close();
                 }
                 ui.separator();
                 ui.label("Gap original fill downmix")
@@ -271,50 +295,25 @@ impl PitchApp {
                 ui.radio_value(&mut self.cfg.fill_downmix, FillDownmix::Dolby, "Dolby coefficients")
                     .on_hover_text("Fixed Dolby downmix matrix (centre and surrounds at 0.7071, LFE dropped, not normalized); other combinations fall back to ffmpeg");
                 ui.separator();
-                if ui.button(rich(icons::TRASH, icons::ROSE, "Clear cache folder", ui)).clicked() {
-                    self.clear_cache();
-                    ui.close();
-                }
-                ui.label(RichText::new(source::cache_dir().display().to_string()).small().weak());
-                ui.separator();
                 if ui
-                    .button(rich(icons::FILE_INPUT, icons::LIME, "Download tools…", ui))
-                    .on_hover_text("Download ffmpeg, ffprobe and sox")
+                    .button(rich(icons::FILE_INPUT, icons::LIME, "Tools setup…", ui))
+                    .on_hover_text("Find, choose or download ffmpeg, ffprobe and sox")
                     .clicked()
                 {
                     self.open_tools_window(&ctx);
                     ui.close();
                 }
-                if ui.button(rich(icons::FOLDER_OPEN, icons::LIME, "ffmpeg folder…", ui)).clicked() {
-                    let mut dialog = rfd::FileDialog::new();
-                    let current = Path::new(self.cfg.ffmpeg_path.trim());
-                    if !self.cfg.ffmpeg_path.trim().is_empty() && current.is_dir() {
-                        dialog = dialog.set_directory(current);
-                    }
-                    if let Some(dir) = dialog.pick_folder() {
-                        self.choose_ffmpeg_dir(&ctx, dir);
-                    }
-                    ui.close();
-                }
-                let auto = ui.add_enabled(
-                    !self.cfg.ffmpeg_path.is_empty(),
-                    egui::Button::new(rich(icons::ROTATE_CCW, icons::CYAN, "Find ffmpeg automatically", ui)),
-                );
-                if auto.clicked() {
-                    self.cfg.ffmpeg_path.clear();
-                    self.tools = ffmpeg::locate("");
-                    match self.tools.as_ref().and_then(|t| t.ffmpeg.parent()).map(|d| d.display().to_string()) {
-                        Some(d) => self.info(format!("Using ffmpeg from {d}")),
-                        None => self.error("ffmpeg and ffprobe were not found"),
-                    }
-                    self.save_config(&ctx, true);
-                    ui.close();
-                }
                 let in_use = self.tools.as_ref().map_or("ffmpeg: not found".to_owned(), |t| t.ffmpeg.display().to_string());
                 ui.label(RichText::new(in_use).small().weak());
+                ui.separator();
+                if ui.button(rich(icons::TRASH, icons::ROSE, "Clear cache folder", ui)).clicked() {
+                    self.clear_cache();
+                    ui.close();
+                }
+                ui.label(RichText::new(source::cache_dir().display().to_string()).small().weak());
             });
 
-            ui.menu_button((icon(icons::CIRCLE_HELP, icons::BLUE), "Help"), |ui| {
+            ui.menu_button(menu_title(icons::CIRCLE_HELP, icons::BLUE, "Help"), |ui| {
                 if ui.button(rich(icons::KEYBOARD, icons::VIOLET, "Keyboard shortcuts    F1", ui)).clicked() {
                     self.show_shortcuts = true;
                     ui.close();
@@ -326,7 +325,7 @@ impl PitchApp {
                     }
                     ui.close();
                 }
-                if ui.button(rich(icons::FILE_INPUT, icons::LIME, "Download tools…", ui)).clicked() {
+                if ui.button(rich(icons::FILE_INPUT, icons::LIME, "Tools setup…", ui)).clicked() {
                     self.open_tools_window(&ctx);
                     ui.close();
                 }
@@ -341,6 +340,7 @@ impl PitchApp {
                     let label = RichText::new(format!("New update available! ({v}) click here to update")).color(icons::AMBER);
                     if ui.button(label).clicked() {
                         self.show_update = true;
+                        ui.close();
                     }
                 }
             }
@@ -425,7 +425,7 @@ impl PitchApp {
             .on_hover_text("Speed factor of the second track (output / input)");
         for text in [&self.cfg.input_fps, &self.cfg.output_fps] {
             if let Some(w) = fps::warning(text) {
-                ui.label(RichText::new(format!("{}  {} is not NTSC", icons::TRIANGLE_ALERT, text.trim())).color(icons::ORANGE))
+                ui.label(RichText::new(icons::prefixed(icons::TRIANGLE_ALERT, &format!("{} is not NTSC", text.trim()))).color(icons::ORANGE))
                     .on_hover_text(w);
             }
         }
@@ -510,15 +510,21 @@ impl PitchApp {
             .response
         };
         slot(ui, "39.063 µs/px", format_step(self.step()));
-        ui.label(icon(icons::RULER, icons::CYAN)).on_hover_text("Zoom (+ / -)");
+        if icons::icons_shown() {
+            ui.label(icon(icons::RULER, icons::CYAN)).on_hover_text("Zoom (+ / -)");
+        }
         ui.add_space(6.0);
         let delay_ms = -self.offset * 1000.0;
         slot(ui, "+00000.000 ms", format!("{delay_ms:+.3} ms"))
             .on_hover_text("Delay of the selected segment of the second track (the one under the mouse, or at the position line), after stretching (Shift + arrows, S to search)");
-        ui.label(icon(icons::ARROW_RIGHT_LEFT, icons::ORANGE));
+        if icons::icons_shown() {
+            ui.label(icon(icons::ARROW_RIGHT_LEFT, icons::ORANGE));
+        }
         ui.add_space(6.0);
         slot(ui, "00:00:00.000", format_time(self.pos, true)).on_hover_text("Position at the centre line");
-        ui.label(icon(icons::CLOCK, icons::TEAL));
+        if icons::icons_shown() {
+            ui.label(icon(icons::CLOCK, icons::TEAL));
+        }
     }
 
     /// Start box shown over the empty canvas while no track is loaded.
@@ -554,10 +560,10 @@ impl PitchApp {
                         ui.add(egui::Label::new(RichText::new("or drop files onto the window: the first one becomes the original").weak()).wrap());
                         if self.tools.is_none() {
                             ui.add_space(16.0);
-                            ui.label(RichText::new(format!("{}  ffmpeg and ffprobe were not found", icons::TRIANGLE_ALERT)).color(icons::ORANGE));
-                            ui.label(RichText::new("Download them, put them next to hdsync, add them to PATH, or choose their folder in Decoding > ffmpeg folder…").small().weak());
+                            ui.label(RichText::new(icons::prefixed(icons::TRIANGLE_ALERT, "ffmpeg and ffprobe were not found")).color(icons::ORANGE));
+                            ui.label(RichText::new("Download them, put them next to hdsync, add them to PATH, or choose them in Decoding > Tools setup…").small().weak());
                             ui.add_space(6.0);
-                            if ui.button(rich(icons::FILE_INPUT, icons::LIME, "Download tools", ui)).clicked() {
+                            if ui.button(rich(icons::FILE_INPUT, icons::LIME, "Tools setup", ui)).clicked() {
                                 self.open_tools_window(ctx);
                             }
                         }
@@ -578,7 +584,9 @@ impl PitchApp {
                 DecodeMode::OnDemand => (icons::AUDIO_LINES, icons::SKY, "On demand".to_owned()),
             };
             ui.label(text);
-            ui.label(icon(glyph, color));
+            if icons::icons_shown() {
+                ui.label(icon(glyph, color));
+            }
             if self.searching.is_some() {
                 ui.add_space(8.0);
                 ui.label("searching");
@@ -617,9 +625,11 @@ impl PitchApp {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| match &self.message {
                 Some((text, is_error, _)) => {
                     let (glyph, color) = if *is_error { (icons::TRIANGLE_ALERT, icons::ORANGE) } else { (icons::INFO, icons::SKY) };
-                    ui.label(icon(glyph, color));
+                    if icons::icons_shown() {
+                        ui.label(icon(glyph, color));
+                    }
                     ui.label(text.as_str());
-                    if self.message_download && ui.small_button("Download tools").clicked() {
+                    if self.message_download && ui.small_button("Tools setup").clicked() {
                         open_tools = true;
                     }
                 }

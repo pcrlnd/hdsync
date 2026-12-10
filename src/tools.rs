@@ -17,7 +17,7 @@ use std::time::Duration;
 use ureq::ResponseExt;
 
 const GITHUB_API: &str = "https://api.github.com/repos";
-const BTBN_REPO: &str = "BtbN/FFmpeg-Builds";
+const BTBN_REPO: &str = "FFmpeg-Builds/FFmpeg-Builds";
 const SOX_REPO: &str = "pcrlnd/sox-builds";
 const MACOS_FFMPEG: &str = "https://ffmpeg.martin-riedl.de/redirect/latest/macos";
 
@@ -401,7 +401,7 @@ fn parse_release(text: &str, repo: &str) -> Result<Release, String> {
     let assets = json
         .get("assets")
         .and_then(|a| a.as_array())
-        .ok_or_else(|| format!("the latest release of {repo} has no assets"))?;
+        .ok_or_else(|| format!("a release of {repo} has no assets"))?;
     let field = |a: &serde_json::Value, key: &str| a.get(key).and_then(|v| v.as_str()).map(str::to_owned);
     let assets = assets
         .iter()
@@ -428,9 +428,11 @@ fn get_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
     get(agent, url)?.body_mut().read_to_string().map_err(|e| e.to_string())
 }
 
-fn latest_release(agent: &ureq::Agent, repo: &str) -> Result<Release, String> {
-    let text = get_text(agent, &format!("{GITHUB_API}/{repo}/releases/latest"))
-        .map_err(|e| format!("cannot read the latest release of {repo}: {e}"))?;
+/// Reads a release of `repo`: `which` is "latest" (GitHub's latest release) or
+/// "tags/latest" (the release tagged `latest`).
+fn release(agent: &ureq::Agent, repo: &str, which: &str) -> Result<Release, String> {
+    let text = get_text(agent, &format!("{GITHUB_API}/{repo}/releases/{which}"))
+        .map_err(|e| format!("cannot read the release {which} of {repo}: {e}"))?;
     parse_release(&text, repo)
 }
 
@@ -518,9 +520,11 @@ struct Resolved {
 fn resolve(agent: &ureq::Agent, source: &Source) -> Result<Resolved, String> {
     match source {
         Source::Btbn { tag } => {
-            let release = latest_release(agent, BTBN_REPO)?;
+            // GitHub's latest release is a dated autobuild whose asset names carry the git
+            // version; only the release tagged `latest` has the `ffmpeg-nX.Y-latest-...` names.
+            let release = release(agent, BTBN_REPO, "tags/latest")?;
             let names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
-            let name = pick_btbn(&names, tag).ok_or_else(|| format!("no stable {tag} GPL build in the latest {BTBN_REPO} release"))?;
+            let name = pick_btbn(&names, tag).ok_or_else(|| format!("no stable {tag} GPL build in the release tagged latest of {BTBN_REPO}"))?;
             let asset = release.assets.iter().find(|a| a.name == name).expect("picked asset");
             Ok(Resolved {
                 plan: plan_for_asset(&release.assets, asset, Some("checksums.sha256"))?,
@@ -528,7 +532,7 @@ fn resolve(agent: &ureq::Agent, source: &Source) -> Result<Resolved, String> {
             })
         }
         Source::Sox { asset: wanted } => {
-            let release = latest_release(agent, SOX_REPO)?;
+            let release = release(agent, SOX_REPO, "latest")?;
             let asset = release
                 .assets
                 .iter()

@@ -137,7 +137,7 @@ pub fn start(tools: &Tools, job: Job, ctx: eframe::egui::Context) -> Result<Runn
         StretchMode::Untouched => None,
     };
     let sox = match (stretch, &tools.sox) {
-        (Some(_), None) => return Err("sox was not found: download it with Download tools, or put it next to hdsync or add it to PATH".into()),
+        (Some(_), None) => return Err("sox was not found: download it with Tools setup, or put it next to hdsync or add it to PATH".into()),
         (_, sox) => sox.clone(),
     };
     if stretch.is_some() && !(job.factor.is_finite() && job.factor > 0.0) {
@@ -415,7 +415,7 @@ mod tests {
 
     /// A 10 s 5.1 test signal made with ffmpeg, or None when ffmpeg is missing.
     fn make_input(dir: &Path) -> Option<(Tools, PathBuf, AudioStream)> {
-        let tools = ffmpeg::locate("")?;
+        let tools = ffmpeg::locate(crate::config::ToolsMode::Auto, "", "")?;
         let input = dir.join("in.flac");
         let ok = ffmpeg::command(&tools.ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10"])

@@ -109,6 +109,9 @@ pub struct Request {
 pub struct Output {
     pub generation: u64,
     pub image: ColorImage,
+    /// The view and the number of columns the picture was rendered for.
+    pub view: View,
+    pub cols: usize,
     /// False while some columns are still waiting for decoded audio.
     pub complete: bool,
 }
@@ -465,6 +468,8 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
         generation: req.generation,
         image: ColorImage::new([cols, rows.max(1)], if rows == 0 { vec![Color32::BLACK; cols] } else { pixels }),
         complete,
+        view: req.view.clone(),
+        cols: req.cols,
     }
 }
 

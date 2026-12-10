@@ -2,6 +2,7 @@
 // (its manifest keeps Windows 11 24H2+ from opening a console from Explorer).
 
 mod app;
+mod cli;
 mod config;
 mod console;
 mod cut;
@@ -11,6 +12,7 @@ mod fps;
 mod history;
 mod icons;
 mod loudness;
+mod markup;
 mod playback;
 mod project;
 mod render;
@@ -23,73 +25,15 @@ mod update;
 mod testutil;
 
 use eframe::egui;
-use std::path::PathBuf;
-
-const USAGE: &str = "usage: hdsync [original] [second track]
-       hdsync file.hdsync
-       hdsync --get-tools [--force]
-
-Opens the files given (the first is the original, the second is compared
-with it). A project file written by Export can be given instead of the two
-tracks: it opens both tracks and restores the cuts. Ctrl+C in the console
-closes the window.
-
--gt, --get-tools   Download ffmpeg, ffprobe and sox next to hdsync (inside an
-                   app bundle on macOS: ~/Library/Application Support/hdsync/tools),
-                   the ones that are missing or out of date, then exit.
-    --force        With --get-tools: download all of them again.
--h, --help         Show this help.
--V, --version      Show the version.";
 
 fn main() -> eframe::Result {
-    console::init();
     source::migrate_legacy_cache();
-    let mut files: Vec<PathBuf> = Vec::new();
-    let (mut get_tools, mut force) = (false, false);
-    for arg in std::env::args_os().skip(1) {
-        match arg.to_str() {
-            Some("-h" | "--help" | "/?") => {
-                console::log(USAGE);
-                return Ok(());
-            }
-            Some("-V" | "--version") => {
-                console::log(format!("hdsync {}", app::VERSION));
-                return Ok(());
-            }
-            Some("-gt" | "--get-tools") => get_tools = true,
-            Some("--force") => force = true,
-            // Added by macOS when started from Finder.
-            Some(a) if a.starts_with("-psn_") => {}
-            Some(a) if a.starts_with('-') && a.len() > 1 => {
-                console::log(format!("unknown option: {a}
-
-{USAGE}"));
-                std::process::exit(2);
-            }
-            _ => files.push(PathBuf::from(arg)),
-        }
+    let args = cli::parse();
+    if args.get_tools {
+        std::process::exit(tools::run_cli(args.force));
     }
-    if get_tools {
-        if !files.is_empty() {
-            console::log(format!("--get-tools takes no files
-
-{USAGE}"));
-            std::process::exit(2);
-        }
-        std::process::exit(tools::run_cli(force));
-    }
-    if force {
-        console::log(format!("--force only works with --get-tools
-
-{USAGE}"));
-        std::process::exit(2);
-    }
-    if files.len() > 2 {
-        console::log(format!("too many files
-
-{USAGE}"));
-        std::process::exit(2);
-    }
+    // After the command-line-only actions (-h, -v, -gt): only the GUI start may release the console.
+    console::init();
     console::log(format!("hdsync {} (Ctrl+C to quit)", app::VERSION));
     let cfg = config::Config::load();
     let mut viewport = egui::ViewportBuilder::default()
@@ -110,21 +54,34 @@ fn main() -> eframe::Result {
     {
         viewport = viewport.with_icon(egui::IconData::default());
     }
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
-    // Vulkan (wgpu's first choice on Windows) leaves the window blank white over
-    // remote desktop tools such as RustDesk; DX12 works. WGPU_BACKEND still overrides.
-    #[cfg(windows)]
-    if std::env::var_os("WGPU_BACKEND").is_none() {
-        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) =
-            &mut options.wgpu_options.wgpu_setup
-        {
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        // Vulkan (wgpu's first choice on Windows) leaves the window blank white over
+        // remote desktop tools such as RustDesk; DX12 works. WGPU_BACKEND and -wb override.
+        if let Some(backends) = args.backends {
+            setup.instance_descriptor.backends = backends;
+        } else if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
             setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+        }
+        if let Some(power) = args.power {
+            setup.power_preference = power;
+        }
+        // The HWND swap chain stretches the last frame while the window is resized,
+        // which makes the UI jitter; a DirectComposition swap chain doesn't.
+        // WGPU_DX12_PRESENTATION_SYSTEM and -wd override.
+        #[cfg(windows)]
+        {
+            if let Some(kind) = args.dx12_present {
+                setup.instance_descriptor.backend_options.dx12.presentation_system = kind;
+            } else if std::env::var_os("WGPU_DX12_PRESENTATION_SYSTEM").is_none() {
+                setup.instance_descriptor.backend_options.dx12.presentation_system =
+                    eframe::wgpu::Dx12SwapchainKind::DxgiFromVisual;
+            }
         }
     }
     eframe::run_native(
         "hdsync",
         options,
-        Box::new(|cc| Ok(Box::new(app::PitchApp::new(cc, files)))),
+        Box::new(|cc| Ok(Box::new(app::PitchApp::new(cc, args.files)))),
     )
 }

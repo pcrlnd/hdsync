@@ -5,16 +5,19 @@
 # Downloads the latest hdsync release from GitHub (and verifies its SHA-256
 # when GitHub lists one), installs it, then runs "hdsync --get-tools" to
 # download ffmpeg, ffprobe and sox. Run it again to update an existing install.
+# While it works it shows "Installing hdsync X..." with cycling dots (only on a
+# real console; redirected output gets the line once). The output of the tools
+# download is only shown when it fails.
 #
 # Installs into %LOCALAPPDATA%\Programs\hdsync, adds that folder to the user
-# PATH (the machine PATH is never touched) and creates a Start menu shortcut.
+# PATH (the machine PATH is never touched) and creates a Start menu and a desktop shortcut.
 # config.toml and the tools already there are never removed.
 #
 # Options. With "irm | iex" use the environment variables (set them first,
 # e.g.  $env:HDSYNC_NO_TOOLS = 1 ); run as a file, use the parameters:
 #   -NoTools      HDSYNC_NO_TOOLS=1       do not download ffmpeg, ffprobe and sox
 #   -NoPath       HDSYNC_NO_PATH=1        do not change the user PATH
-#   -NoShortcut   HDSYNC_NO_SHORTCUT=1    do not create the Start menu shortcut
+#   -NoShortcut   HDSYNC_NO_SHORTCUT=1    do not create the Start menu and desktop shortcuts
 #   -Dir DIR      HDSYNC_INSTALL_DIR=DIR  install into DIR (for testing)
 #
 # Example:  .\hdsync-install.ps1 -NoPath -NoShortcut -Dir C:\temp\hdsync
@@ -102,29 +105,120 @@ function New-HdsyncShortcut([string]$LinkPath, [string]$Target, [string]$WorkDir
 # Used only to load the functions above for testing.
 if (Test-EnvFlag 'HDSYNC_TEST_LIB') { return }
 
-# ---- output: none of the colors with NO_COLOR or redirected output ----------
+# ---- colors: same palette as deew (none with NO_COLOR or redirected output) --
+# bold cyan = hdsync, bold yellow = paths, yellow = warnings, gray = details,
+# white on red = ERROR.
+$script:Esc = [string][char]27
 $script:UseColor = $false
+$script:UseAnsi = $false
 try {
-    if (-not [Environment]::GetEnvironmentVariable('NO_COLOR') -and -not [Console]::IsOutputRedirected) { $script:UseColor = $true }
+    if (-not [Environment]::GetEnvironmentVariable('NO_COLOR') -and -not [Console]::IsOutputRedirected) {
+        $script:UseColor = $true
+        if ($PSVersionTable.PSVersion.Major -ge 6 -or $Host.UI.SupportsVirtualTerminal) { $script:UseAnsi = $true }
+    }
 } catch { }
 
-function Write-Color([string]$Text, [string]$Color, [switch]$NoNewline) {
-    if ($script:UseColor) { Write-Host $Text -ForegroundColor $Color -NoNewline:$NoNewline } else { Write-Host $Text -NoNewline:$NoNewline }
+# Segments are @(text, style) pairs; styles: plain, bold-cyan, bold-yellow,
+# yellow, gray, error.
+function Get-Ansi([string]$Style) {
+    $e = $script:Esc
+    switch ($Style) {
+        'bold-cyan'   { return "$e[1;36m" }
+        'yellow'      { return "$e[33m" }
+        'bold-yellow' { return "$e[1;33m" }
+        'gray'        { return "$e[38;5;240m" }
+        'error'       { return "$e[38;5;231;41m" }
+        default       { return '' }
+    }
 }
 
-function Write-Step([string]$Text) {
-    Write-Color '==>' 'DarkGray' -NoNewline
-    Write-Host " $Text"
+function Write-Segments($Segments, [switch]$NoNewline) {
+    foreach ($seg in $Segments) {
+        $text = [string]$seg[0]
+        $style = [string]$seg[1]
+        if ($text -eq '') { continue }
+        if (-not $script:UseColor -or $style -eq 'plain') {
+            Write-Host $text -NoNewline
+        } elseif ($script:UseAnsi) {
+            Write-Host ((Get-Ansi $style) + $text + $script:Esc + '[0m') -NoNewline
+        } else {
+            switch ($style) {
+                'bold-cyan'   { Write-Host $text -NoNewline -ForegroundColor Cyan }
+                'yellow'      { Write-Host $text -NoNewline -ForegroundColor Yellow }
+                'bold-yellow' { Write-Host $text -NoNewline -ForegroundColor Yellow }
+                'gray'        { Write-Host $text -NoNewline -ForegroundColor DarkGray }
+                'error'       { Write-Host $text -NoNewline -ForegroundColor White -BackgroundColor DarkRed }
+                default       { Write-Host $text -NoNewline }
+            }
+        }
+    }
+    if (-not $NoNewline) { Write-Host '' }
 }
 
 function Write-Warn([string]$Text) {
-    Write-Color 'Warning:' 'Yellow' -NoNewline
-    Write-Host " $Text"
+    Write-Segments @(@('Warning:', 'yellow'), @(" $Text", 'plain'))
 }
 
-function Write-Detail([string]$Label, [string]$Value) {
-    Write-Color "  $Label" 'DarkGray' -NoNewline
-    Write-Color $Value 'Yellow'
+# "Installing hdsync X..." line with cycling dots. Animated only on a console
+# (rewritten with a carriage return); otherwise printed once.
+$script:SpinOpen = $false
+$script:SpinTag = ''
+$script:SpinN = 3
+$script:SpinWatch = $null
+
+function Write-Spin([int]$N) {
+    $dots = ('.' * $N).PadRight(3)
+    Write-Segments @(@("`r", 'plain'), @('Installing ', 'plain'), @($script:SpinTag, 'bold-cyan'), @($dots, 'plain')) -NoNewline
+}
+
+function Start-Spin([string]$Tag) {
+    $script:SpinTag = $Tag
+    if ($script:UseColor) {
+        $script:SpinOpen = $true
+        $script:SpinN = 1
+        $script:SpinWatch = [Diagnostics.Stopwatch]::StartNew()
+        Write-Spin 1
+    } else {
+        Write-Segments @(@('Installing ', 'plain'), @($Tag, 'bold-cyan'), @('...', 'plain'))
+    }
+}
+
+# advance the dots when enough time has passed
+function Step-Spin {
+    if (-not $script:SpinOpen) { return }
+    if ($script:SpinWatch.ElapsedMilliseconds -lt 330) { return }
+    $script:SpinWatch.Restart()
+    $script:SpinN = ($script:SpinN % 3) + 1
+    Write-Spin $script:SpinN
+}
+
+function Stop-Spin {
+    if (-not $script:SpinOpen) { return }
+    Write-Spin 3
+    Write-Host ''
+    $script:SpinOpen = $false
+}
+
+# Downloads $Url to $File without blocking the dots.
+function Get-FileWithSpin([string]$Url, [string]$File) {
+    Add-Type -AssemblyName System.Net.Http
+    $client = New-Object System.Net.Http.HttpClient
+    try {
+        $client.Timeout = [TimeSpan]::FromMinutes(30)
+        [void]$client.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', 'hdsync-installer')
+        $task = $client.GetByteArrayAsync($Url)
+        try {
+            while (-not $task.Wait(100)) { Step-Spin }
+            $bytes = $task.Result
+        } catch {
+            $ex = $_.Exception
+            while ($ex.InnerException -and ($ex -is [AggregateException] -or $ex -is [System.Management.Automation.MethodInvocationException])) { $ex = $ex.InnerException }
+            throw "Download failed: $Url ($($ex.Message))"
+        }
+        [IO.File]::WriteAllBytes($File, $bytes)
+    } finally {
+        $client.Dispose()
+    }
 }
 
 function Invoke-Install {
@@ -143,8 +237,10 @@ function Invoke-Install {
 
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'hdsync needs a 64-bit Windows.' }
 
+    # warnings are collected and printed after the spinner stops
+    $warnings = @()
+
     # ---- release ------------------------------------------------------------
-    Write-Step 'Looking up the latest release'
     $tag = ''
     $want = ''
     try {
@@ -153,39 +249,26 @@ function Invoke-Install {
         $a = @($release.assets | Where-Object { $_.name -eq $Asset })[0]
         if ($a -and ([string]$a.digest) -match '^sha256:([0-9a-fA-F]{64})$') { $want = $Matches[1] }
     } catch {
-        Write-Warn "Could not read the release info from GitHub ($($_.Exception.Message))."
+        $warnings += "Could not read the release info from GitHub ($($_.Exception.Message))."
     }
-    if ($tag) {
-        Write-Color 'Installing ' 'Gray' -NoNewline
-        Write-Color "hdsync $tag" 'Cyan'
-    } else {
-        Write-Host 'Installing the latest hdsync'
-    }
+    if ($tag) { Start-Spin "hdsync $tag" } else { Start-Spin 'hdsync' }
 
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('hdsync-install-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
     $dest = Join-Path $installDir $Asset
     try {
         # download and verify first, install afterwards
-        Write-Color '==>' 'DarkGray' -NoNewline
-        Write-Host ' Downloading ' -NoNewline
-        Write-Color $Asset 'Yellow' -NoNewline
         $file = Join-Path $tmp $Asset
-        try {
-            Invoke-WebRequest -Uri $Download -OutFile $file -UseBasicParsing -Headers @{ 'User-Agent' = 'hdsync-installer' }
-        } catch { Write-Host ''; throw }
+        Get-FileWithSpin $Download $file
+        Step-Spin
         if ($want) {
             $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
-            if ($got -ine $want) { Write-Host ''; throw "SHA-256 mismatch for $Asset (expected $want, got $got); nothing was installed." }
-            Write-Host ' (' -NoNewline
-            Write-Color 'SHA-256 verified' 'Green' -NoNewline
-            Write-Host ')'
+            if ($got -ine $want) { throw "SHA-256 mismatch for $Asset (expected $want, got $got); nothing was installed." }
         } else {
-            Write-Host ''
-            Write-Warn 'No SHA-256 to verify the download with (relying on HTTPS only).'
+            $warnings += 'No SHA-256 to verify the download with (relying on HTTPS only).'
         }
+        Step-Spin
 
-        Write-Step "Installing into $installDir"
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
         $part = $dest + '.new'
         try {
@@ -213,62 +296,92 @@ function Invoke-Install {
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
+    Step-Spin
 
     # ---- PATH ---------------------------------------------------------------
-    $pathNote = ''
+    $pathSegs = @()
     if ($skipPath) {
-        $pathNote = 'PATH left unchanged.'
+        $pathSegs = @(, @('PATH left unchanged.', 'plain'))
     } else {
         if (Add-DirToRegistryPath 'HKCU:\Environment' $installDir) {
             Send-EnvironmentChange
-            $pathNote = "Added $installDir to the user PATH. Open a new terminal to use it."
+            $pathSegs = @(@('Added ', 'plain'), @($installDir, 'bold-yellow'), @(' to the user PATH. Open a new terminal to use it.', 'plain'))
         } else {
-            $pathNote = "$installDir is already on the user PATH."
+            $pathSegs = @(@($installDir, 'bold-yellow'), @(' is already on the user PATH.', 'plain'))
         }
         $newSession = Get-PathWithDir $env:Path $installDir
         if ($null -ne $newSession) { $env:Path = $newSession }
     }
+    Step-Spin
 
-    # ---- Start menu shortcut ------------------------------------------------
-    $shortcutNote = ''
+    # ---- Start menu and desktop shortcuts (failures are ignored) -------------
     if (-not $skipShortcut) {
         try {
-            $programs = Join-Path ([Environment]::GetFolderPath('Programs')) 'hdsync.lnk'
-            New-HdsyncShortcut $programs $dest $installDir
-            $shortcutNote = $programs
-        } catch {
-            Write-Warn "Could not create the Start menu shortcut: $($_.Exception.Message)"
-        }
-    }
-
-    # ---- tools --------------------------------------------------------------
-    $toolsOk = $true
-    if (-not $skipTools) {
-        Write-Step 'Downloading ffmpeg, ffprobe and sox (hdsync --get-tools)'
+            $programs = [Environment]::GetFolderPath('Programs')
+            if ($programs) {
+                if (-not (Test-Path -LiteralPath $programs)) { New-Item -ItemType Directory -Path $programs -Force | Out-Null }
+                New-HdsyncShortcut (Join-Path $programs 'hdsync.lnk') $dest $installDir
+            }
+        } catch { }
         try {
-            & $dest --get-tools
-            if ($LASTEXITCODE -ne 0) { $toolsOk = $false }
-        } catch { $toolsOk = $false }
-        if (-not $toolsOk) { Write-Warn 'Some tools could not be downloaded; run "hdsync --get-tools" again later (or use Download tools in the app).' }
+            $desktopDir = [Environment]::GetFolderPath('Desktop')
+            if ($desktopDir -and (Test-Path -LiteralPath $desktopDir)) {
+                New-HdsyncShortcut (Join-Path $desktopDir 'hdsync.lnk') $dest $installDir
+            }
+        } catch { }
+    }
+    Step-Spin
+
+    # ---- tools (output is only shown when it fails) --------------------------
+    $toolsFailed = $false
+    $toolsLines = @()
+    if (-not $skipTools) {
+        $outFile = [IO.Path]::GetTempFileName()
+        $errFile = [IO.Path]::GetTempFileName()
+        try {
+            $p = Start-Process -FilePath $dest -ArgumentList '--get-tools' -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            $null = $p.Handle   # keeps the exit code readable in Windows PowerShell 5.1
+            while (-not $p.HasExited) { Step-Spin; Start-Sleep -Milliseconds 100 }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { $toolsFailed = $true }
+        } catch {
+            $toolsFailed = $true
+            $toolsLines += $_.Exception.Message
+        }
+        if ($toolsFailed) {
+            foreach ($f in @($outFile, $errFile)) {
+                try {
+                    foreach ($line in @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)) {
+                        $t = ([string]$line).TrimEnd()
+                        if ($t -ne '') { $toolsLines += $t }
+                    }
+                } catch { }
+            }
+        }
+        Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    }
+    Stop-Spin
+
+    # ---- warnings -----------------------------------------------------------
+    foreach ($w in $warnings) { Write-Warn $w }
+    if ($toolsFailed) {
+        Write-Warn 'some tools could not be downloaded; run hdsync --get-tools again later (or use Decoding > Tools setup in the app).'
+        foreach ($l in $toolsLines) { Write-Segments @(, @("    $l", 'gray')) }
     }
 
     # ---- summary ------------------------------------------------------------
+    Write-Segments @(@('  Installed: ', 'plain'), @($dest, 'bold-yellow'))
+    Write-Segments (@(, @('  PATH:      ', 'plain')) + $pathSegs)
     Write-Host ''
-    if ($tag) { Write-Color "hdsync $tag installed." 'Green' } else { Write-Color 'hdsync installed.' 'Green' }
-    Write-Detail 'Installed: ' $dest
-    Write-Detail 'PATH:      ' $pathNote
-    if ($shortcutNote) { Write-Detail 'Shortcut:  ' $shortcutNote }
-    Write-Host ''
-    Write-Host 'Start it from the Start menu, or from a terminal: hdsync [original] [second track]'
-    Write-Host 'Update: run the install command again. Tools: hdsync --get-tools'
+    Write-Host 'Start it from the Start menu or the desktop, or from a terminal: hdsync [original] [second track]'
 }
 
 $isFile = [bool]$PSCommandPath
 try {
     Invoke-Install
 } catch {
-    Write-Color 'ERROR:' 'Red' -NoNewline
-    Write-Host " $($_.Exception.Message)"
+    if ($script:SpinOpen) { Write-Host ''; $script:SpinOpen = $false }
+    Write-Segments @(@('ERROR:', 'error'), @(" $($_.Exception.Message)", 'plain'))
     # never "exit" under iex: it would close the user's terminal
     if ($isFile) { exit 1 }
 }

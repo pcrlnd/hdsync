@@ -2,8 +2,8 @@
 #![allow(dead_code)] // not every Lucide glyph is used yet
 
 use eframe::egui::{Color32, FontData, FontDefinitions, FontFamily, RichText};
-use crate::config::FontChoice;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::config::{FontChoice, IconStyle};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 pub const VOLUME_2: &str = "\u{e1ab}";
@@ -81,23 +81,51 @@ pub const SLATE: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
 pub const TRACK1: Color32 = Color32::from_rgb(0xFF, 0x3B, 0x3B);
 pub const TRACK2: Color32 = Color32::from_rgb(0x2E, 0xE6, 0x2E);
 
-static ICON_COLORS: AtomicBool = AtomicBool::new(true);
+static ICON_STYLE: AtomicU8 = AtomicU8::new(0);
 
-pub fn set_icon_colors(on: bool) {
-    ICON_COLORS.store(on, Ordering::Relaxed);
+pub fn set_icon_style(style: IconStyle) {
+    let v = match style {
+        IconStyle::Colored => 0,
+        IconStyle::Monochrome => 1,
+        IconStyle::None => 2,
+    };
+    ICON_STYLE.store(v, Ordering::Relaxed);
+}
+
+fn colored() -> bool {
+    ICON_STYLE.load(Ordering::Relaxed) == 0
+}
+
+/// False with "No icons": decorative glyphs in front of text are left out.
+pub fn icons_shown() -> bool {
+    ICON_STYLE.load(Ordering::Relaxed) != 2
+}
+
+/// `"{glyph}  {text}"` when icons are shown, else just `text`.
+pub fn prefixed(glyph: &str, text: &str) -> String {
+    if icons_shown() { format!("{glyph}  {text}") } else { text.to_owned() }
 }
 
 /// `color` when icon colours are on, otherwise `text_color`.
 pub fn icon_color(color: Color32, text_color: Color32) -> Color32 {
-    if ICON_COLORS.load(Ordering::Relaxed) { color } else { text_color }
+    if colored() { color } else { text_color }
 }
 
 pub fn icon(glyph: &str, color: Color32) -> RichText {
-    if ICON_COLORS.load(Ordering::Relaxed) {
+    if colored() {
         RichText::new(glyph).color(color)
     } else {
         RichText::new(glyph)
     }
+}
+
+/// Makes the Small text style 0.9 x the Body size, in the dark and the light style.
+pub fn apply_small_text(ctx: &eframe::egui::Context) {
+    use eframe::egui::{FontId, TextStyle};
+    ctx.all_styles_mut(|style| {
+        let body = style.text_styles.get(&TextStyle::Body).map_or(14.0, |f| f.size);
+        style.text_styles.insert(TextStyle::Small, FontId::new(body * 0.9, FontFamily::Proportional));
+    });
 }
 
 /// Registers the Lucide font as a fallback for the proportional and monospace
@@ -155,6 +183,7 @@ pub fn install_fonts(ctx: &eframe::egui::Context, choice: FontChoice) -> Option<
             .push("lucide".to_owned());
     }
     ctx.set_fonts(fonts);
+    apply_small_text(ctx);
     problem
 }
 

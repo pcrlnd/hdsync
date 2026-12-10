@@ -17,7 +17,7 @@ impl PitchApp {
         if let Some(picker) = &mut self.picker {
             let mut open = true;
             let mut chosen = None;
-            egui::Window::new(title(ctx, format!("{}  Choose an audio stream", icons::AUDIO_WAVEFORM)))
+            egui::Window::new(title(ctx, icons::prefixed(icons::AUDIO_WAVEFORM, "Choose an audio stream")))
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(false)
@@ -79,7 +79,7 @@ impl PitchApp {
             let bar = style.spacing.scroll.bar_width + style.spacing.scroll.bar_inner_margin + style.spacing.scroll.bar_outer_margin;
             let want_w = (key_w + what_w + 18.0 + margin.x + bar + 8.0).ceil();
             let want_h = (content_h + margin.y + title_h + bar + 8.0).ceil().min((ctx.content_rect().height() * 0.85).floor());
-            egui::Window::new(title(ctx, format!("{}  Keyboard shortcuts", icons::KEYBOARD)))
+            egui::Window::new(title(ctx, icons::prefixed(icons::KEYBOARD, "Keyboard shortcuts")))
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(true)
@@ -143,7 +143,7 @@ impl PitchApp {
             let mut open = true;
             let mut retry = false;
             let changelog = &self.changelog;
-            egui::Window::new(title(ctx, format!("{}  Changelog", icons::SCROLL_TEXT)))
+            egui::Window::new(title(ctx, icons::prefixed(icons::SCROLL_TEXT, "Changelog")))
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(true)
@@ -184,7 +184,7 @@ impl PitchApp {
                 ChangelogState::Loaded(t) => changelog_since_current(t),
                 _ => String::new(),
             };
-            egui::Window::new(title(ctx, format!("{}  Update available", icons::SCROLL_TEXT)))
+            egui::Window::new(title(ctx, icons::prefixed(icons::SCROLL_TEXT, "Update available")))
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(true)

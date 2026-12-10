@@ -100,6 +100,26 @@ impl StretchMode {
     }
 }
 
+/// How the menu and button icons are drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IconStyle {
+    Colored,
+    Monochrome,
+    None,
+}
+
+/// Music note marks at the right edge of the spectrogram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteMarks {
+    Off,
+    /// Concert pitch, A4 = 440 Hz.
+    A440,
+    /// A4 = 432 Hz.
+    A432,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Envelope {
@@ -174,6 +194,18 @@ impl TryFrom<String> for Rgb {
         let v = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| err());
         Ok(Rgb([v(0)?, v(2)?, v(4)?]))
     }
+}
+
+/// How ffmpeg, ffprobe and sox are found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolsMode {
+    /// The tools folder, next to hdsync, PATH, Homebrew.
+    Auto,
+    /// Only `ffmpeg_path` and `sox_path`.
+    Manual,
+    /// Only the tools folder, where Tools setup downloads them.
+    Downloaded,
 }
 
 /// Unit of the movement key steps.
@@ -279,13 +311,15 @@ pub struct Config {
     pub custom_second: Rgb,
     pub log_frequency: bool,
     pub max_frequency: u32,
+    /// Note names with ticks at the right of the spectrogram: `off`, `a440` or `a432` (A4 tuning).
+    pub note_marks: NoteMarks,
     /// Vertical zoom step, 0..=10; the visible span is 2^(-freq_zoom/2) of the axis.
     pub freq_zoom: i32,
     /// Position of the visible frequency window as a fraction of the scrollable range, 0..=1 (0 = low end).
     pub freq_scroll: f64,
     pub fft_window_ms: f32,
-    /// Draw the menu and button icons in colour (false: in the text colour).
-    pub icon_colors: bool,
+    /// Menu and button icons: `colored`, `monochrome` (text colour) or `none` (no decorative icons).
+    pub icons: IconStyle,
     /// Draw the position line at the centre of the comparison area.
     pub show_position_line: bool,
     /// Fraction of the picture height used by the level meter (0.05 to 0.6).
@@ -319,8 +353,14 @@ pub struct Config {
     pub play_seconds: f64,
     /// What P, O, L and the play button play.
     pub play_mode: PlayMode,
-    /// Path to ffmpeg. Empty: look next to the program, then in PATH.
+    /// How ffmpeg, ffprobe and sox are found: `auto` (the tools folder, next to hdsync, PATH,
+    /// Homebrew), `manual` (`ffmpeg_path` and `sox_path`), `downloaded` (only the tools folder
+    /// where Tools setup downloads them).
+    pub tools_mode: ToolsMode,
+    /// Manual mode: the folder of ffmpeg and ffprobe, or ffmpeg's file. Remembered in the other modes.
     pub ffmpeg_path: String,
+    /// Manual mode: sox's file or its folder. Empty: sox is searched automatically.
+    pub sox_path: String,
     pub last_dir: String,
     pub window_width: f32,
     pub window_height: f32,
@@ -350,10 +390,11 @@ impl Default for Config {
             custom_second: Rgb([0, 255, 0]),
             log_frequency: false,
             max_frequency: 8000,
+            note_marks: NoteMarks::A440,
             freq_zoom: 0,
             freq_scroll: 0.0,
             fft_window_ms: 43.0,
-            icon_colors: true,
+            icons: IconStyle::Colored,
             show_position_line: true,
             meter_fraction: 0.15,
             low_frequencies_at_top: false,
@@ -370,7 +411,9 @@ impl Default for Config {
             gap_last: None,
             play_seconds: crate::playback::DEFAULT_SECONDS,
             play_mode: PlayMode::Split,
+            tools_mode: ToolsMode::Auto,
             ffmpeg_path: String::new(),
+            sox_path: String::new(),
             last_dir: String::new(),
             window_width: 1400.0,
             window_height: 820.0,
@@ -391,6 +434,17 @@ impl Config {
         match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str::<Self>(&text)
                 .map(|mut c| {
+                    // Configs of older versions have no `tools_mode`: a set ffmpeg_path meant manual.
+                    let has_mode = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("tools_mode"));
+                    if !has_mode && !c.ffmpeg_path.trim().is_empty() {
+                        c.tools_mode = ToolsMode::Manual;
+                    }
+                    // Configs of older versions have `icon_colors` instead of `icons`: false meant monochrome.
+                    if let Ok(t) = text.parse::<toml::Table>() {
+                        if !t.contains_key("icons") && t.get("icon_colors").and_then(|v| v.as_bool()) == Some(false) {
+                            c.icons = IconStyle::Monochrome;
+                        }
+                    }
                     if ![16_000, 32_000, 48_000].contains(&c.upfront_rate) {
                         c.upfront_rate = 16_000;
                     }

@@ -1,5 +1,6 @@
 //! Finding and running ffmpeg / ffprobe.
 
+use crate::config::ToolsMode;
 use crate::tools;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -30,23 +31,13 @@ fn works_with(path: &Path, arg: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Looks for ffmpeg (and ffprobe next to it) in the configured path, the tools folder (where
-/// "Download tools" saves them), the folder of the program, in PATH, then in the usual Homebrew
-/// folders (macOS apps don't get the shell's PATH).
-pub fn locate(configured: &str) -> Option<Tools> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if !configured.trim().is_empty() {
-        let p = PathBuf::from(configured.trim());
-        candidates.push(if p.is_dir() { p.join(exe_name("ffmpeg")) } else { p });
-    }
-    // The tools folder, then the folder of the program.
-    for dir in tools::search_dirs("") {
-        candidates.push(dir.join(exe_name("ffmpeg")));
-    }
-    candidates.push(PathBuf::from(exe_name("ffmpeg")));
-    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        candidates.push(Path::new(dir).join("ffmpeg"));
-    }
+/// Whether `path` is a sox that runs (`--version`).
+pub fn sox_works(path: &Path) -> bool {
+    works_with(path, "--version")
+}
+
+/// The first ffmpeg of `candidates` that runs together with an ffprobe next to it.
+fn first_working(candidates: Vec<PathBuf>) -> Option<(PathBuf, PathBuf)> {
     for ffmpeg in candidates {
         if !works(&ffmpeg) {
             continue;
@@ -56,15 +47,63 @@ pub fn locate(configured: &str) -> Option<Tools> {
             None => PathBuf::from(exe_name("ffprobe")),
         };
         if works(&ffprobe) {
-            let sox = locate_sox(configured, ffmpeg.parent());
-            return Some(Tools { ffmpeg, ffprobe, sox });
+            return Some((ffmpeg, ffprobe));
         }
     }
     None
 }
 
-/// Looks for sox the same way: the configured folder, the tools folder, the folder of the
-/// program, next to ffmpeg, then PATH and the Homebrew folders.
+/// Looks for ffmpeg (and ffprobe next to it, and sox) as the mode says:
+/// - `Auto`: the tools folder (where Tools setup saves them), the folder of the program, PATH,
+///   then the usual Homebrew folders (macOS apps don't get the shell's PATH).
+/// - `Manual`: ffmpeg only at `ffmpeg_path` (a folder or ffmpeg's file; empty: nothing is found).
+///   sox at `sox_path` (a folder or sox's file) or, if that is empty, searched as in `Auto`
+///   (also next to ffmpeg).
+/// - `Downloaded`: ffmpeg, ffprobe and sox only in the tools folder.
+pub fn locate(mode: ToolsMode, ffmpeg_path: &str, sox_path: &str) -> Option<Tools> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    match mode {
+        ToolsMode::Manual => {
+            let configured = ffmpeg_path.trim();
+            if configured.is_empty() {
+                return None;
+            }
+            let p = PathBuf::from(configured);
+            candidates.push(if p.is_dir() { p.join(exe_name("ffmpeg")) } else { p });
+        }
+        ToolsMode::Downloaded => {
+            candidates.extend(tools::tools_dir().map(|d| d.join(exe_name("ffmpeg"))));
+        }
+        ToolsMode::Auto => {
+            // The tools folder, then the folder of the program.
+            for dir in tools::search_dirs("") {
+                candidates.push(dir.join(exe_name("ffmpeg")));
+            }
+            candidates.push(PathBuf::from(exe_name("ffmpeg")));
+            for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+                candidates.push(Path::new(dir).join("ffmpeg"));
+            }
+        }
+    }
+    let (ffmpeg, ffprobe) = first_working(candidates)?;
+    let sox = match mode {
+        ToolsMode::Auto => locate_sox("", ffmpeg.parent()),
+        ToolsMode::Downloaded => tools::tools_dir().map(|d| d.join(exe_name("sox"))).filter(|p| sox_works(p)),
+        ToolsMode::Manual => {
+            let configured = sox_path.trim();
+            if configured.is_empty() {
+                locate_sox("", ffmpeg.parent())
+            } else {
+                let p = PathBuf::from(configured);
+                Some(if p.is_dir() { p.join(exe_name("sox")) } else { p }).filter(|p| sox_works(p))
+            }
+        }
+    };
+    Some(Tools { ffmpeg, ffprobe, sox })
+}
+
+/// Looks for sox: the configured folder, the tools folder, the folder of the program, next to
+/// ffmpeg, then PATH and the Homebrew folders.
 fn locate_sox(configured: &str, ffmpeg_dir: Option<&Path>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = tools::search_dirs(configured).into_iter().map(|d| d.join(exe_name("sox"))).collect();
     if let Some(dir) = ffmpeg_dir.filter(|d| !d.as_os_str().is_empty()) {
@@ -74,7 +113,7 @@ fn locate_sox(configured: &str, ffmpeg_dir: Option<&Path>) -> Option<PathBuf> {
     for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
         candidates.push(Path::new(dir).join("sox"));
     }
-    candidates.into_iter().find(|p| works_with(p, "--version"))
+    candidates.into_iter().find(|p| sox_works(p))
 }
 
 /// A command that never opens a console window on Windows.

@@ -14,7 +14,7 @@ pub fn load_tracks() -> Option<Tracks> {
         println!("skipped: set HDSYNC_TEST_A and HDSYNC_TEST_B");
         return None;
     };
-    let tools = ffmpeg::locate("").expect("ffmpeg not found");
+    let tools = ffmpeg::locate(crate::config::ToolsMode::Auto, "", "").expect("ffmpeg not found");
     let ctx = egui::Context::default();
     let sources: Vec<_> = [a, b]
         .iter()

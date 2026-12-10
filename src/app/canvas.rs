@@ -2,7 +2,7 @@
 
 use super::{PitchApp, RenderKey};
 use super::menus::{rich, rich_after};
-use crate::config::{DecodeMode, Envelope, PlayMode, StepUnit};
+use crate::config::{DecodeMode, Envelope, NoteMarks, PlayMode, StepUnit};
 use crate::playback::{Filter, Which};
 use crate::icons;
 use crate::render::{self, Request, View};
@@ -117,7 +117,14 @@ impl PitchApp {
         let ruler = 22.0;
         let min_pane = 80.0_f32;
         let min_rows = (min_pane * ppp).round() as usize;
-        let (bar_h, bar_gap, bar_pad, margin) = (12.0, 4.0, 3.0, 12.0);
+        let (bar_h, bar_gap, bar_pad, base_margin) = (12.0, 4.0, 3.0, 12.0_f32);
+        // With note marks on, the right margin also holds the labels, right of the frequency scrollbar.
+        let margin = if self.cfg.note_marks == NoteMarks::Off {
+            base_margin
+        } else {
+            let w = painter.layout_no_wrap("C#10".to_owned(), FontId::proportional(11.0), Color32::WHITE).size().x;
+            base_margin + w.ceil() + 4.0
+        };
         let row_h = ui.spacing().interact_size.y;
         let controls_gap = ui.spacing().item_spacing.x * 2.0 + 6.0;
         let controls_avail = (full.right() - margin) - (full.left() + gutter);
@@ -250,7 +257,17 @@ impl PitchApp {
         let tint = |a: u8| if light { Color32::from_black_alpha(a) } else { Color32::from_white_alpha(a) };
         if let Some(tex) = &self.texture {
             let size = tex.resolution_vec2() / ppp;
-            painter.image(tex.id(), Rect::from_min_size(area.min, size), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            // Draw the picture where its own view belongs, so it moves with the lines while a new one is rendered.
+            let mut left = 0.0;
+            let mut width = size.x;
+            if let Some((sv, scols)) = &self.shown_view {
+                let ratio = sv.step / view.step;
+                let left_px = (sv.pos - view.pos) / view.step + (cols / 2) as f64 - (*scols / 2) as f64 * ratio;
+                left = (left_px.round() / ppp as f64) as f32;
+                width = (*scols as f64 * ratio / ppp as f64) as f32;
+            }
+            let img = Rect::from_min_size(Pos2::new(area.left() + left, area.top()), Vec2::new(width, size.y));
+            painter.with_clip_rect(area).image(tex.id(), img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
 
         let text_color = visuals.text_color();
@@ -266,6 +283,15 @@ impl PitchApp {
 
         // Frequency grid.
         Self::paint_freq_axis(&painter, &view, area, full, spec_rect, &tint, &small, weak);
+
+        // Note marks right of the frequency scrollbar.
+        if let Some(a) = match self.cfg.note_marks {
+            NoteMarks::Off => None,
+            NoteMarks::A440 => Some(440.0),
+            NoteMarks::A432 => Some(432.0),
+        } {
+            Self::paint_note_marks(&painter, &view, area, spec_rect, sb_rect, a, &tint, &small, weak, text_color);
+        }
 
         // Frequency scrollbar.
         self.paint_freq_scrollbar(&painter, &visuals, light, sb_rect, &sb_resp);
@@ -295,7 +321,7 @@ impl PitchApp {
                 painter.line_segment([Pos2::new(p.x, area.top()), Pos2::new(p.x, area.bottom())], Stroke::new(1.0, c));
                 let col = (p.x - area.left()) as f64 * ppp as f64;
                 let t = view.pos + (col - (cols / 2) as f64) * view.step;
-                let galley = painter.layout_no_wrap(format!("{}  {}", icons::SCISSORS, format_time(t, true)), small.clone(), c);
+                let galley = painter.layout_no_wrap(icons::prefixed(icons::SCISSORS, &format_time(t, true)), small.clone(), c);
                 let x = if p.x + 8.0 + galley.size().x + 6.0 > area.right() { p.x - 8.0 - galley.size().x - 6.0 } else { p.x + 8.0 };
                 let r = Rect::from_min_size(Pos2::new(x, p.y - galley.size().y - 8.0), galley.size() + Vec2::new(6.0, 2.0));
                 paint_label_box(&painter, r, light);
@@ -503,6 +529,7 @@ impl PitchApp {
         if let Some(out) = self.renderer.poll() {
             if out.generation >= self.shown_generation {
                 self.shown_generation = out.generation;
+                self.shown_view = Some((out.view, out.cols));
                 if out.generation == self.generation {
                     self.last_complete = out.complete;
                 }
@@ -591,6 +618,44 @@ impl PitchApp {
             painter.text(Pos2::new(full.left() + 4.0, spec_rect.bottom() - 2.0), Align2::LEFT_BOTTOM, "Hz", small.clone(), weak);
         } else {
             painter.text(Pos2::new(full.left() + 4.0, spec_rect.top() + 2.0), Align2::LEFT_TOP, "Hz", small.clone(), weak);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_note_marks(painter: &egui::Painter, view: &View, area: Rect, spec_rect: Rect, sb_rect: Rect, a: f64, tint: &dyn Fn(u8) -> Color32, small: &FontId, weak: Color32, text_color: Color32) {
+        const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+        let spec_h = spec_rect.height() as f64;
+        let (fa, fb) = (view.freq_at(0.0), view.freq_at(1.0));
+        let (vis_lo, vis_hi) = (fa.min(fb).max(16.0), fa.max(fb));
+        let freq = |n: i32| a * 2f64.powf((n - 69) as f64 / 12.0);
+        // Notes in the visible range, as (midi number, y).
+        let notes: Vec<(i32, f32)> = (0..=140)
+            .filter(|n| {
+                let f = freq(*n);
+                f >= 16.0 && f < view.fmax && f >= vis_lo && f <= vis_hi
+            })
+            .map(|n| (n, spec_rect.top() + (view.freq_to_v(freq(n)) * spec_h) as f32))
+            .collect();
+        let label_h = painter.layout_no_wrap("C4".to_owned(), small.clone(), Color32::WHITE).size().y;
+        let need = label_h + 2.0;
+        let levels: [&dyn Fn(i32) -> bool; 4] = [
+            &|_| true,
+            &|n| !NAMES[n.rem_euclid(12) as usize].contains('#'),
+            &|n| n.rem_euclid(12) == 0,
+            &|n| n.rem_euclid(12) == 0 && (n / 12) % 2 == 1,
+        ];
+        let fits = |pred: &dyn Fn(i32) -> bool| {
+            let mut ys: Vec<f32> = notes.iter().filter(|(n, _)| pred(*n)).map(|(_, y)| *y).collect();
+            ys.sort_by(|p, q| p.total_cmp(q));
+            ys.windows(2).all(|w| w[1] - w[0] >= need)
+        };
+        let level = levels.iter().find(|p| fits(**p)).unwrap_or(&levels[3]);
+        for (n, y) in notes.iter().filter(|(n, _)| level(*n)) {
+            let is_c = n.rem_euclid(12) == 0;
+            let len = if is_c { 8.0 } else { 5.0 };
+            painter.line_segment([Pos2::new(area.right() - len, *y), Pos2::new(area.right(), *y)], Stroke::new(1.0, tint(150)));
+            let name = format!("{}{}", NAMES[n.rem_euclid(12) as usize], n / 12 - 1);
+            painter.text(Pos2::new(sb_rect.right() + 4.0, *y), Align2::LEFT_CENTER, name, small.clone(), if is_c { text_color } else { weak });
         }
     }
 
@@ -820,10 +885,10 @@ impl PitchApp {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
             if let Some(err) = track.progress.as_ref().and_then(|p| p.error()).filter(|e| e != "cancelled") {
-                painter.text(bg.right_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, format!("{}  {err}", icons::TRIANGLE_ALERT), small.clone(), icons::ORANGE);
+                painter.text(bg.right_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, icons::prefixed(icons::TRIANGLE_ALERT, &err.to_string()), small.clone(), icons::ORANGE);
             }
             if let Some(err) = track.on_demand.as_ref().and_then(|s| s.error()) {
-                painter.text(bg.right_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, format!("{}  {err}", icons::TRIANGLE_ALERT), small.clone(), icons::ORANGE);
+                painter.text(bg.right_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, icons::prefixed(icons::TRIANGLE_ALERT, &err.to_string()), small.clone(), icons::ORANGE);
             }
             y += h + 6.0;
         }
@@ -831,7 +896,7 @@ impl PitchApp {
             if let Some(since) = self.incomplete_since {
                 let shown_after = Duration::from_millis(250);
                 if since.elapsed() >= shown_after {
-                    let galley = painter.layout_no_wrap(format!("{}  decoding (on demand)", icons::LOADER), small.clone(), label_text);
+                    let galley = painter.layout_no_wrap(icons::prefixed(icons::LOADER, "decoding (on demand)"), small.clone(), label_text);
                     let size = galley.size() + Vec2::new(16.0, 8.0);
                     let bg = Rect::from_min_size(Pos2::new(spec_rect.left() + 8.0, spec_rect.bottom() - 8.0 - size.y), size);
                     paint_label_box(&painter, bg, light);

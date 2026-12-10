@@ -1,3 +1,21 @@
+# hdsync 0.10.0 - 2026.12.10.:
+- Windows: the window contents no longer jitter while the window is resized; DX12 now shows its frames through DirectComposition (`WGPU_DX12_PRESENTATION_SYSTEM=hwnd` switches back to the older swap chain)
+- command line: the graphics settings as options, overriding the environment variables: `-wb`/`--wgpu-backend` (`WGPU_BACKEND`), `-wp`/`--wgpu-power` (`WGPU_POWER_PREF`) and on Windows `-wd`/`--wgpu-dx12-present` (`WGPU_DX12_PRESENTATION_SYSTEM`)
+- command line: `-h`/`--help` is colored like deew's (no colors when the output is not a terminal or `NO_COLOR` is set); wrong options print the usage and `hdsync: error: …`
+- command line: the version is shown with `-v` (was `-V`) or `--version`
+- Download tools: ffmpeg and ffprobe download again on Windows and Linux ("no stable win64 GPL build in the latest BtbN/FFmpeg-Builds release"): the builds are taken from the release tagged `latest` of FFmpeg-Builds/FFmpeg-Builds (the repository's new name), since GitHub's latest release is now a dated autobuild with differently named files
+- Windows: `hdsync.exe` started from a WSL terminal prints its output there (help, version, tool downloads and the log while the window is open); before, nothing was shown because the console was released at startup
+- Decoding -> "Tools setup…" (also in Help, the welcome box and the message bar) replaces "Download tools…", "ffmpeg folder…" and "Find ffmpeg automatically": one window to find ffmpeg, ffprobe and sox automatically, set them up manually (ffmpeg/ffprobe folder and sox file) or download them next to hdsync and use only those; it also shows which tools are in use (`tools_mode` = `auto`, `manual` or `downloaded` and the new `sox_path` in `config.toml`; an earlier `ffmpeg_path` keeps working as manual)
+- Tools setup: the window can be moved, and the versions and paths in the downloads table no longer wrap into a narrow column
+- Decoding: "Clear cache folder" is at the bottom of the menu
+- menus stay open when an option is changed (decoding mode, theme, scaling, frequency axis and the others); actions still close them
+- View -> "Icons" replaces "Icon colors": Icons with colors, Monochrome icons or No icons (`icons` = `colored`, `monochrome` or `none` in `config.toml`; `icon_colors = false` becomes monochrome)
+- small text (paths, hints, notes in menus and windows) is only slightly smaller than normal text
+- music note marks at the right side of the spectrogram, labelled as densely as they fit; View -> "Note marks": A = 440 Hz (default), A = 432 Hz or Off (`note_marks` in `config.toml`)
+- scrolling and zooming: the spectrogram moves together with the time ruler, grid and lines instead of lagging behind until the new picture is ready
+- Windows install script: also creates a desktop shortcut (`-NoShortcut` / `HDSYNC_NO_SHORTCUT=1` skips both shortcuts)
+- Windows install script: shorter output like deew's installer: one "Installing hdsync X..." line with cycling dots while it downloads, installs and fetches the tools, then where it was installed and the PATH change (the tools download output is only shown when it fails)
+
 # hdsync 0.9.0 - 2026.12.10.:
 - renamed to hdsync (repository: https://github.com/pcrlnd/hdsync); the self-update from pitchcompare 0.8.0 still works, and the cache with the per-file playback volumes is moved over on the first start
 - project files are now `.hdsync` files; `.pitchcompare` files made by 0.8.0 still open

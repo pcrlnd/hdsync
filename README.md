@@ -22,7 +22,7 @@ curl -fsSL https://pcro.land/hdsync-install | sh
 
 The scripts download the latest release from GitHub (checking its SHA-256), install it, then run `hdsync --get-tools` to download ffmpeg, ffprobe and sox. Run the command again to update. They never use sudo.
 
-- Windows: `%LOCALAPPDATA%\Programs\hdsync\hdsync.exe`; the folder is added to the user PATH (not the machine PATH) and a Start menu shortcut is created.
+- Windows: `%LOCALAPPDATA%\Programs\hdsync\hdsync.exe`; the folder is added to the user PATH (not the machine PATH) and a Start menu and a desktop shortcut are created.
 - Linux (x86-64): `~/.local/share/hdsync/hdsync`, with config.toml and the downloaded tools next to it (so they never shadow your system's ffmpeg or sox), a symlink `~/.local/bin/hdsync` to it (add `~/.local/bin` to your PATH if it is not there) and an application menu entry, `~/.local/share/applications/hdsync.desktop`. An older install in `~/.local/bin` is migrated (its config.toml is moved).
 - macOS: `/Applications/hdsync.app`, or `~/Applications/hdsync.app` if `/Applications` is not writable; the quarantine flag is removed. A small launcher script `~/.local/bin/hdsync` starts it from a terminal.
 
@@ -63,8 +63,9 @@ It is a GUI (egui/eframe) port of the idea behind `compare2` from hdaudio-tools 
 - Permanent status bar at the bottom: messages (or a shortcut hint), the decoding mode and the search activity.
 - View > Reset to defaults restores all settings except the ffmpeg path, the last folder and the window size.
 - Dark, Light and System themes. The comparison area follows the theme: the light theme uses the same red, green and yellow on a white background, and the dark theme uses a dark grey background.
-- View > Scaling (80% to 150%) and View > Font (Inter + JetBrains Mono by default, IBM Plex Sans + Mono, Geist + Geist Mono, Fira Sans + Fira Code, egui's built-in fonts or the system default fonts). View > Icon colors turns the icon colours off.
+- View > Scaling (80% to 150%) and View > Font (Inter + JetBrains Mono by default, IBM Plex Sans + Mono, Geist + Geist Mono, Fira Sans + Fira Code, egui's built-in fonts or the system default fonts). View > Icons switches between coloured icons, monochrome icons and no icons.
 - The position line can be hidden in the View menu.
+- Note marks at the right of the spectrogram (A = 440 Hz or 432 Hz) can be chosen in the View menu.
 - Zoom and brightness controls (minus and plus buttons) below the overview bar. The row also has 4k, 8k, 16k and 24k frequency presets that show 0 to 4, 8, 16 or 24 kHz at once; in upfront mode, a preset above half the current upfront rate switches the rate up automatically (never down) and re-decodes the files.
 - Four comparison colour schemes, chosen in View > Comparison colors. hdaudio-tools: track 1 red, track 2 green, yellow where they match. hdaudio-tools improved: the same with a darker yellow where they match. hdsync: track 1 orange, track 2 blue, and neutral grey (the same as the level meter's overlap) where the tracks match; this scheme is colour-blind friendly. Custom...: pick your own colours for track 1, the overlap and track 2 with three colour wheels and brightness sliders; they are remembered when you switch to another scheme.
 - Lucide icons.
@@ -78,6 +79,8 @@ hdsync [original] [second track]
 opens the files given, like compare2. A project file written by Export can be given instead of the two tracks (`hdsync file.hdsync`): it opens both tracks and restores the cuts (see "The project file" below). Started from a command line, hdsync keeps the console until the window is closed and prints a short log there (opened files, cut points, export, errors); Ctrl+C in the console closes the window. On Windows 11 24H2 and later no console window opens when it is started from Explorer; on older Windows a console window may flash up briefly.
 
 `hdsync --get-tools` (`-gt`) downloads ffmpeg, ffprobe and sox, the ones that are missing or out of date, shows the progress and exits (exit code 0 if everything is fine, 1 if something failed). `hdsync --get-tools --force` downloads all of them again. See [Requirements](#requirements).
+
+`hdsync -h` (`--help`) shows all options. The graphics settings can be given on the command line too, and override the environment variables: `-wb` (`--wgpu-backend`) chooses the backend like `WGPU_BACKEND`, `-wp` (`--wgpu-power`) `low`, `high` or `none` like `WGPU_POWER_PREF`, and on Windows `-wd` (`--wgpu-dx12-present`) `visual` or `hwnd` like `WGPU_DX12_PRESENTATION_SYSTEM`. See [Troubleshooting: graphics backend](#troubleshooting-graphics-backend).
 
 ## Keyboard shortcuts
 
@@ -178,9 +181,9 @@ ffmpeg and ffprobe are needed to open files; sox is needed to export with Resamp
 
 ### Downloading the tools
 
-Decoding > Download tools… (also in the Help menu, in the welcome box and in the message bar when a tool is missing) opens a window that lists ffmpeg, ffprobe and sox with the installed version and where it is, the latest version and a Download / Update button with a progress bar (and Cancel) for each. `hdsync --get-tools` (`-gt`) does the same from a command line: it downloads what is missing or out of date, with a progress line, and exits; `--force` downloads everything again. Every download is verified with its SHA-256. After a download hdsync uses the new tools at once.
+Decoding > Tools setup… (also in the Help menu, in the welcome box and in the message bar when a tool is missing) opens a window where you choose how ffmpeg, ffprobe and sox are found: *Find automatically* (the places listed below), *Set up manually* (choose the folder of ffmpeg and ffprobe, and optionally sox's file) or *Download next to hdsync* (only the downloaded tools are used). The choice applies at once, and the window always shows which ffmpeg, ffprobe and sox are in use. In the download mode the window lists the three tools with the installed version and where it is, the latest version and a Download / Update button with a progress bar (and Cancel) for each. `hdsync --get-tools` (`-gt`) does the same from a command line: it downloads what is missing or out of date, with a progress line, and exits; `--force` downloads everything again. Every download is verified with its SHA-256. After a download hdsync uses the new tools at once.
 
-- ffmpeg and ffprobe: the latest stable GPL static build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) on Windows and Linux (x86-64), from [ffmpeg.martin-riedl.de](https://ffmpeg.martin-riedl.de/) on macOS (the build for the Mac's architecture, arm64 or x86-64).
+- ffmpeg and ffprobe: the latest stable GPL static build (the release tagged `latest`) from [BtbN's FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) on Windows and Linux (x86-64), from [ffmpeg.martin-riedl.de](https://ffmpeg.martin-riedl.de/) on macOS (the build for the Mac's architecture, arm64 or x86-64).
 - sox: [pcrlnd/sox-builds](https://github.com/pcrlnd/sox-builds), static builds of [sox_ng](https://codeberg.org/sox_ng/sox_ng) (the maintained fork of SoX) for Windows x86-64, Linux x86-64 and macOS (universal).
 
 Only what is missing or out of date is downloaded. A tool that is only found in PATH or next to the program but not in the tools folder counts as not installed, so it is downloaded (a build that does not come from the sources above, such as a distribution's ffmpeg, is replaced too, but only in the tools folder: nothing outside it is touched).
@@ -192,14 +195,13 @@ Where the tools are saved:
 
 A new file is written next to the destination and renamed into place. On Windows a running (locked) tool is renamed to `<name>.exe.old` first; the leftover is removed the next time.
 
-Where hdsync looks for the tools, in this order:
+In *Find automatically* mode hdsync looks for the tools in this order:
 
-1. the folder set as `ffmpeg_path` in `config.toml` (Decoding > ffmpeg folder…), if any (the Download tools window says so and has a button to clear it);
-2. the tools folder (above);
-3. the folder of the hdsync executable;
-4. PATH (and, on macOS, `/opt/homebrew/bin` and `/usr/local/bin`).
+1. the tools folder (above);
+2. the folder of the hdsync executable;
+3. PATH (and, on macOS, `/opt/homebrew/bin` and `/usr/local/bin`).
 
-ffprobe is taken from the folder of the ffmpeg that was found, sox is looked up the same way (and next to ffmpeg).
+ffprobe is taken from the folder of the ffmpeg that was found, sox is looked up the same way (and next to ffmpeg). *Set up manually* uses only the chosen ffmpeg folder (and ffprobe in it), and sox from the chosen file, or searched as above if none is chosen. *Download next to hdsync* uses only the tools folder.
 
 ## Configuration
 
@@ -210,7 +212,7 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `theme` | `system`, `dark` or `light` | `system` |
 | `ui_scale` | UI scaling in percent: 80 to 150 in steps of 10 | `100` |
 | `font` | `inter-jetbrains`, `ibm-plex`, `geist`, `fira` (bundled font pairs), `egui` (Ubuntu and Hack) or `system` (the system's UI and monospace fonts) | `inter-jetbrains` |
-| `icon_colors` | Draw the menu and button icons in colour | `true` |
+| `icons` | Menu and button icons: `colored`, `monochrome` or `none` | `colored` |
 | `decode_mode` | `upfront` or `on-demand` | `upfront` |
 | `fill_downmix` | How the original's channels are converted for gaps filled from it when they differ from the second track's: `ffmpeg` (`-ac N`) or `dolby` (Dolby coefficients) | `ffmpeg` |
 | `stretch_mode` | `resample`, `time-stretch` or `untouched` | `resample` |
@@ -231,6 +233,7 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `freq_zoom` | Vertical zoom step, 0 to 10 (visible span is 2^(-n/2) of the axis) | `0` |
 | `freq_scroll` | Position of the visible frequency window, 0 (low end) to 1 | `0` |
 | `max_frequency` | Highest frequency shown, in Hz | `8000` |
+| `note_marks` | Music note names with ticks at the right of the spectrogram: `a440` (A4 = 440 Hz), `a432` (A4 = 432 Hz) or `off` | `a440` |
 | `fft_window_ms` | FFT window length in ms | `43.0` |
 | `show_position_line` | Draw the position line at the centre of the comparison area | `true` |
 | `step_unit` | Unit of `move_steps`: `columns` or `ms` | `columns` |
@@ -248,7 +251,9 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `low_frequencies_at_top` | Low frequencies at the top of the spectrogram | `false` |
 | `meter_grows_down` | Level meter bars grow downward from the top edge | `false` |
 | `meter_on_top` | Level meter above the spectrogram | `false` |
-| `ffmpeg_path` | Path to ffmpeg; empty means the tools folder, then next to the program, then PATH (also set by Decoding > ffmpeg folder…) | `""` |
+| `tools_mode` | How ffmpeg, ffprobe and sox are found (Decoding > Tools setup…): `auto` (the tools folder, next to the program, PATH, Homebrew), `manual` (`ffmpeg_path` and `sox_path`) or `downloaded` (only the tools folder). A config without it gets `manual` if `ffmpeg_path` is set, else `auto` | `auto` |
+| `ffmpeg_path` | Manual mode: the folder of ffmpeg and ffprobe, or ffmpeg's file (remembered in the other modes) | `""` |
+| `sox_path` | Manual mode: sox's file or its folder; empty means sox is searched automatically | `""` |
 | `last_dir` | Last folder used in the open dialog | `""` |
 | `window_width` | Window width | `1400.0` |
 | `window_height` | Window height | `820.0` |
@@ -267,7 +272,11 @@ The one-line installers in [Install](#install) do this for you. The macOS app is
 
 hdsync draws with wgpu. On Windows it uses DirectX 12 by default. If the window stays blank or white (for example over remote desktop tools such as RustDesk) or the rendering is wrong, set the environment variable `WGPU_BACKEND` to `dx12`, `vulkan` or `gl` before starting hdsync. When `WGPU_BACKEND` is set, it overrides the default and wgpu uses the backend you named. When it is not set, Windows uses DX12; on Linux wgpu chooses between Vulkan and OpenGL (`vulkan` or `gl` can be forced the same way) and on macOS it uses Metal.
 
+On Windows, DX12 shows its frames through DirectComposition by default, so the window doesn't jitter while it is resized. To use the older HWND swap chain instead, set `WGPU_DX12_PRESENTATION_SYSTEM` to `hwnd` (`visual` is the default).
+
 PowerShell example: `$env:WGPU_BACKEND = "vulkan"; .\hdsync.exe`
+
+The same from the command line: `hdsync.exe -wb vulkan`.
 
 ## Building from source
 
