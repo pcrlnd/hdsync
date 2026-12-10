@@ -370,8 +370,8 @@ function Invoke-Install {
     }
 
     # ---- summary ------------------------------------------------------------
-    Write-Segments @(@('  Installed: ', 'plain'), @($dest, 'bold-yellow'))
-    Write-Segments (@(, @('  PATH:      ', 'plain')) + $pathSegs)
+    Write-Segments @(@('  Installed: ', 'gray'), @($dest, 'bold-yellow'))
+    Write-Segments (@(, @('  PATH:      ', 'gray')) + $pathSegs)
     Write-Host ''
     Write-Host 'Start it from the Start menu or the desktop, or from a terminal: hdsync [original] [second track]'
 }
