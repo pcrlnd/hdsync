@@ -8,6 +8,9 @@
 # when GitHub lists one) and installs it. ffmpeg, ffprobe and sox are only
 # downloaded (with "hdsync --get-tools") when you give --tools. Run it again
 # to update an existing install. Nothing is installed with sudo.
+# While it works it shows "Installing hdsync X..." with cycling dots (only on a
+# terminal; redirected output gets the line once). The output of the tools
+# download is only shown when it fails.
 #
 # Options:
 #   --tools        also download ffmpeg, ffprobe and sox (hdsync --get-tools)
@@ -54,9 +57,71 @@ fi
 LOGO_B64='CiAbWzM4OzU7MTk2beKWiOKWiBtbMG0gICAgICAgICAgG1szODs1OzIwOG3ilogbWzM4OzU7MjE0beKWiBtbMG0gICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIBtbMG0KIBtbMzg7NTsxOTZt4paI4paI4paE4paE4paEG1swbSAgICAbWzM4OzU7MjA4beKWhOKWhOKWhOKWiBtbMzg7NTsyMTRt4paIG1swbSAgIBtbMzg7NTsyMjBt4paE4paE4paE4paEG1szODs1OzIyNm3iloQbWzBtICAbWzM4OzU7MjI2beKWhOKWhBtbMG0gIBtbMzg7NTsxOTBt4paE4paEG1swbSAgG1szODs1OzE1NG3iloTiloQbWzM4OzU7MTE4beKWhOKWhOKWhBtbMG0gICAgG1szODs1OzgybeKWhBtbMzg7NTs0Nm3iloTiloTiloTiloQbWzBtCiAbWzM4OzU7MTk2beKWiOKWiBtbMG0gIBtbMzg7NTsxOTZt4paIG1szODs1OzIwMm3ilogbWzBtICAbWzM4OzU7MjAybeKWiBtbMzg7NTsyMDht4paIG1swbSAgG1szODs1OzIwOG3ilogbWzM4OzU7MjE0beKWiBtbMG0gIBtbMzg7NTsyMTRt4paAG1szODs1OzIyMG3ilojiloTiloTiloQbWzBtICAgG1szODs1OzIyNm3ilojilogbWzBtICAbWzM4OzU7MTkwbeKWiOKWiBtbMG0gIBtbMzg7NTsxNTRt4paI4paIG1swbSAgG1szODs1OzExOG3ilojilogbWzBtICAbWzM4OzU7ODJt4paI4paIG1swbSAgICAbWzBtCiAbWzM4OzU7MTk2beKWiOKWiBtbMG0gIBtbMzg7NTsxOTZt4paIG1szODs1OzIwMm3ilogbWzBtICAbWzM4OzU7MjAybeKWgBtbMzg7NTsyMDht4paI4paE4paE4paIG1szODs1OzIxNG3ilogbWzBtICAbWzM4OzU7MjE0beKWhBtbMzg7NTsyMjBt4paE4paE4paE4paIG1szODs1OzIyNm3iloAbWzBtICAbWzM4OzU7MjI2beKWgOKWiBtbMzg7NTsxOTBt4paE4paE4paI4paIG1swbSAgG1szODs1OzE1NG3ilojilogbWzBtICAbWzM4OzU7MTE4beKWiOKWiBtbMG0gIBtbMzg7NTs4Mm3iloDilogbWzM4OzU7NDZt4paE4paE4paE4paEG1swbQogICAgICAgICAgICAgICAgICAgICAgICAgG1szODs1OzIyNm3iloTiloQbWzM4OzU7MTkwbeKWhOKWhOKWiOKWgBtbMG0gICAgICAgICAgICAgICAgG1swbQoKIBtbMzg7NTsxOTZt4paD4paEG1szODs1OzIyNm3iloHiloQbWzM4OzU7MTk2beKWhxtbMzg7NTsyMjZt4paDG1szODs1OzQ2beKWh+KWgxtbMG0gICAbWzM4OzU7MTk2beKWgeKWg+KWgRtbMzg7NTsyMjZt4paEG1szODs1OzE5Nm3ilogbWzM4OzU7MjI2beKWgxtbMzg7NTs0Nm3ilofiloQbWzBtICAgIBtbMzg7NTsxOTZt4paDG1swbSAbWzM4OzU7MjI2beKWgxtbMzg7NTsxOTZt4paIG1szODs1OzIyNm3iloQbWzM4OzU7NDZt4paH4paFG1swbSAgICAbWzM4OzU7MTk2beKWghtbMG0gG1szODs1OzIyNm3iloIbWzM4OzU7MTk2beKWiOKWhRtbMzg7NTs0Nm3ilofiloYbWzM4OzU7MTk2beKWgRtbMG0gG1szODs1OzQ2beKWgRtbMG0gG1szODs1OzE5Nm3iloEbWzBtCiAbWzM4OzU7MTk2beKWiOKWiBtbMzg7NTsyMjZt4paI4paI4paI4paI4paI4paI4paGG1szODs1OzQ2beKWheKWhxtbMzg7NTsxOTZt4paI4paIG1szODs1OzIyNm3ilojilojilojilojilojilojilocbWzM4OzU7NDZt4paG4paIG1szODs1OzE5Nm3ilojilogbWzM4OzU7MjI2beKWiOKWiOKWiOKWiOKWiOKWiOKWiBtbMzg7NTs0Nm3ilofilogbWzM4OzU7MjI2beKWhxtbMzg7NTsxOTZt4paIG1szODs1OzIyNm3ilojilojilojilojilojilojilogbWzM4OzU7NDZt4paH4paIG1szODs1OzIyNm3iloUbWzM4OzU7MTk2beKWiBtbMG0K'
 
 say()  { printf '%s\n' "$*"; }
-step() { printf '%s==>%s %s\n' "$C_D" "$C_0" "$*"; }
 warn() { printf '%sWarning:%s %s\n' "$E_Y" "$E_0" "$*" >&2; }
-die()  { printf '%sERROR:%s %s\n' "$E_ERR" "$E_0" "$*" >&2; exit 1; }
+die()  {
+    # end an open "Installing ..." dots line first, so ERROR: starts on its own line
+    if [ "$SPIN_OPEN" = 1 ]; then printf '\n'; SPIN_OPEN=0; fi
+    printf '%sERROR:%s %s\n' "$E_ERR" "$E_0" "$*" >&2
+    exit 1
+}
+
+# Warnings during the run are collected (newline-separated) and printed by
+# flush_warnings after spin_end.
+WARNINGS=''
+add_warn() {
+    if [ -z "$WARNINGS" ]; then WARNINGS="$*"; else WARNINGS="$WARNINGS
+$*"; fi
+}
+flush_warnings() {
+    [ -n "$WARNINGS" ] || return 0
+    printf '%s\n' "$WARNINGS" | while IFS= read -r w; do warn "$w"; done
+    WARNINGS=''
+}
+
+# "Installing hdsync X..." line with cycling dots; animated only when stdout is a
+# terminal (rewritten with a carriage return), otherwise printed once.
+SPIN_OPEN=0
+SPIN_N=3
+BG_PID=''
+TAG=''
+
+spin_draw() {
+    case "$1" in
+        1) d='.  ' ;;
+        2) d='.. ' ;;
+        *) d='...' ;;
+    esac
+    if [ -n "$TAG" ]; then
+        printf '\rInstalling %shdsync %s%s%s' "$C_BC" "$TAG" "$C_0" "$d"
+    else
+        printf '\rInstalling %shdsync%s%s' "$C_BC" "$C_0" "$d"
+    fi
+}
+
+spin_start() {
+    if [ -t 1 ]; then
+        SPIN_OPEN=1
+        SPIN_N=1
+        spin_draw 1
+    elif [ -n "$TAG" ]; then
+        printf 'Installing %shdsync %s%s...\n' "$C_BC" "$TAG" "$C_0"
+    else
+        printf 'Installing %shdsync%s...\n' "$C_BC" "$C_0"
+    fi
+}
+
+spin_tick() {
+    [ "$SPIN_OPEN" = 1 ] || return 0
+    SPIN_N=$(( SPIN_N % 3 + 1 ))
+    spin_draw "$SPIN_N"
+}
+
+spin_end() {
+    [ "$SPIN_OPEN" = 1 ] || return 0
+    spin_draw 3
+    printf '\n'
+    SPIN_OPEN=0
+}
 
 # ---- arguments -------------------------------------------------------------
 
@@ -145,6 +210,23 @@ fetch() {
     fi
 }
 
+# fetch_spin URL FILE: like fetch, but with the dots moving while it runs
+fetch_spin() {
+    if [ "$SPIN_OPEN" = 0 ]; then
+        fetch "$1" "$2"
+        return
+    fi
+    fetch "$1" "$2" &
+    BG_PID=$!
+    while kill -0 "$BG_PID" 2>/dev/null; do
+        sleep 0.3 2>/dev/null || sleep 1
+        spin_tick
+    done
+    if wait "$BG_PID"; then rc=0; else rc=$?; fi
+    BG_PID=''
+    return "$rc"
+}
+
 sha256_of() {
     if [ "$HASHER" = sha256sum ]; then
         sha256sum "$1" | cut -d' ' -f1
@@ -156,7 +238,12 @@ sha256_of() {
 # ---- temp dir --------------------------------------------------------------
 
 TMP=$(mktemp -d 2>/dev/null || mktemp -d -t hdsync) || die "cannot create a temp folder"
-cleanup() { rm -rf "$TMP"; }
+cleanup() {
+    [ -z "$BG_PID" ] || kill "$BG_PID" 2>/dev/null || true
+    # end an open dots line
+    if [ "$SPIN_OPEN" = 1 ]; then printf '\n'; SPIN_OPEN=0; fi
+    rm -rf "$TMP"
+}
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
@@ -165,7 +252,6 @@ trap 'exit 143' TERM HUP
 
 # For testing only: HDSYNC_ARCHIVE=/path/to/archive skips the download and
 # installs that local archive (no release lookup, no SHA-256 check).
-step "Looking up the latest release"
 TAG=''
 WANT=''
 if [ -n "${HDSYNC_ARCHIVE:-}" ]; then
@@ -183,40 +269,31 @@ elif fetch "$API" "$TMP/release.json" 2>/dev/null; then
             d = ""
         }' "$TMP/release.txt")
 fi
-if [ -n "$TAG" ]; then
-    printf 'Installing %shdsync %s%s\n' "$C_BC" "$TAG" "$C_0"
-else
-    printf 'Installing the latest %shdsync%s\n' "$C_BC" "$C_0"
-fi
+spin_start
 
 if [ -n "${HDSYNC_ARCHIVE:-}" ]; then
-    step "Using the local archive $C_BY$HDSYNC_ARCHIVE$C_0"
     cp "$HDSYNC_ARCHIVE" "$TMP/$ASSET" || die "cannot read $HDSYNC_ARCHIVE"
     WANT=''
 else
-    printf '%s==>%s Downloading %s%s%s' "$C_D" "$C_0" "$C_BY" "$ASSET" "$C_0"
-    fetch "$BASE/$ASSET" "$TMP/$ASSET" || { printf '\n'; die "download failed: $BASE/$ASSET"; }
-fi
-if [ -n "${HDSYNC_ARCHIVE:-}" ]; then
-    printf '\n'
-elif [ -n "$WANT" ] && [ -n "$HASHER" ] && [ "${#WANT}" -eq 64 ]; then
-    GOT=$(sha256_of "$TMP/$ASSET")
-    if [ "$GOT" != "$WANT" ]; then
-        printf '\n'
-        die "SHA-256 mismatch for $E_BY$ASSET$E_0 (expected $WANT, got $GOT); nothing was installed"
+    fetch_spin "$BASE/$ASSET" "$TMP/$ASSET" || die "download failed: $BASE/$ASSET"
+    spin_tick
+    if [ -n "$WANT" ] && [ -n "$HASHER" ] && [ "${#WANT}" -eq 64 ]; then
+        GOT=$(sha256_of "$TMP/$ASSET")
+        if [ "$GOT" != "$WANT" ]; then
+            die "SHA-256 mismatch for $E_BY$ASSET$E_0 (expected $WANT, got $GOT); nothing was installed"
+        fi
+    else
+        add_warn "no SHA-256 to verify the download with (relying on HTTPS only)"
     fi
-    printf ' (%sSHA-256 verified%s)\n' "$C_G" "$C_0"
-else
-    printf '\n'
-    warn "no SHA-256 to verify the download with (relying on HTTPS only)"
 fi
+spin_tick
 
 # ---- install ---------------------------------------------------------------
 
 LOCAL_BIN="$HOME/.local/bin"
 SUMMARY_LOC=''
 HDSYNC=''
-NOTES=''
+PATH_LINE=''
 
 # put_bin SRC DEST: copy and replace atomically (works while the old one runs)
 put_bin() {
@@ -227,16 +304,16 @@ put_bin() {
 
 if [ "$PLATFORM" = linux ]; then
     mkdir -p "$TMP/x" && tar -xzf "$TMP/$ASSET" -C "$TMP/x" || die "could not unpack $ASSET"
+    spin_tick
     [ -f "$TMP/x/hdsync" ] || die "$ASSET does not contain hdsync"
     DATA_DIR="$HOME/.local/share/hdsync"
     mkdir -p "$LOCAL_BIN" "$DATA_DIR" || die "cannot create $LOCAL_BIN or $DATA_DIR"
-    step "Installing into $C_BY$DATA_DIR$C_0"
     # Old layout: a regular file hdsync (and config.toml) in ~/.local/bin.
     # Move the config over (if there is none yet) and remove the old file; other
     # files there (e.g. downloaded tools) are left alone.
     if [ -f "$LOCAL_BIN/hdsync" ] && [ ! -L "$LOCAL_BIN/hdsync" ]; then
         if [ -f "$LOCAL_BIN/config.toml" ] && [ ! -e "$DATA_DIR/config.toml" ]; then
-            mv "$LOCAL_BIN/config.toml" "$DATA_DIR/config.toml" || warn "could not move $LOCAL_BIN/config.toml"
+            mv "$LOCAL_BIN/config.toml" "$DATA_DIR/config.toml" || add_warn "could not move $LOCAL_BIN/config.toml"
         fi
         rm -f "$LOCAL_BIN/hdsync" || die "cannot remove the old $LOCAL_BIN/hdsync"
     fi
@@ -244,13 +321,13 @@ if [ "$PLATFORM" = linux ]; then
     ln -sfn "$DATA_DIR/hdsync" "$LOCAL_BIN/hdsync" || die "cannot create the symlink $LOCAL_BIN/hdsync"
     HDSYNC="$DATA_DIR/hdsync"
     SUMMARY_LOC="$HDSYNC"
-    NOTES="Command: $C_BY$LOCAL_BIN/hdsync$C_0 -> $C_BY$HDSYNC$C_0"
+    spin_tick
 
     # application menu entry (icon only if it can be downloaded)
     APPS_DIR="$HOME/.local/share/applications"
     ICON_LINE=''
     ICON_DIR="$HOME/.local/share/icons/hicolor/256x256/apps"
-    if mkdir -p "$ICON_DIR" 2>/dev/null && fetch "$ICON_URL" "$TMP/icon.png" 2>/dev/null \
+    if mkdir -p "$ICON_DIR" 2>/dev/null && fetch_spin "$ICON_URL" "$TMP/icon.png" 2>/dev/null \
         && cp "$TMP/icon.png" "$ICON_DIR/hdsync.png" 2>/dev/null; then
         ICON_LINE='Icon=hdsync'
     fi
@@ -265,29 +342,25 @@ if [ "$PLATFORM" = linux ]; then
             printf 'Categories=AudioVideo;Audio;\n'
             printf 'StartupWMClass=hdsync\n'
             [ -z "$ICON_LINE" ] || printf '%s\n' "$ICON_LINE"
-        } >"$APPS_DIR/hdsync.desktop" || warn "could not write $APPS_DIR/hdsync.desktop"
+        } >"$APPS_DIR/hdsync.desktop" || add_warn "could not write $APPS_DIR/hdsync.desktop"
         command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
-        NOTES="$NOTES
-  Menu entry: $C_BY$APPS_DIR/hdsync.desktop$C_0"
     fi
-    case ":$PATH:" in
-        *":$LOCAL_BIN:"*) ;;
-        *) warn "$LOCAL_BIN is not on your PATH, so the command ${E_BY}hdsync$E_0 will not be found; add it, e.g.: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
-    esac
+    spin_tick
 else
     mkdir -p "$TMP/x" && ditto -x -k "$TMP/$ASSET" "$TMP/x" || die "could not unpack $ASSET"
+    spin_tick
     [ -x "$TMP/x/hdsync.app/Contents/MacOS/hdsync" ] || die "$ASSET does not contain hdsync.app"
     APPS=/Applications
     if [ ! -w /Applications ] || { [ -e /Applications/hdsync.app ] && [ ! -w /Applications/hdsync.app ]; }; then
         APPS="$HOME/Applications"
         mkdir -p "$APPS" || die "cannot create $APPS"
     fi
-    step "Installing ${C_BY}hdsync.app$C_0 into $C_BY$APPS$C_0"
     rm -rf "${APPS:?}/hdsync.app"
     ditto "$TMP/x/hdsync.app" "$APPS/hdsync.app" || die "could not copy the app into $APPS"
     xattr -dr com.apple.quarantine "$APPS/hdsync.app" 2>/dev/null || true
     HDSYNC="$APPS/hdsync.app/Contents/MacOS/hdsync"
     SUMMARY_LOC="$APPS/hdsync.app"
+    spin_tick
 
     # a launcher for terminals (a script, not a symlink: hdsync must see the path inside the app)
     LAUNCHER="$LOCAL_BIN/hdsync"
@@ -296,38 +369,62 @@ else
             {
                 printf '#!/bin/sh\n%s\n' "$LAUNCHER_MARK"
                 printf 'exec "%s" "$@"\n' "$HDSYNC"
-            } >"$LAUNCHER.new" && chmod +x "$LAUNCHER.new" && mv -f "$LAUNCHER.new" "$LAUNCHER" \
-                && NOTES="Terminal command: $C_BY$LAUNCHER$C_0"
+            } >"$LAUNCHER.new" && chmod +x "$LAUNCHER.new" && mv -f "$LAUNCHER.new" "$LAUNCHER"
         fi
-        case ":$PATH:" in
-            *":$LOCAL_BIN:"*) ;;
-            *) warn "$LOCAL_BIN is not on your PATH, so the command ${E_BY}hdsync$E_0 will not be found; add it, e.g.: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
-        esac
     else
-        warn "$LAUNCHER exists and is not from this installer: left alone"
+        add_warn "$LAUNCHER exists and is not from this installer: left alone"
+        PATH_LINE="the terminal command was not installed ($C_BY$LAUNCHER$C_0 exists)."
     fi
+    spin_tick
+fi
+
+if [ -z "$PATH_LINE" ]; then
+    case ":$PATH:" in
+        *":$LOCAL_BIN:"*) PATH_LINE="$C_BY$LOCAL_BIN$C_0 is on your PATH." ;;
+        *) PATH_LINE="$C_BY$LOCAL_BIN$C_0 is not on your PATH; add it, e.g.: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+    esac
 fi
 
 # ---- tools -----------------------------------------------------------------
 
-TOOLS_OK=1
+TOOLS_FAILED=0
 if [ "$WANT_TOOLS" = 1 ]; then
-    step "Downloading ffmpeg, ffprobe and sox (${C_BC}hdsync --get-tools$C_0)"
-    "$HDSYNC" --get-tools || TOOLS_OK=0
-    [ "$TOOLS_OK" = 1 ] || warn "some tools could not be downloaded; run ${E_BY}hdsync --get-tools${E_0} again later (or use Decoding > Tools setup in the app)"
+    # output is hidden unless it fails
+    if [ "$SPIN_OPEN" = 0 ]; then
+        "$HDSYNC" --get-tools >"$TMP/tools.out" 2>&1 || TOOLS_FAILED=1
+    else
+        "$HDSYNC" --get-tools >"$TMP/tools.out" 2>&1 &
+        BG_PID=$!
+        while kill -0 "$BG_PID" 2>/dev/null; do
+            sleep 0.3 2>/dev/null || sleep 1
+            spin_tick
+        done
+        if wait "$BG_PID"; then :; else TOOLS_FAILED=1; fi
+        BG_PID=''
+    fi
+fi
+spin_end
+
+# ---- warnings --------------------------------------------------------------
+
+flush_warnings
+if [ "$TOOLS_FAILED" = 1 ]; then
+    warn "some tools could not be downloaded; run ${E_BY}hdsync --get-tools${E_0} again later (or use Decoding > Tools setup in the app)"
+    # same stream as warn (stderr), so the grey follows the stderr colour setting
+    if [ -n "$E_0" ]; then E_D="$ESC[38;5;240m"; else E_D=''; fi
+    while IFS= read -r l || [ -n "$l" ]; do
+        [ -n "$l" ] || continue
+        printf '    %s%s%s\n' "$E_D" "$l" "$E_0" >&2
+    done <"$TMP/tools.out"
 fi
 
 # ---- summary ---------------------------------------------------------------
 
+printf '  %sInstalled: %s%s%s%s\n' "$C_D" "$C_0" "$C_BY" "$SUMMARY_LOC" "$C_0"
+printf '  %sPATH:      %s%s\n' "$C_D" "$C_0" "$PATH_LINE"
 say ""
-if [ -n "$TAG" ]; then
-    printf '%shdsync %s installed.%s\n' "$C_G" "$TAG" "$C_0"
+if [ "$PLATFORM" = linux ]; then
+    say "Start it from the application menu, or from a terminal: hdsync [original] [second track]"
 else
-    printf '%shdsync installed.%s\n' "$C_G" "$C_0"
+    say "Start it from Applications, or from a terminal: hdsync [original] [second track]"
 fi
-printf '  %sInstalled: %s%s%s\n' "$C_D" "$C_BY" "$SUMMARY_LOC" "$C_0"
-[ -z "$NOTES" ] || printf '  %s\n' "$NOTES"
-say ""
-say "Start it from the application menu, or from a terminal:"
-say "  ${C_BC}hdsync$C_0 [original] [second track]"
-say "Update: run the install command again. Tools: ${C_BC}hdsync --get-tools$C_0"
