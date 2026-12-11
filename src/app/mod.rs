@@ -1,14 +1,14 @@
-use crate::config::{ColorScheme, Config, DecodeMode, FontChoice, Normalize, PlayMode, StretchMode, Theme, ToolsMode};
+use crate::config::{ColorScheme, Config, FontChoice, PlayMode, StretchMode, Theme, ToolsMode};
 use crate::cut::Edit;
-use crate::export;
+use crate::export::{self, FillDownmix};
 use crate::project;
-use crate::playback::{self, Filter, Which};
+use crate::playback::{self, Which};
 use crate::ffmpeg::{self, AudioStream, Tools};
 use crate::history::{History, Kind as EditKind};
 use crate::icons;
 use crate::render::{self, Renderer, View};
 use crate::search;
-use crate::source::{self, OnDemandSource, PcmSource, Progress, SampleSource};
+use crate::source::{self, PcmSource, Progress, SampleSource};
 use crate::spectrum::ColumnCache;
 use crate::update;
 use crate::fps;
@@ -44,9 +44,44 @@ struct Track {
     stream: AudioStream,
     source: Arc<dyn SampleSource>,
     progress: Option<Arc<Progress>>,
-    on_demand: Option<Arc<OnDemandSource>>,
-    /// Playback volume in dB, remembered per file in the cache folder.
-    volume_db: f32,
+    /// What the original was brought to before the mono mixdown (None: mixed down directly).
+    matched: Option<source::MatchTo>,
+    /// The original waits for the downmix choice: `source` is an empty placeholder and nothing is decoded.
+    awaiting_downmix: bool,
+}
+
+/// How the original (the first track) is decoded.
+#[derive(Debug, PartialEq)]
+enum OriginalPlan {
+    /// Direct mono mixdown.
+    Direct,
+    /// More channels than the second track and a Dolby matrix exists, but nothing was chosen yet.
+    Ask,
+    Match(source::MatchTo),
+}
+
+fn plan_original(orig: &AudioStream, dub: Option<&AudioStream>, choice: Option<FillDownmix>) -> OriginalPlan {
+    let Some(dub) = dub else { return OriginalPlan::Direct };
+    if orig.channels == 0 || dub.channels == 0 || orig.channels == dub.channels {
+        return OriginalPlan::Direct;
+    }
+    let dolby = export::dolby_pan(&orig.layout, dub.channels as usize).is_some();
+    if orig.channels > dub.channels && dolby && choice.is_none() {
+        return OriginalPlan::Ask;
+    }
+    let downmix = if dolby && choice == Some(FillDownmix::Dolby) { FillDownmix::Dolby } else { FillDownmix::Ffmpeg };
+    OriginalPlan::Match(source::MatchTo { channels: dub.channels, layout: dub.layout.clone(), downmix })
+}
+
+impl OriginalPlan {
+    /// The decode to run (None: direct mixdown) and whether to wait for the downmix choice instead.
+    fn decode(self) -> (Option<source::MatchTo>, bool) {
+        match self {
+            OriginalPlan::Direct => (None, false),
+            OriginalPlan::Ask => (None, true),
+            OriginalPlan::Match(m) => (Some(m), false),
+        }
+    }
 }
 
 impl Track {
@@ -85,6 +120,7 @@ struct RenderKey {
     cols: usize,
     spec_rows: usize,
     env_rows: usize,
+    wave_rows: usize,
     view: View,
     ids: [Option<u64>; 2],
 }
@@ -111,8 +147,10 @@ pub struct PitchApp {
     tools: Option<Tools>,
     tracks: [Option<Track>; 2],
     pos: f64,
-    toolbar_widths: [f32; 2],
-    controls_widths: [f32; 2],
+    toolbar_widths: [f32; 3],
+    controls_widths: [f32; 3],
+    /// The pane whose label is being dragged to reorder the panes.
+    pane_drag: Option<canvas::PaneDrag>,
     offset: f64,
     ratio: f64,
     cache: Arc<ColumnCache>,
@@ -123,13 +161,17 @@ pub struct PitchApp {
     generation: u64,
     shown_generation: u64,
     last_key: Option<RenderKey>,
-    last_versions: [u64; 2],
+    last_versions: [u64; 3],
     last_complete: bool,
-    incomplete_since: Option<Instant>,
     last_submit: Instant,
     searching: Option<Receiver<Result<search::SearchResult, String>>>,
     message: Option<(String, bool, Instant)>,
     picker: Option<StreamPicker>,
+    /// How the original is brought to the second track's channels (per project; None: not chosen yet).
+    fill_downmix: Option<FillDownmix>,
+    /// The export window and the settings it edits (stored in the config when Export is pressed).
+    show_export: bool,
+    export_settings: export::Settings,
     show_shortcuts: bool,
     show_about: bool,
     /// Custom colours window; only shown while the Custom scheme is selected.
@@ -176,6 +218,8 @@ pub struct PitchApp {
     exporting: Option<export::Running>,
     /// Audio output, opened the first time something is played.
     player: Option<playback::Player>,
+    /// Master mute (not saved); the player's gain is 0 while set, `cfg.play_volume_db` is kept.
+    muted: bool,
     /// Playback being prepared: the frames and the position they start at.
     play_rx: Option<Receiver<(Vec<[f32; 2]>, f64)>>,
     /// Position on the original where the current playback started.
@@ -209,12 +253,15 @@ enum UpdateState {
 impl PitchApp {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         crate::console::set_context(&cc.egui_ctx);
+        #[cfg(target_os = "macos")]
+        crate::macos_open::set_context(&cc.egui_ctx);
         let cfg = Config::load();
         let font_problem = icons::install_fonts(&cc.egui_ctx, cfg.font);
         cc.egui_ctx.set_zoom_factor(cfg.ui_scale as f32 / 100.0);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let tools = ffmpeg::locate(cfg.tools_mode, &cfg.ffmpeg_path, &cfg.sox_path);
         let cache = Arc::new(ColumnCache::default());
+        cache.envelopes.set_context(&cc.egui_ctx);
         let logo = image::load_from_memory(include_bytes!("../../assets/icon-256.png")).ok().map(|img| {
             let img = img.to_rgba8();
             let size = [img.width() as usize, img.height() as usize];
@@ -243,8 +290,9 @@ impl PitchApp {
             tools,
             tracks: [None, None],
             pos: 0.0,
-            toolbar_widths: [0.0, 0.0],
-            controls_widths: [0.0, 0.0],
+            toolbar_widths: [0.0; 3],
+            controls_widths: [0.0; 3],
+            pane_drag: None,
             offset: 0.0,
             renderer: Renderer::new(&cc.egui_ctx, cache.clone()),
             cache,
@@ -253,13 +301,15 @@ impl PitchApp {
             generation: 0,
             shown_generation: 0,
             last_key: None,
-            last_versions: [0, 0],
+            last_versions: [0, 0, 0],
             last_complete: true,
-            incomplete_since: None,
             last_submit: Instant::now(),
             searching: None,
             message: None,
             picker: None,
+            fill_downmix: None,
+            show_export: false,
+            export_settings: export::Settings::default(),
             show_shortcuts: false,
             show_about: false,
             show_custom_colors: false,
@@ -277,6 +327,7 @@ impl PitchApp {
             jump_back: None,
             exporting: None,
             player: None,
+            muted: false,
             play_rx: None,
             play_start: 0.0,
             play_range: None,
@@ -313,7 +364,7 @@ impl PitchApp {
             }
         }
         if app.tools.is_none() {
-            app.error_download("ffmpeg and ffprobe were not found. Download them with Decoding > Tools setup…, or put them next to hdsync or in your PATH, or choose their folder in Decoding > Tools setup…");
+            app.error_download("ffmpeg and ffprobe were not found. Download them with Tools > Tools setup…, or put them next to hdsync or in your PATH, or choose their folder in Tools > Tools setup…");
         }
         if let Some(list) = project_file {
             app.open_project(&list);
@@ -396,18 +447,6 @@ impl PitchApp {
 
     fn view(&self) -> View {
         let (u_lo, u_hi) = freq_window(self.cfg.freq_zoom, self.cfg.freq_scroll);
-        let upfront = self.cfg.decode_mode == DecodeMode::Upfront;
-        let gain_db = [0, 1].map(|i| {
-            let Some(t) = self.tracks[i].as_ref().filter(|_| upfront) else { return 0.0 };
-            match self.cfg.normalize {
-                Normalize::Off => 0.0,
-                Normalize::Peak => match t.source.peak().filter(|p| *p > 0.0) {
-                    Some(p) => self.cfg.normalize_peak_db - 20.0 * p.log10(),
-                    None => 0.0,
-                },
-                Normalize::Lufs => t.source.lufs().map_or(0.0, |l| self.cfg.normalize_lufs - l),
-            }
-        });
         View {
             pos: self.pos,
             edit: self.edit.clone(),
@@ -419,13 +458,13 @@ impl PitchApp {
             window_ms: self.cfg.fft_window_ms,
             brightness: self.cfg.brightness,
             envelope: self.cfg.envelope,
-            gain_db,
             scheme: self.cfg.color_scheme,
             custom: self.custom_colors(),
             light: !self.ctx.global_style().visuals.dark_mode,
             low_at_top: self.cfg.low_frequencies_at_top,
             meter_down: self.cfg.meter_grows_down,
-            meter_on_top: self.cfg.meter_on_top,
+            meter_linear: self.cfg.meter_linear,
+            pane_order: self.cfg.pane_order_indices(),
             u_lo,
             u_hi,
         }
@@ -433,7 +472,7 @@ impl PitchApp {
 
     fn sources(&self) -> render::Tracks {
         [
-            self.tracks[0].as_ref().map(|t| t.source.clone()),
+            self.tracks[0].as_ref().filter(|t| !t.awaiting_downmix).map(|t| t.source.clone()),
             self.tracks[1].as_ref().map(|t| t.source.clone()),
         ]
     }
@@ -477,41 +516,121 @@ impl PitchApp {
         }
     }
 
-    fn make_source(&self, path: &Path, stream: &AudioStream, ctx: &egui::Context) -> Option<Track> {
+    fn make_source(&self, path: &Path, stream: &AudioStream, matched: Option<source::MatchTo>, ctx: &egui::Context) -> Option<Track> {
         let tools = self.tools.as_ref()?;
-        let volume_db = source::FileSettings::load(&source::settings_file(path, stream)).play_volume_db;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Some(match self.cfg.decode_mode {
-            DecodeMode::Upfront => {
-                let src: Arc<PcmSource> = source::start_upfront(tools, path, stream, self.cfg.upfront_rate, ctx);
-                Track {
-                    path: path.to_path_buf(),
-                    name,
-                    stream: stream.clone(),
-                    progress: Some(src.progress.clone()),
-                    source: src,
-                    on_demand: None,
-                    volume_db,
-                }
-            }
-            DecodeMode::OnDemand => {
-                let src = OnDemandSource::new(tools, path, stream, ctx);
-                Track {
-                    path: path.to_path_buf(),
-                    name,
-                    stream: stream.clone(),
-                    progress: None,
-                    source: src.clone(),
-                    on_demand: Some(src),
-                    volume_db,
-                }
-            }
+        let src: Arc<PcmSource> = source::start_upfront(tools, path, stream, matched.clone(), ctx);
+        Some(Track {
+            path: path.to_path_buf(),
+            name,
+            stream: stream.clone(),
+            progress: Some(src.progress.clone()),
+            source: src,
+            matched,
+            awaiting_downmix: false,
         })
     }
 
+    /// A loaded original that is not decoded until the downmix choice is made.
+    fn make_placeholder(path: &Path, stream: &AudioStream) -> Track {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Track {
+            path: path.to_path_buf(),
+            name,
+            stream: stream.clone(),
+            source: PcmSource::placeholder(stream),
+            progress: None,
+            matched: None,
+            awaiting_downmix: true,
+        }
+    }
+
+    /// The original waits for the downmix choice (nothing of it is decoded, drawn, played or searched).
+    fn original_waiting(&self) -> bool {
+        self.tracks[0].as_ref().is_some_and(|t| t.awaiting_downmix)
+    }
+
+    /// The user opens a track: the downmix choice of the project is forgotten.
     fn load_track(&mut self, slot: usize, path: PathBuf, stream: AudioStream) {
+        self.fill_downmix = None;
+        self.load_track_keep_choice(slot, path, stream);
+    }
+
+    /// The matched decode of the original applies and the choice can be made (more channels, a Dolby matrix exists).
+    pub(super) fn downmix_choice_applies(&self) -> bool {
+        match (self.tracks[0].as_ref(), self.tracks[1].as_ref()) {
+            (Some(a), Some(b)) => {
+                a.stream.channels > b.stream.channels
+                    && b.stream.channels > 0
+                    && export::dolby_pan(&a.stream.layout, b.stream.channels as usize).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// The prompt for the downmix choice is due.
+    pub(super) fn downmix_prompt_needed(&self) -> bool {
+        self.fill_downmix.is_none()
+            && self.downmix_choice_applies()
+            && self.tracks[0].is_some()
+            && self.tracks[1].is_some()
+    }
+
+    pub(super) fn set_fill_downmix(&mut self, choice: FillDownmix) {
+        self.fill_downmix = Some(choice);
+        self.refresh_sources();
+    }
+
+    /// Re-creates a track's source (keeping its volume) when what it should be decoded to changed:
+    /// the original is matched to the second track's channels, the second track is always a direct mixdown.
+    fn refresh_sources(&mut self) {
+        for slot in [1, 0] {
+            let Some(track) = self.tracks[slot].as_ref() else { continue };
+            let (want, awaiting) = if slot == 0 {
+                plan_original(&track.stream, self.tracks[1].as_ref().map(|t| &t.stream), self.fill_downmix).decode()
+            } else {
+                (None, false)
+            };
+            if track.matched == want && track.awaiting_downmix == awaiting {
+                continue;
+            }
+            let (path, stream) = (track.path.clone(), track.stream.clone());
+            let new = if awaiting {
+                // Dropping the old track cancels its decode.
+                Self::make_placeholder(&path, &stream)
+            } else {
+                let ctx = self.ctx_handle();
+                let Some(new) = self.make_source(&path, &stream, want, &ctx) else { continue };
+                new
+            };
+            if let Some(old) = self.tracks[slot].replace(new) {
+                self.cache.forget_source(old.source.id());
+            }
+        }
+    }
+
+    fn load_track_keep_choice(&mut self, slot: usize, path: PathBuf, stream: AudioStream) {
         let ctx = self.ctx_handle();
-        let Some(track) = self.make_source(&path, &stream, &ctx) else { return };
+        let (matched, awaiting) = if slot == 0 {
+            plan_original(&stream, self.tracks[1].as_ref().map(|t| &t.stream), self.fill_downmix).decode()
+        } else {
+            (None, false)
+        };
+        if let (0, Some(m), Some(dub)) = (slot, &matched, self.tracks[1].as_ref()) {
+            if m.downmix == FillDownmix::Ffmpeg && stream.channels > dub.stream.channels && self.fill_downmix.is_none() {
+                crate::console::log(format!(
+                    "no Dolby downmix from {} to {} channels, using ffmpeg's conversion for the original",
+                    if stream.layout.is_empty() { "an unknown layout" } else { &stream.layout },
+                    dub.stream.channels
+                ));
+            }
+        }
+        let track = if awaiting {
+            Self::make_placeholder(&path, &stream)
+        } else {
+            let Some(track) = self.make_source(&path, &stream, matched, &ctx) else { return };
+            track
+        };
         if let Some(old) = self.tracks[slot].take() {
             self.cache.forget_source(old.source.id());
         }
@@ -525,40 +644,18 @@ impl PitchApp {
         }
         self.info(format!("Opened {} ({})", track.name, track.stream.describe()));
         self.tracks[slot] = Some(track);
+        if slot == 1 {
+            self.refresh_sources();
+        }
     }
 
     fn ctx_handle(&self) -> egui::Context {
         self.ctx.clone()
     }
 
-    fn set_decode(&mut self, mode: DecodeMode, rate: u32) {
-        let reopen = self.cfg.decode_mode != mode || (mode == DecodeMode::Upfront && self.cfg.upfront_rate != rate);
-        let rate_changed = self.cfg.upfront_rate != rate;
-        self.cfg.decode_mode = mode;
-        self.cfg.upfront_rate = rate;
-        if mode == DecodeMode::Upfront && (reopen || rate_changed) {
-            self.cfg.max_frequency = rate / 2;
-        }
-        if !reopen {
-            return;
-        }
-        let ctx = self.ctx_handle();
-        for slot in 0..2 {
-            if let Some(old) = self.tracks[slot].take() {
-                self.cache.forget_source(old.source.id());
-                self.tracks[slot] = self.make_source(&old.path, &old.stream, &ctx).map(|mut t| {
-                    t.volume_db = old.volume_db;
-                    t
-                });
-            }
-        }
-        self.last_key = None;
-    }
-
     /// Restores every setting except the ffmpeg path, last folder and window size.
     fn reset_to_defaults(&mut self) {
         let d = Config::default();
-        self.set_decode(d.decode_mode, d.upfront_rate);
         let keep = (
             std::mem::take(&mut self.cfg.ffmpeg_path),
             std::mem::take(&mut self.cfg.last_dir),
@@ -582,6 +679,7 @@ impl PitchApp {
                 self.cache.forget_source(old.source.id());
             }
         }
+        self.fill_downmix = None;
         self.texture = None;
         self.shown_view = None;
         self.last_key = None;
@@ -618,7 +716,7 @@ impl PitchApp {
 
     /// Back to one segment with the current offset.
     fn clear_cuts(&mut self) {
-        self.edit = Edit::new(self.offset);
+        self.edit = Edit { original_fx: self.edit.original_fx, ..Edit::new(self.offset) };
         self.active = 0;
         self.active_pos = self.pos;
         self.cut_mode = false;
@@ -831,8 +929,14 @@ impl PitchApp {
 
     // ---------------------------------------------------------------- playback
 
-    /// P / O / L: plays from the mouse position, or from the position line when the mouse is not over the picture.
-    fn play(&mut self, which: Which, filter: Filter) {
+    /// P: plays from the mouse position, or from the position line when the mouse is not over the picture.
+    /// Selects the play mode (as the combo does) and plays with it from the usual start point.
+    fn play_mode(&mut self, mode: PlayMode) {
+        self.cfg.play_mode = mode;
+        self.play(Which::Both);
+    }
+
+    fn play(&mut self, which: Which) {
         self.sync_edit();
         if self.play_rx.is_some() {
             return;
@@ -845,16 +949,23 @@ impl PitchApp {
             Which::Both => tracks.iter().any(Option::is_some),
         };
         if !needed {
-            self.error("Open the track to play it.");
-            return;
-        }
-        if filter != Filter::None && tracks.iter().any(Option::is_none) {
-            self.error("O and L compare the tracks: open both.");
+            if which == Which::Original && self.original_waiting() {
+                self.error("The original waits for the downmix choice.");
+            } else {
+                self.error("Open the track to play it.");
+            }
             return;
         }
         if self.player.is_none() {
             match playback::Player::open() {
-                Ok(p) => self.player = Some(p),
+                Ok(p) => {
+                    if self.muted {
+                        p.set_silent();
+                    } else {
+                        p.set_volume_db(self.cfg.play_volume_db);
+                    }
+                    self.player = Some(p);
+                }
                 Err(e) => {
                     self.error(e);
                     return;
@@ -862,19 +973,15 @@ impl PitchApp {
             }
         }
         let out_rate = self.player.as_ref().map_or(48_000, |p| p.rate());
-        let volumes = [0, 1].map(|i| self.tracks[i].as_ref().map_or(0.0, |t| t.volume_db));
-        let gains = volumes.map(|v| 10f32.powf(v / 20.0));
         let req = playback::Request {
             tracks,
             start: self.hover_t.unwrap_or(self.pos),
             seconds: self.cfg.play_seconds,
             out_rate,
             which,
-            filter,
             edit: self.edit.clone(),
             ratio: self.ratio,
             mode: self.cfg.stretch_mode,
-            gains,
             split: self.cfg.play_mode == PlayMode::Split,
         };
         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -922,7 +1029,36 @@ impl PitchApp {
 
     // ---------------------------------------------------------------- export
 
+    /// Ctrl+E: opens the export window.
     fn export_dialog(&mut self) {
+        if self.exporting.is_some() {
+            return;
+        }
+        self.sync_edit();
+        let Some(track) = self.tracks[1].as_ref() else {
+            self.error("Open the second track to export it.");
+            return;
+        };
+        if self.original_waiting() {
+            self.error("The original waits for the downmix choice.");
+            return;
+        }
+        if self.tools.is_none() {
+            self.error("ffmpeg was not found.");
+            return;
+        }
+        if self.cfg.stretch_mode != StretchMode::Untouched && self.tools.as_ref().is_some_and(|t| t.sox.is_none()) {
+            self.error_download("sox was not found: download it with Tools setup, or put it next to hdsync or add it to PATH.");
+            return;
+        }
+        let mut settings = export::Settings::from_config(&self.cfg);
+        settings.fit(track.stream.channels as usize, &track.stream.layout, track.stream.sample_rate);
+        self.export_settings = settings;
+        self.show_export = true;
+    }
+
+    /// "Export..." of the export window: asks for the file and starts the export.
+    fn export_save_dialog(&mut self) {
         if self.exporting.is_some() {
             return;
         }
@@ -935,20 +1071,23 @@ impl PitchApp {
             self.error("ffmpeg was not found.");
             return;
         };
-        if self.cfg.stretch_mode != StretchMode::Untouched && tools.sox.is_none() {
-            self.error_download("sox was not found: download it with Tools setup, or put it next to hdsync or add it to PATH.");
-            return;
-        }
+        let settings = self.export_settings.clone();
+        settings.store(&mut self.cfg);
+        let (label, ext) = (settings.format.label(), settings.format.extension());
         let stem = track.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let mut dialog = rfd::FileDialog::new()
             .set_title("Export the cut second track")
-            .add_filter("WAV", &["wav"])
-            .set_file_name(format!("{stem}_cut.wav"));
+            .add_filter(label, &[ext])
+            .set_file_name(format!("{stem}_cut.{ext}"));
         if let Some(dir) = track.path.parent() {
             dialog = dialog.set_directory(dir);
         }
-        let Some(output) = dialog.save_file() else { return };
-        let job = self.export_job(output.clone());
+        let Some(mut output) = dialog.save_file() else { return };
+        if output.extension().is_none() {
+            output.set_extension(ext);
+        }
+        let mut job = self.export_job(output.clone());
+        job.settings = settings;
         let list = export::project_path(&output, &job.input);
         if let Err(e) = std::fs::write(&list, export::project_text(&job, &self.list_meta())) {
             self.error(format!("Cannot write {}: {e}", list.display()));
@@ -956,6 +1095,7 @@ impl PitchApp {
         }
         match export::start(&tools, job, self.ctx_handle()) {
             Ok(running) => {
+                self.show_export = false;
                 self.info(format!("Exporting to {}", output.display()));
                 self.exporting = Some(running);
             }
@@ -975,7 +1115,9 @@ impl PitchApp {
             output,
             duration: track.duration(),
             original: self.tracks[0].as_ref().map(|t| (t.path.clone(), t.stream.clone())),
-            fill_downmix: self.cfg.fill_downmix,
+            fill_downmix: self.fill_downmix,
+            original_mix: self.tracks[0].as_ref().filter(|t| !t.awaiting_downmix).map(|t| t.source.clone()),
+            settings: export::Settings::from_config(&self.cfg),
         }
     }
 
@@ -1051,14 +1193,23 @@ impl PitchApp {
         };
         let original = project.original.as_ref().map(|(p, s)| open(p, *s)).transpose()?;
         let second = open(&project.second.0, project.second.1)?;
-        for (slot, track) in [(0, original), (1, Some(second))] {
+        // The downmix choice comes from the file (none: asked when needed). The second track goes first, and an
+        // old original is dropped, so the original is decoded once, matched to the new second track.
+        self.fill_downmix = project.original_downmix;
+        if original.is_some() {
+            if let Some(old) = self.tracks[0].take() {
+                self.cache.forget_source(old.source.id());
+            }
+        }
+        for (slot, track) in [(1, Some(second)), (0, original)] {
             if let Some((path, stream)) = track {
                 if let Some(dir) = path.parent() {
                     self.cfg.last_dir = dir.to_string_lossy().into_owned();
                 }
-                self.load_track(slot, path, stream);
+                self.load_track_keep_choice(slot, path, stream);
             }
         }
+        self.refresh_sources();
         if self.tracks[1].is_none() {
             return Err("the second track could not be opened".into());
         }
@@ -1088,7 +1239,27 @@ impl PitchApp {
         let output = job.output.clone();
         self.exporting = None;
         match result {
-            Ok(seconds) => self.info(format!("Exported {} ({})", output.display(), canvas::format_time(seconds, true))),
+            Ok(done) => {
+                let time = canvas::format_time(done.seconds, true);
+                let mut text = format!("Exported {} ({time})", output.display());
+                if done.over > 0 {
+                    let peak = 20.0 * (done.out_peak as f64).log10();
+                    let n = thousands(done.over);
+                    if done.clips {
+                        text += &format!(", {n} samples clipped (peak {peak:+.1} dBFS)");
+                    } else {
+                        text += &format!(", {n} samples over full scale (peak {peak:+.1} dBFS)");
+                    }
+                }
+                if let Some(note) = done.note {
+                    text += &format!(", normalized: {note}");
+                }
+                if done.over > 0 {
+                    self.error(format!("{text}: {}", done.advice));
+                } else {
+                    self.info(text);
+                }
+            }
             Err(e) if e == "cancelled" => self.info("Export cancelled"),
             Err(e) => self.error(format!("Export failed: {e}")),
         }
@@ -1108,6 +1279,10 @@ impl PitchApp {
         }
         if self.tracks.iter().any(Option::is_none) {
             self.error("Open two tracks to search for the delay.");
+            return;
+        }
+        if self.original_waiting() {
+            self.error("The original waits for the downmix choice.");
             return;
         }
         let step = match kind {
@@ -1291,6 +1466,8 @@ impl eframe::App for PitchApp {
             self.open_path(slot, path);
         }
         self.handle_dropped_files(&ctx);
+        #[cfg(target_os = "macos")]
+        self.open_dropped(crate::macos_open::take());
         self.handle_keys(&ctx);
         self.sync_edit();
 
@@ -1316,4 +1493,53 @@ impl eframe::App for PitchApp {
         let ctx = self.ctx.clone();
         self.save_config(&ctx, true);
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(channels: u32, layout: &str) -> AudioStream {
+        AudioStream {
+            audio_index: 0,
+            codec: "x".into(),
+            sample_rate: 48000,
+            channels,
+            layout: layout.into(),
+            profile: String::new(),
+            language: String::new(),
+            title: String::new(),
+            duration: None,
+        }
+    }
+
+    #[test]
+    fn original_plan() {
+        let (o51, st, mono) = (stream(6, "5.1"), stream(2, "stereo"), stream(1, "mono"));
+        let m = |d| OriginalPlan::Match(source::MatchTo { channels: 2, layout: "stereo".into(), downmix: d });
+        assert_eq!(plan_original(&o51, None, None), OriginalPlan::Direct);
+        assert_eq!(plan_original(&st, Some(&st), None), OriginalPlan::Direct);
+        assert_eq!(plan_original(&o51, Some(&st), None), OriginalPlan::Ask);
+        assert_eq!(OriginalPlan::Ask.decode(), (None, true));
+        assert_eq!(OriginalPlan::Direct.decode(), (None, false));
+        assert_eq!(plan_original(&o51, Some(&st), Some(FillDownmix::Dolby)), m(FillDownmix::Dolby));
+        assert_eq!(plan_original(&o51, Some(&st), Some(FillDownmix::Ffmpeg)), m(FillDownmix::Ffmpeg));
+        // no Dolby matrix for quad: ffmpeg without asking
+        assert_eq!(plan_original(&stream(4, "quad"), Some(&st), None), m(FillDownmix::Ffmpeg));
+        // fewer channels: ffmpeg without asking
+        assert_eq!(plan_original(&mono, Some(&st), None), m(FillDownmix::Ffmpeg));
+    }
+}
+
+/// 1234567 as "1,234,567".
+fn thousands(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }

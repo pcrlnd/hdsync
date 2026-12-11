@@ -22,6 +22,7 @@
 //! The output at `t` is the sum over segments of gain(t) times the second track
 //! read with the segment's offset, plus fill_gain(t) times the original track.
 
+pub use crate::drc::OriginalFx;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,13 +63,11 @@ pub struct GapFill {
     pub fade: f64,
     /// Original: crossfade length at both ends of the fill (0..=2).
     pub crossfade: f64,
-    /// Original: level of the fill in dB (-24..=12).
-    pub level_db: f32,
 }
 
 impl Default for GapFill {
     fn default() -> Self {
-        Self { mode: GapMode::Silence, fade: FADE, crossfade: 0.2, level_db: 0.0 }
+        Self { mode: GapMode::Silence, fade: FADE, crossfade: 0.2 }
     }
 }
 
@@ -81,6 +80,8 @@ pub struct Edit {
     pub offsets: Vec<f64>,
     /// How each cut is filled when its join is a gap (`cuts.len()` entries).
     pub gaps: Vec<GapFill>,
+    /// Gain and compressor of every original fill.
+    pub original_fx: OriginalFx,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,8 +111,8 @@ pub struct Join {
     pub fill_in: (f64, f64),
     /// Original fill: the crossfade from the fill to the right segment (the fill falls over it).
     pub fill_out: (f64, f64),
-    /// Original fill: its linear level; 0 when the join has no original fill.
-    pub fill_level: f64,
+    /// Whether the join has an original fill.
+    pub has_fill: bool,
 }
 
 /// What is at a timeline position.
@@ -158,17 +159,18 @@ impl Join {
         }
     }
 
-    /// Gain of the original track's fill at `t`, level included (0 unless this is a gap filled from the original).
+    /// Gain of the original track's fill at `t`: the crossfade envelope (0 unless this is a gap filled from the
+    /// original). The original's own gain and compressor come on top of it.
     pub fn fill_gain(&self, t: f64) -> f64 {
-        if self.fill_level <= 0.0 {
+        if !self.has_fill {
             return 0.0;
         }
-        self.fill_level * ramp(t, self.fill_in, true) * ramp(t, self.fill_out, false)
+        ramp(t, self.fill_in, true) * ramp(t, self.fill_out, false)
     }
 
     /// The timeline range in which the fill can be heard, if this join has one.
     pub fn fill_range(&self) -> Option<(f64, f64)> {
-        (self.fill_level > 0.0).then_some((self.fill_in.0, self.fill_out.1))
+        self.has_fill.then_some((self.fill_in.0, self.fill_out.1))
     }
 
     /// Where the left segment can still be heard until.
@@ -193,7 +195,7 @@ impl Join {
 impl Edit {
     /// One segment with `offset`, no cuts.
     pub fn new(offset: f64) -> Self {
-        Self { cuts: Vec::new(), offsets: vec![offset], gaps: Vec::new() }
+        Self { cuts: Vec::new(), offsets: vec![offset], gaps: Vec::new(), original_fx: OriginalFx::default() }
     }
 
     /// Number of segments.
@@ -230,7 +232,7 @@ impl Edit {
             mode: GapMode::Silence,
             fill_in: (e, e),
             fill_out: (s, s),
-            fill_level: 0.0,
+            has_fill: false,
         };
         if (s - e).abs() <= SAME {
             return Join { s: e, fill_out: (e, e), ..plain(JoinKind::Seamless, (e, e), (e, e)) };
@@ -255,7 +257,7 @@ impl Edit {
             if fill.mode == GapMode::Original {
                 join.fill_in = join.a_fade;
                 join.fill_out = join.b_fade;
-                join.fill_level = 10f64.powf(fill.level_db.clamp(-24.0, 12.0) as f64 / 20.0);
+                join.has_fill = true;
             }
             join
         } else {
@@ -369,7 +371,7 @@ impl Edit {
     }
 
     /// Total linear gain of the original track's fills at `t` (the sum over the gaps filled from the
-    /// original, level included). Looks only at the joins around `t`, so it is cheap.
+    /// original). Looks only at the joins around `t`, so it is cheap.
     pub fn fill_gain(&self, t: f64) -> f32 {
         let k0 = self.near(t);
         let sum: f64 = (k0.saturating_sub(3)..(k0 + 3).min(self.cuts.len()))
@@ -496,7 +498,9 @@ pub struct Progress {
 /// Reads interleaved little-endian f32 frames of the stretched second track from `input` (`rate` frames per
 /// second), applies `edit` and writes interleaved f32 to `output`: output frame `n` is the sum over segments of
 /// gain(n / rate) times source frame `n + round(offset * rate)`, plus fill_gain(n / rate) times frame `n` of
-/// `original` (the original track, not stretched; without it the fills are silent). The output ends where the
+/// `original` (the original track, not stretched; without it the fills are silent), times the gain of `drc` at
+/// that time (the compressor and gain of the original's fills, advanced from the start of the original as the
+/// output advances; without it only `edit.original_fx`'s static gain applies). The output ends where the
 /// source ends in the last segment. Returns the number of frames written.
 pub fn render<R: Read, W: Write>(
     edit: &Edit,
@@ -504,6 +508,7 @@ pub fn render<R: Read, W: Write>(
     channels: usize,
     input: R,
     original: Option<Box<dyn Read + Send>>,
+    mut drc: Option<&mut crate::drc::GainCurve>,
     output: &mut W,
     progress: &Progress,
 ) -> io::Result<u64> {
@@ -557,7 +562,11 @@ pub fn render<R: Read, W: Write>(
             if let Some(o) = &orig {
                 let g: f64 = block_fills.iter().map(|j| j.fill_gain(t)).sum();
                 if g > 0.0 {
-                    o.add(n, g as f32, &mut frame);
+                    let fx = match drc.as_mut() {
+                        Some(c) => c.gain_at(t),
+                        None => edit.original_fx.static_gain(),
+                    };
+                    o.add(n, g as f32 * fx, &mut frame);
                 }
             }
             for s in &frame {
@@ -590,7 +599,7 @@ mod tests {
     const RATE: u32 = 1000;
 
     fn edit(cuts: &[f64], offsets: &[f64]) -> Edit {
-        Edit { cuts: cuts.to_vec(), offsets: offsets.to_vec(), gaps: vec![GapFill::default(); cuts.len()] }
+        Edit { cuts: cuts.to_vec(), offsets: offsets.to_vec(), gaps: vec![GapFill::default(); cuts.len()], original_fx: OriginalFx::default() }
     }
 
     fn filled(cuts: &[f64], offsets: &[f64], fill: GapFill) -> Edit {
@@ -600,7 +609,7 @@ mod tests {
     fn run(edit: &Edit, rate: u32, src: &[f32]) -> Vec<f32> {
         let bytes: Vec<u8> = src.iter().flat_map(|s| s.to_le_bytes()).collect();
         let mut out = Vec::new();
-        render(edit, rate, 1, &bytes[..], None, &mut out, &Progress::default()).unwrap();
+        render(edit, rate, 1, &bytes[..], None, None, &mut out, &Progress::default()).unwrap();
         out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
     }
 
@@ -609,7 +618,7 @@ mod tests {
         let bytes: Vec<u8> = src.iter().flat_map(|s| s.to_le_bytes()).collect();
         let orig: Vec<u8> = original.iter().flat_map(|s| s.to_le_bytes()).collect();
         let mut out = Vec::new();
-        render(edit, rate, 1, &bytes[..], Some(Box::new(io::Cursor::new(orig))), &mut out, &Progress::default()).unwrap();
+        render(edit, rate, 1, &bytes[..], Some(Box::new(io::Cursor::new(orig))), None, &mut out, &Progress::default()).unwrap();
         out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
     }
 
@@ -764,11 +773,6 @@ mod tests {
         e.gains(7.9, &mut g);
         let (a, f) = (g[0].1 as f64, e.fill_gain(7.9) as f64);
         assert!((a * a + f * f - 1.0).abs() < 1e-5);
-        // Level.
-        let quiet = filled(&[8.0], &[0.0, -1.0], GapFill { level_db: -6.0, ..fill });
-        assert!((quiet.fill_gain(8.5) as f64 - 10f64.powf(-6.0 / 20.0)).abs() < 1e-6);
-        let loud = filled(&[8.0], &[0.0, -1.0], GapFill { level_db: 12.0, ..fill });
-        assert!((loud.fill_gain(8.5) as f64 - 10f64.powf(12.0 / 20.0)).abs() < 1e-5);
 
         // Export: a silent second track and a constant original (over several blocks).
         let second = vec![0f32; 20_000];

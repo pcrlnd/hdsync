@@ -2,6 +2,7 @@
 
 use crate::config::{ColorScheme, Envelope, StretchMode};
 use crate::cut::Edit;
+use crate::drc::GainEnvelope;
 use crate::source::SampleSource;
 use crate::spectrum::{self, Column, ColumnCache};
 use crossbeam_channel::{Receiver, Sender};
@@ -31,8 +32,6 @@ pub struct View {
     pub window_ms: f32,
     pub brightness: f32,
     pub envelope: Envelope,
-    /// Gain in dB added to each track's level meter (peak normalisation).
-    pub gain_db: [f32; 2],
     /// Colours of the two tracks.
     pub scheme: ColorScheme,
     /// Colours of the custom scheme: original, overlap, second track.
@@ -43,8 +42,10 @@ pub struct View {
     pub low_at_top: bool,
     /// Level meter bars grow downward from the top edge.
     pub meter_down: bool,
-    /// Level meter rows come first (above the spectrogram).
-    pub meter_on_top: bool,
+    /// Level meter bars show the linear amplitude instead of dB.
+    pub meter_linear: bool,
+    /// Pane order from top to bottom: 0 = spectrogram, 1 = level meter, 2 = waveform (hidden panes have 0 rows).
+    pub pane_order: [usize; 3],
     /// Visible part of the frequency axis in normalised axis space (0 = low end, 1 = fmax).
     pub u_lo: f64,
     pub u_hi: f64,
@@ -69,6 +70,11 @@ impl View {
 
     /// Timeline time of column `c` out of `cols`.
     pub fn column_time(&self, c: usize, cols: usize) -> f64 {
+        self.column_time_at(c as i64, cols)
+    }
+
+    /// Like [`Self::column_time`] for columns outside the picture (negative or past the last one).
+    pub fn column_time_at(&self, c: i64, cols: usize) -> f64 {
         self.pos + (c as f64 - (cols / 2) as f64) * self.step
     }
 
@@ -102,6 +108,8 @@ pub struct Request {
     pub cols: usize,
     pub spec_rows: usize,
     pub env_rows: usize,
+    /// Waveform rows. A pane that is hidden has 0 rows; the panes are stacked in `view.pane_order`.
+    pub wave_rows: usize,
     pub view: View,
     pub tracks: Tracks,
 }
@@ -138,6 +146,8 @@ impl Renderer {
                         return;
                     }
                     ctx.request_repaint();
+                    // Warm the cache just outside the picture; abandoned as soon as a newer request waits.
+                    preload(&cache, &req, &|| !req_rx.is_empty());
                 }
             })
             .expect("spawn renderer");
@@ -302,10 +312,187 @@ fn scale_215(c: Color32) -> Color32 {
     Color32::from_rgb(s(c.r()), s(c.g()), s(c.b()))
 }
 
+/// The gain of the original's fill at timeline time `t`: the crossfade envelope times the original's gain and
+/// compressor. Where the compressor's gain curve is not computed yet (or it is off) only the static gain counts.
+fn fill_gain(view: &View, env: Option<&GainEnvelope>, t: f64) -> f32 {
+    let fade = view.edit.fill_gain(t);
+    if fade <= 0.0 {
+        return 0.0;
+    }
+    fade * original_gain(view, env, t)
+}
+
+/// The gain of the original track itself at timeline time `t` (level meter and waveform; the spectrogram of
+/// the original stays unchanged): the compressor's gain curve, or the static gain where the
+/// curve is not computed yet or the compressor is off.
+fn original_gain(view: &View, env: Option<&GainEnvelope>, t: f64) -> f32 {
+    env.and_then(|e| e.gain_at(t)).unwrap_or_else(|| view.edit.original_fx.static_gain())
+}
+
+/// One cache entry a column needs.
+struct PartReq<'a> {
+    /// Gain of this part in the column.
+    gain: f32,
+    /// True for the original's part that fills a gap of the second track.
+    from_original: bool,
+    src: &'a dyn SampleSource,
+    center: f64,
+    n: usize,
+    squeeze: f64,
+}
+
+/// The cache entries the column at timeline time `t` of `track` is made of (see `render`).
+/// Shared by the visible render and the preload so both use identical cache keys.
+fn column_parts<'a>(
+    view: &View,
+    track: usize,
+    t: f64,
+    src: &'a dyn SampleSource,
+    original: Option<&'a dyn SampleSource>,
+    env: Option<&GainEnvelope>,
+) -> Vec<PartReq<'a>> {
+    let rate = src.rate();
+    let n = spectrum::fft_size(rate, view.window_ms);
+    let squeeze = view.squeeze(track);
+    let part = |gain: f32, offset: f64| PartReq {
+        gain,
+        from_original: false,
+        src,
+        center: view.source_time(track, t, offset) * rate as f64,
+        n,
+        squeeze,
+    };
+    if track == 0 {
+        return vec![part(1.0, 0.0)];
+    }
+    let mut gains = Vec::new();
+    view.edit.gains(t, &mut gains);
+    let mut parts: Vec<PartReq> = gains.into_iter().map(|(k, g)| part(g, view.edit.offsets[k])).collect();
+    let fill = fill_gain(view, env, t);
+    if let (Some(orig), true) = (original, fill > 0.0) {
+        let rate0 = orig.rate();
+        parts.push(PartReq {
+            gain: fill,
+            from_original: true,
+            src: orig,
+            center: t * rate0 as f64,
+            n: spectrum::fft_size(rate0, view.window_ms),
+            squeeze: 1.0,
+        });
+    }
+    parts
+}
+
+/// Fills the cache for `ceil(10%)` of the visible width left and right of the picture, with the
+/// same keys those columns get once scrolled into view. Builds no pixels, never waits for
+/// decoding, and stops as soon as `abort` says so.
+fn preload(cache: &ColumnCache, req: &Request, abort: &(dyn Fn() -> bool + Sync)) {
+    if req.spec_rows + req.env_rows == 0 {
+        return;
+    }
+    let view = &req.view;
+    let cols = req.cols.max(1);
+    let extra = (cols as f64 * 0.10).ceil() as i64;
+    let original = req.tracks[0].as_ref().map(|s| s.as_ref());
+    // Nearest to the picture first, so an abandoned preload still covers the first scrolled pixels.
+    let positions: Vec<i64> = (0..extra).flat_map(|i| [-1 - i, cols as i64 + i]).collect();
+    for track in 0..2 {
+        let Some(src) = req.tracks[track].as_ref() else { continue };
+        for batch in positions.chunks(64) {
+            if abort() {
+                return;
+            }
+            batch.par_iter().for_each(|&c| {
+                if abort() {
+                    return;
+                }
+                let t = view.column_time_at(c, cols);
+                for p in column_parts(view, track, t, src.as_ref(), original, None) {
+                    let _ = cache.get(p.src, p.center, p.n, p.squeeze, false);
+                }
+            });
+        }
+    }
+}
+
+/// What one track shows in one waveform column.
+#[derive(Clone, Copy)]
+enum WaveCol {
+    /// Nothing (no track, a silent gap, outside the file).
+    None,
+    /// Some of the audio is not decoded yet.
+    Pending,
+    /// Lowest and highest sample, -1..=1.
+    Bar(f32, f32),
+}
+
+/// The waveform column at timeline time `t` of `track`, made of the same parts as the spectrogram column
+/// (`column_parts`): track 1; the audible segments of track 2 (read at `view.source_time`, so offsets and
+/// stretch apply) with their gains; the original's fill with fill gain x the original's gain and compressor. The parts add up: a
+/// fade scales a part's samples, so does the gain of a part that overlaps another.
+/// `own` is the track's source and its summary; `original` the same for the original.
+fn wave_column(
+    view: &View,
+    track: usize,
+    t: f64,
+    own: (&dyn SampleSource, &crate::wave::Summary),
+    original: Option<(&dyn SampleSource, &crate::wave::Summary)>,
+    env: Option<&GainEnvelope>,
+) -> WaveCol {
+    use crate::wave::Span;
+    let half = view.step / 2.0;
+    let (mut lo_sum, mut hi_sum) = (0f32, 0f32);
+    let (mut any, mut pending) = (false, false);
+    let mut add = |gain: f32, src: &dyn SampleSource, sum: &crate::wave::Summary, a: f64, b: f64| {
+        // Whole samples; a column narrower than a few samples also takes the one before, so the line stays connected.
+        let (mut lo, mut hi) = (a.floor() as i64, b.floor() as i64);
+        if hi <= lo {
+            hi = lo + 1;
+        }
+        if hi - lo < 3 {
+            lo -= 1;
+        }
+        match sum.range(src, lo, hi) {
+            Span::Pending => pending = true,
+            Span::Empty => {}
+            Span::Range(mn, mx) => {
+                lo_sum += gain * mn;
+                hi_sum += gain * mx;
+                any = true;
+            }
+        }
+    };
+    let (src, sum) = own;
+    let rate = src.rate() as f64;
+    if track == 0 {
+        add(original_gain(view, env, t), src, sum, (t - half) * rate, (t + half) * rate);
+    } else {
+        let mut gains = Vec::new();
+        view.edit.gains(t, &mut gains);
+        for (k, g) in gains {
+            let off = view.edit.offsets[k];
+            add(g, src, sum, view.source_time(track, t - half, off) * rate, view.source_time(track, t + half, off) * rate);
+        }
+        let fill = fill_gain(view, env, t);
+        if let (Some((orig, orig_sum)), true) = (original, fill > 0.0) {
+            let rate0 = orig.rate() as f64;
+            add(fill, orig, orig_sum, (t - half) * rate0, (t + half) * rate0);
+        }
+    }
+    if pending {
+        WaveCol::Pending
+    } else if any {
+        WaveCol::Bar(lo_sum.clamp(-1.0, 1.0), hi_sum.clamp(-1.0, 1.0))
+    } else {
+        WaveCol::None
+    }
+}
+
 fn render(cache: &ColumnCache, req: &Request) -> Output {
     let view = &req.view;
     let cols = req.cols.max(1);
-    let rows = req.spec_rows + req.env_rows;
+    let top_rows = req.spec_rows + req.env_rows;
+    let rows = top_rows + req.wave_rows;
 
     // Per column and track: the parts that make up the column, each with its gain
     // (the original has one part; the second track one per audible segment, none in a silent gap, and one
@@ -314,51 +501,79 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
     let mut slots: [Vec<Parts>; 2] = [Vec::new(), Vec::new()];
     let mut maps: [Vec<RowBins>; 2] = [Vec::new(), Vec::new()];
     let original = req.tracks[0].clone();
+    // The compressor's gain curve of the original, when an original is loaded and the compressor is on
+    // (the original itself in the level meter and waveform, and its fills, use it).
+    let env = original
+        .as_ref()
+        .and_then(|o| cache.envelopes.get(o, &view.edit.original_fx));
+    let env_ref = env.as_deref();
     for (track, src) in req.tracks.iter().enumerate() {
         let Some(src) = src else {
             slots[track] = (0..cols).map(|_| Vec::new()).collect();
             continue;
         };
         src.cancel_queued();
+        // Only the waveform is shown: no spectra are needed.
+        if top_rows == 0 {
+            slots[track] = (0..cols).map(|_| Vec::new()).collect();
+            continue;
+        }
         let rate = src.rate();
         let n = spectrum::fft_size(rate, view.window_ms);
-        let squeeze = view.squeeze(track);
         maps[track] = row_map(view, req.spec_rows, n, rate);
         slots[track] = (0..cols)
             .into_par_iter()
             .map(|c| {
                 let t = view.column_time(c, cols);
-                let fetch = |offset: f64| match cache.get(src.as_ref(), view.source_time(track, t, offset) * rate as f64, n, squeeze, false) {
-                    Some(col) => Slot::Ready(col),
-                    None => Slot::Pending,
-                };
-                if track == 0 {
-                    return vec![(1.0, fetch(0.0), false)];
-                }
-                let mut gains = Vec::new();
-                view.edit.gains(t, &mut gains);
-                let mut parts: Parts = gains.into_iter().map(|(k, g)| (g, fetch(view.edit.offsets[k]), false)).collect();
-                let fill = view.edit.fill_gain(t);
-                if let (Some(orig), true) = (&original, fill > 0.0) {
-                    let rate0 = orig.rate();
-                    let n0 = spectrum::fft_size(rate0, view.window_ms);
-                    let slot = match cache.get(orig.as_ref(), t * rate0 as f64, n0, 1.0, false) {
-                        Some(col) => Slot::Ready(col),
-                        None => Slot::Pending,
-                    };
-                    parts.push((fill, slot, true));
-                }
-                parts
+                column_parts(view, track, t, src.as_ref(), original.as_deref(), env_ref)
+                    .into_iter()
+                    .map(|p| {
+                        let slot = match cache.get(p.src, p.center, p.n, p.squeeze, false) {
+                            Some(col) => Slot::Ready(col),
+                            None => Slot::Pending,
+                        };
+                        (p.gain, slot, p.from_original)
+                    })
+                    .collect()
             })
             .collect();
     }
-    let complete = slots.iter().flatten().flatten().all(|(_, s, _)| !matches!(s, Slot::Pending));
+    // Not complete until the compressor's gain curve is: the picture is drawn again when it is ready.
+    let complete = slots.iter().flatten().flatten().all(|(_, s, _)| !matches!(s, Slot::Pending)) && env.as_ref().is_none_or(|e| e.is_complete());
+
+    // Waveform: per column and track the lowest and highest sample.
+    let mut wave: [Vec<WaveCol>; 2] = [Vec::new(), Vec::new()];
+    if req.wave_rows > 0 {
+        let sums: [Option<Arc<crate::wave::Summary>>; 2] = [0, 1].map(|i| {
+            req.tracks[i].as_ref().map(|src| {
+                let sum = cache.waves.summary(src.id());
+                sum.extend(src.as_ref());
+                sum
+            })
+        });
+        let orig = req.tracks[0].as_deref().zip(sums[0].as_deref());
+        for track in 0..2 {
+            wave[track] = match (req.tracks[track].as_deref(), sums[track].as_deref()) {
+                (Some(src), Some(sum)) => (0..cols)
+                    .into_par_iter()
+                    .map(|c| wave_column(view, track, view.column_time(c, cols), (src, sum), orig, env_ref))
+                    .collect(),
+                _ => vec![WaveCol::None; cols],
+            };
+        }
+    }
+    let complete = complete && !wave.iter().flatten().any(|w| matches!(w, WaveCol::Pending));
 
     let mut pixels = vec![Color32::BLACK; cols * rows];
     let brightness = view.brightness;
     let light = view.light;
     let env_rows = req.env_rows;
-    let env_level = |parts: &Parts, gain_db: f32| -> f32 {
+    // `mg`: gain of the column in the meter (the original's gain and compressor for track 0, else 1). The
+    // spectrogram pixels never use it.
+    let env_level = |parts: &Parts, mg: f32| -> f32 {
+        if mg <= 0.0 {
+            return 0.0;
+        }
         let db_of = |col: &Column| match view.envelope {
             Envelope::Rms => Some(col.rms_db),
             Envelope::Peak => Some(col.peak_db),
@@ -366,7 +581,7 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
         };
         let db = match parts.as_slice() {
             [(g, Slot::Ready(col), _)] if *g == 1.0 => match db_of(col) {
-                Some(db) => db,
+                Some(db) => db + 20.0 * mg.log10(),
                 None => return 0.0,
             },
             // Several parts (or a fade): add the amplitudes, weighted by the gains.
@@ -383,15 +598,19 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
                 if amp <= 0.0 {
                     return 0.0;
                 }
-                20.0 * amp.log10()
+                20.0 * (amp * mg).log10()
             }
         };
-        let db = db + gain_db;
-        ((db + ENV_RANGE_DB) / ENV_RANGE_DB).clamp(0.0, 1.0) * env_rows as f32
+        let frac = if view.meter_linear { 10f32.powf(db / 20.0) } else { (db + ENV_RANGE_DB) / ENV_RANGE_DB };
+        frac.clamp(0.0, 1.0) * env_rows as f32
     };
     let levels: [Vec<f32>; 2] = [
-        slots[0].iter().map(|s| env_level(s, view.gain_db[0])).collect(),
-        slots[1].iter().map(|s| env_level(s, view.gain_db[1])).collect(),
+        slots[0]
+            .iter()
+            .enumerate()
+            .map(|(c, s)| env_level(s, original_gain(view, env_ref, view.column_time(c, cols))))
+            .collect(),
+        slots[1].iter().map(|s| env_level(s, 1.0)).collect(),
     ];
 
     // Overlap colour of the hdaudio-tools schemes and palette of the hdsync / custom schemes.
@@ -422,11 +641,45 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
         ([c1, c2, both], bg)
     };
 
-    let spec_first = !view.meter_on_top;
+    // First image row of each pane [spectrogram, level meter, waveform].
+    let pane_rows = [req.spec_rows, req.env_rows, req.wave_rows];
+    let mut starts = [0usize; 3];
+    let mut acc = 0;
+    for &p in &view.pane_order {
+        starts[p] = acc;
+        acc += pane_rows[p];
+    }
     pixels.par_chunks_mut(cols).enumerate().for_each(|(y, line)| {
-        let in_spec = if spec_first { y < req.spec_rows } else { y >= env_rows };
-        if in_spec {
-            let y = if spec_first { y } else { y - env_rows };
+        let pane = (0..3).find(|&p| y >= starts[p] && y < starts[p] + pane_rows[p]).unwrap_or(0);
+        if pane == 2 {
+            // Waveform: a bar from the lowest to the highest sample around the centre line.
+            let half = req.wave_rows as f32 / 2.0;
+            let centre = (y - starts[2]) as f32 + 0.5;
+            let lit = |w: WaveCol| match w {
+                WaveCol::Bar(lo, hi) => {
+                    let (mut top, mut bottom) = (half - hi * half, half - lo * half);
+                    if bottom - top < 1.0 {
+                        let mid = (top + bottom) / 2.0;
+                        (top, bottom) = (mid - 0.5, mid + 0.5);
+                    }
+                    centre >= top && centre < bottom
+                }
+                _ => false,
+            };
+            for (c, px) in line.iter_mut().enumerate() {
+                let (w0, w1) = (wave[0][c], wave[1][c]);
+                let pending = matches!(w0, WaveCol::Pending) || matches!(w1, WaveCol::Pending);
+                *px = match (lit(w0), lit(w1)) {
+                    (false, false) => if pending { spec_bg(true) } else { meter_bg },
+                    (true, false) => meter[0],
+                    (false, true) => meter[1],
+                    (true, true) => meter[2],
+                };
+            }
+            return;
+        }
+        if pane == 0 {
+            let y = y - starts[0];
             let m0 = maps[0].get(y).copied().unwrap_or(RowBins::None);
             let m1 = maps[1].get(y).copied().unwrap_or(RowBins::None);
             for (c, px) in line.iter_mut().enumerate() {
@@ -450,7 +703,7 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
                 };
             }
         } else {
-            let ey = if spec_first { y - req.spec_rows } else { y };
+            let ey = y - starts[1];
             // Distance of this row from the edge the bars grow from.
             let dist = if view.meter_down { (ey + 1) as f32 } else { (env_rows - ey) as f32 };
             for (c, px) in line.iter_mut().enumerate() {
@@ -523,17 +776,17 @@ mod tests {
             window_ms: 43.0,
             brightness: 32.0,
             envelope: Envelope::Rms,
-            gain_db: [0.0; 2],
             scheme: ColorScheme::HdaudioTools,
             custom: [Color32::BLACK; 3],
             light: false,
             low_at_top: true,
             meter_down: false,
-            meter_on_top: false,
+            meter_linear: false,
+            pane_order: [0, 1, 2],
             u_lo: 0.0,
             u_hi: 1.0,
         };
-        let req = Request { generation: 1, cols: 1600, spec_rows: 700, env_rows: 90, view, tracks };
+        let req = Request { generation: 1, cols: 1600, spec_rows: 700, env_rows: 90, wave_rows: 0, view, tracks };
         let cold_start = Instant::now();
         let mut out = render(&cache, &req);
         let cold = cold_start.elapsed();
@@ -575,17 +828,17 @@ mod tests {
                 window_ms: 43.0,
                 brightness: 32.0,
                 envelope: Envelope::Rms,
-            gain_db: [0.0; 2],
                 scheme: ColorScheme::HdaudioTools,
                 custom: [Color32::BLACK; 3],
                 light: false,
                 low_at_top: true,
                 meter_down: false,
-                meter_on_top: false,
+                meter_linear: false,
+                pane_order: [0, 1, 2],
                 u_lo: 0.0,
                 u_hi: 1.0,
             };
-            let req = Request { generation: 1, cols, spec_rows, env_rows: 0, view, tracks: tracks.clone() };
+            let req = Request { generation: 1, cols, spec_rows, env_rows: 0, wave_rows: 0, view, tracks: tracks.clone() };
             let out = render(&cache, &req);
             assert!(out.complete);
             let stats = |y0: usize, y1: usize| {

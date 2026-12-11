@@ -6,12 +6,14 @@ mod cli;
 mod config;
 mod console;
 mod cut;
+mod drc;
 mod export;
 mod ffmpeg;
 mod fps;
 mod history;
 mod icons;
-mod loudness;
+#[cfg(target_os = "macos")]
+mod macos_open;
 mod markup;
 mod playback;
 mod project;
@@ -21,12 +23,15 @@ mod source;
 mod spectrum;
 mod tools;
 mod update;
+mod wave;
 #[cfg(test)]
 mod testutil;
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "macos")]
+    macos_open::install();
     source::migrate_legacy_cache();
     let args = cli::parse();
     if args.get_tools {

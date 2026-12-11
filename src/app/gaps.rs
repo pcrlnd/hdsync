@@ -2,7 +2,8 @@
 //! section of the cut menu) and the popup itself.
 
 use super::PitchApp;
-use crate::cut::{GapFill, GapMode};
+use crate::cut::{GapFill, GapMode, OriginalFx};
+use crate::drc;
 use eframe::egui::{self, Key};
 
 /// A length in ms (stored in seconds) as a drag value, in a grid row.
@@ -64,15 +65,85 @@ pub(super) fn gap_controls(ui: &mut egui::Ui, fill: &mut GapFill, active: bool) 
         egui::Grid::new(base.with("gap_original_grid")).num_columns(2).show(ui, |ui| {
             let orig = on(GapMode::Original);
             changed |= ms_row(ui, orig, "Crossfade", &mut fill.crossfade, 2000.0, "The fill is heard this long before and after the gap, crossfaded with the segments");
-            ui.add_enabled(orig, egui::Label::new("Level"));
-            changed |= ui.add_enabled(orig, egui::Slider::new(&mut fill.level_db, -24.0..=12.0).step_by(0.5).suffix(" dB")).changed();
-            ui.end_row();
         });
     });
     changed
 }
 
+/// One labelled drag value of the original's gain and compressor, in a grid row.
+fn fx_row(ui: &mut egui::Ui, caption: &str, value: &mut f64, range: (f64, f64), speed: f64, decimals: usize, suffix: &str, hint: &str) -> bool {
+    ui.label(caption);
+    let changed = ui
+        .add(egui::DragValue::new(value).range(range.0..=range.1).speed(speed).max_decimals(decimals).suffix(suffix))
+        .on_hover_text(hint)
+        .changed();
+    ui.end_row();
+    changed
+}
+
+/// The gain and compressor (DRC) of the original track, which apply to every gap filled from the original
+/// (the controls of the Original popup in the bottom bar). The compressor's settings are greyed out while it is off.
+/// True when something changed.
+pub(super) fn original_fx_controls(ui: &mut egui::Ui, fx: &mut OriginalFx) -> bool {
+    let mut changed = false;
+    let base = ui.scope_id();
+    let all = "Applies to every gap filled from the original, in playback and in the export";
+    egui::Grid::new(base.with("original_fx_gain_grid")).num_columns(2).show(ui, |ui| {
+        changed |= fx_row(
+            ui,
+            "Gain",
+            &mut fx.gain_db,
+            drc::GAIN_DB,
+            0.1,
+            1,
+            " dB",
+            &format!("Gain of the original's fills, after the compressor (it does not change how hard it compresses). {all}"),
+        );
+    });
+    changed |= ui
+        .checkbox(&mut fx.drc, "Compress (DRC)")
+        .on_hover_text(format!(
+            "Dynamic range compressor on the original's fills. It listens to the original's mono mixdown. {all}. \
+             Playback starts the compressor up to the pre-roll (10 x (attack + release), 1 to 30 s) before the play \
+             position, so it sounds like the export, which runs it from the start of the file. The panes show the \
+             compressed fills once the compressor's gain curve has been computed (the gain alone until then)"
+        ))
+        .changed();
+    ui.add_enabled_ui(fx.drc, |ui| {
+        egui::Grid::new(base.with("original_fx_drc_grid")).num_columns(2).show(ui, |ui| {
+            changed |= fx_row(ui, "Threshold", &mut fx.threshold_db, drc::THRESHOLD_DB, 0.2, 1, " dB", "Level above which the compressor reduces the gain");
+            changed |= fx_row(ui, "Ratio", &mut fx.ratio, drc::RATIO, 0.05, 2, ":1", "How much the level above the threshold is reduced: 3:1 lets 3 dB over the threshold become 1 dB");
+            changed |= fx_row(ui, "Knee", &mut fx.knee_db, drc::KNEE_DB, 0.1, 1, " dB", "Width of the soft knee around the threshold (0: hard knee)");
+            changed |= fx_row(ui, "Attack", &mut fx.attack_ms, drc::ATTACK_MS, 0.2, 1, " ms", "How fast the gain goes down when the level rises");
+            changed |= fx_row(ui, "Release", &mut fx.release_ms, drc::RELEASE_MS, 2.0, 0, " ms", "How fast the gain comes back up when the level falls");
+        });
+    });
+    if changed {
+        *fx = fx.clamped();
+    }
+    changed
+}
+
 impl PitchApp {
+    /// The gain and compressor of the original's fills as the contents of a popup, writing to
+    /// `self.edit.original_fx` the way a gap's settings are written (one undo step per drag or click).
+    pub(super) fn original_fx_ui(&mut self, ui: &mut egui::Ui, enabled: bool) {
+        let mut fx = self.edit.original_fx;
+        let changed = ui.add_enabled_ui(enabled, |ui| original_fx_controls(ui, &mut fx)).inner;
+        if changed {
+            let dragging = ui.ctx().input(|i| i.pointer.any_down());
+            if dragging {
+                self.record_held(crate::history::Kind::OriginalFx);
+            } else {
+                self.record_new(crate::history::Kind::OriginalFx);
+            }
+            self.edit.original_fx = fx;
+        }
+        if ui.ctx().input(|i| i.pointer.any_released()) {
+            self.end_gesture();
+        }
+    }
+
     /// The settings popup of the gap at cut `j`: closes with its button, Esc or a click outside.
     pub(super) fn gap_popup_window(&mut self, ctx: &egui::Context) {
         let Some((j, pos)) = self.gap_popup else { return };

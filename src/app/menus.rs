@@ -3,7 +3,7 @@
 use super::canvas::{format_step, format_time};
 use super::changelog::newer_version;
 use super::{ChangelogState, PitchApp, VERSION};
-use crate::config::{ColorScheme, DecodeMode, Envelope, FillDownmix, FontChoice, IconStyle, Normalize, NoteMarks, StretchMode, Theme};
+use crate::config::{ColorScheme, Envelope, FontChoice, IconStyle, NoteMarks, StretchMode, Theme};
 use crate::fps;
 use crate::icons::{self, icon};
 use crate::source;
@@ -28,16 +28,6 @@ pub(super) fn rich(glyph: &str, color: Color32, text: &str, ui: &egui::Ui) -> Wi
         job.append(&format!("  {text}"), 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
     } else {
         job.append(text, 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
-    }
-    job.into()
-}
-
-pub(super) fn rich_after(text: &str, glyph: &str, color: Color32, ui: &egui::Ui) -> WidgetText {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let mut job = LayoutJob::default();
-    job.append(text, 0.0, egui::TextFormat::simple(font.clone(), ui.visuals().text_color()));
-    if icons::icons_shown() {
-        job.append(glyph, 3.0, egui::TextFormat::simple(font, icons::icon_color(color, ui.visuals().text_color())));
     }
     job.into()
 }
@@ -120,6 +110,8 @@ impl PitchApp {
                 let both = self.tracks.iter().all(Option::is_some);
                 if ui.add_enabled(both, egui::Button::new(rich(icons::SHUFFLE, icons::VIOLET, "Swap tracks", ui))).clicked() {
                     self.tracks.swap(0, 1);
+                    self.fill_downmix = None;
+                    self.refresh_sources();
                     self.offset = 0.0;
                     self.clear_cuts();
                     self.history.clear();
@@ -179,54 +171,8 @@ impl PitchApp {
                     ui.radio_value(&mut self.cfg.icons, IconStyle::None, "No icons");
                 });
                 ui.menu_button(rich(icons::CHART_COLUMN, icons::GREEN, "Level meter (E)", ui), |ui| {
-                    for e in [Envelope::Rms, Envelope::Peak, Envelope::Off] {
+                    for e in [Envelope::Rms, Envelope::Peak] {
                         ui.radio_value(&mut self.cfg.envelope, e, e.label());
-                    }
-                });
-                ui.add_enabled_ui(self.cfg.decode_mode == DecodeMode::Upfront, |ui| {
-                    ui.menu_button(rich(icons::VOLUME_2, icons::GREEN, "Normalize tracks", ui), |ui| {
-                        ui.radio_value(&mut self.cfg.normalize, Normalize::Off, "Off");
-                        egui::Grid::new("normalize_grid").num_columns(2).show(ui, |ui| {
-                            ui.radio_value(&mut self.cfg.normalize, Normalize::Peak, "Peak");
-                            let slider = egui::Slider::new(&mut self.cfg.normalize_peak_db, -20.0..=0.0).step_by(0.5).suffix(" dB");
-                            if ui.add(slider).changed() {
-                                self.cfg.normalize = Normalize::Peak;
-                            }
-                            ui.end_row();
-                            ui.radio_value(&mut self.cfg.normalize, Normalize::Lufs, "LUFS");
-                            let slider = egui::Slider::new(&mut self.cfg.normalize_lufs, -40.0..=-5.0).step_by(0.5).suffix(" LUFS");
-                            if ui.add(slider).changed() {
-                                self.cfg.normalize = Normalize::Lufs;
-                            }
-                            ui.end_row();
-                        });
-                        ui.separator();
-                        for (i, t) in self.tracks.iter().enumerate() {
-                            let Some(t) = t else { continue };
-                            let text = match t.source.peak() {
-                                None => format!("Track {}: measuring…", i + 1),
-                                Some(p) => {
-                                    let peak = if p > 0.0 { format!("{:.1} dB", 20.0 * p.log10()) } else { "-inf dB".into() };
-                                    let lufs = t.source.lufs().map_or("-inf LUFS".into(), |l| format!("{l:.1} LUFS"));
-                                    format!("Track {}: peak {peak}, {lufs}", i + 1)
-                                }
-                            };
-                            ui.label(RichText::new(text).small().weak());
-                        }
-                    });
-                })
-                .response
-                .on_disabled_hover_text("Needs Decoding > Upfront: the peak and loudness are measured while the whole file is decoded");
-                ui.menu_button(rich(icons::WAVES, icons::CYAN, "Frequency axis", ui), |ui| {
-                    ui.radio_value(&mut self.cfg.log_frequency, false, "Linear");
-                    ui.radio_value(&mut self.cfg.log_frequency, true, "Logarithmic");
-                    ui.separator();
-                    for f in [4000u32, 6000, 8000, 12000, 16000, 24000] {
-                        ui.radio_value(&mut self.cfg.max_frequency, f, format!("Up to {} kHz", f / 1000));
-                    }
-                    let rate = self.cfg.upfront_rate;
-                    if self.cfg.decode_mode == DecodeMode::Upfront && self.cfg.max_frequency > rate / 2 {
-                        ui.label(RichText::new(format!("The {} kHz mixdown stops at {} kHz.", rate / 1000, rate / 2000)).small().weak());
                     }
                 });
                 ui.menu_button(rich(icons::AUDIO_LINES, icons::VIOLET, "Note marks", ui), |ui| {
@@ -239,14 +185,6 @@ impl PitchApp {
                         ui.radio_value(&mut self.cfg.fft_window_ms, ms, format!("{ms:.0} ms"));
                     }
                     ui.label(RichText::new("Longer windows separate close frequencies better.").small().weak());
-                });
-                ui.menu_button(rich(icons::SCALING, icons::LIME, "Layout", ui), |ui| {
-                    ui.checkbox(&mut self.cfg.low_frequencies_at_top, "Flip spectrogram")
-                        .on_hover_text("Draw low frequencies at the top, like compare2");
-                    ui.checkbox(&mut self.cfg.meter_grows_down, "Flip level meter")
-                        .on_hover_text("Level meter bars grow downward from the top (off is the compare2 default: upward from the bottom)");
-                    ui.checkbox(&mut self.cfg.meter_on_top, "Level meter above spectrogram")
-                        .on_hover_text("Off is the compare2 default: meter below the spectrogram");
                 });
                 ui.checkbox(&mut self.cfg.show_position_line, rich(icons::RULER, icons::CYAN, "Position line", ui))
                     .on_hover_text("The position shown in the toolbar is at this line");
@@ -263,38 +201,7 @@ impl PitchApp {
                 }
             });
 
-            ui.menu_button(menu_title(icons::HARD_DRIVE, icons::TEAL, "Decoding"), |ui| {
-                let (mut mode, mut rate) = (self.cfg.decode_mode, self.cfg.upfront_rate);
-                for r in [16_000u32, 32_000, 48_000] {
-                    let selected = mode == DecodeMode::Upfront && rate == r;
-                    let mb = 2.0 * r as f64 * 3600.0 / 1e6;
-                    let text = rich(icons::ZAP, icons::AMBER, &format!("Upfront: {} kHz mono", r / 1000), ui);
-                    let resp = ui.radio(selected, text).on_hover_text(format!(
-                        "Decodes the whole file once, cached in temp. Seeking is then instant and exact. Uses about {mb:.0} MB of memory per hour of audio. Choosing it also sets the frequency axis to 0-{} kHz.", r / 2000
-                    ));
-                    if resp.clicked() {
-                        mode = DecodeMode::Upfront;
-                        rate = r;
-                    }
-                }
-                if ui
-                    .radio(mode == DecodeMode::OnDemand, rich(icons::AUDIO_LINES, icons::SKY, "On demand: full rate, ffmpeg seeks", ui))
-                    .on_hover_text("Decodes only what is on screen. Starts at once, but seeking in raw streams can be slightly off.")
-                    .clicked()
-                {
-                    mode = DecodeMode::OnDemand;
-                }
-                if mode != self.cfg.decode_mode || rate != self.cfg.upfront_rate {
-                    self.set_decode(mode, rate);
-                }
-                ui.separator();
-                ui.label("Gap original fill downmix")
-                    .on_hover_text("Used when a gap is filled from the original and the original has different channels than the second track.");
-                ui.radio_value(&mut self.cfg.fill_downmix, FillDownmix::Ffmpeg, "ffmpeg (-ac N)")
-                    .on_hover_text("ffmpeg's own conversion to the second track's channel count (normalized)");
-                ui.radio_value(&mut self.cfg.fill_downmix, FillDownmix::Dolby, "Dolby coefficients")
-                    .on_hover_text("Fixed Dolby downmix matrix (centre and surrounds at 0.7071, LFE dropped, not normalized); other combinations fall back to ffmpeg");
-                ui.separator();
+            ui.menu_button(menu_title(icons::HARD_DRIVE, icons::TEAL, "Tools"), |ui| {
                 if ui
                     .button(rich(icons::FILE_INPUT, icons::LIME, "Tools setup…", ui))
                     .on_hover_text("Find, choose or download ffmpeg, ffprobe and sox")
@@ -348,30 +255,59 @@ impl PitchApp {
     }
 
     pub(super) fn toolbar(&mut self, ui: &mut egui::Ui) {
-        let [stretch_w, status_w] = self.toolbar_widths;
-        let fits = stretch_w + 16.0 + status_w <= ui.available_width();
+        let [stretch_w, edit_w, status_w] = self.toolbar_widths;
+        let avail = ui.available_width();
+        let gap = ui.spacing().item_spacing.x * 2.0 + 6.0;
         let h = ui.spacing().interact_size.y;
-        let mut widths = [0.0_f32; 2];
+        let mut widths = [0.0_f32; 3];
         let measure_status = |ui: &mut egui::Ui, this: &mut Self| {
             this.status(ui);
             ui.min_rect().width()
         };
-        if fits {
+        if stretch_w + gap + edit_w + 16.0 + status_w <= avail {
+            // One line: stretch, edit, status on the right.
             ui.horizontal(|ui| {
                 widths[0] = ui.horizontal(|ui| self.stretch_controls(ui)).response.rect.width();
+                ui.separator();
+                widths[1] = ui.horizontal(|ui| self.edit_controls(ui)).response.rect.width();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    widths[1] = measure_status(ui, self);
+                    widths[2] = measure_status(ui, self);
                 });
             });
+        } else if stretch_w + gap + edit_w <= avail {
+            // Stretch and edit on line 1, status on line 2.
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    widths[0] = ui.horizontal(|ui| self.stretch_controls(ui)).response.rect.width();
+                    ui.separator();
+                    widths[1] = ui.horizontal(|ui| self.edit_controls(ui)).response.rect.width();
+                });
+                ui.allocate_ui_with_layout(Vec2::new(status_w, h), Layout::right_to_left(Align::Center), |ui| {
+                    widths[2] = measure_status(ui, self);
+                });
+            });
+        } else if stretch_w + 16.0 + status_w <= avail {
+            // Line 1: stretch and status on the right; line 2: edit.
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    widths[0] = ui.horizontal(|ui| self.stretch_controls(ui)).response.rect.width();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        widths[2] = measure_status(ui, self);
+                    });
+                });
+                widths[1] = ui.horizontal(|ui| self.edit_controls(ui)).response.rect.width();
+            });
         } else {
+            // Stretch, edit, then status, each on its own line.
             ui.vertical(|ui| {
                 widths[0] = ui.horizontal(|ui| self.stretch_controls(ui)).response.rect.width();
+                widths[1] = ui.horizontal(|ui| self.edit_controls(ui)).response.rect.width();
                 ui.allocate_ui_with_layout(Vec2::new(status_w, h), Layout::right_to_left(Align::Center), |ui| {
-                    widths[1] = measure_status(ui, self);
+                    widths[2] = measure_status(ui, self);
                 });
             });
         }
-        if (widths[0] - stretch_w).abs() > 0.5 || (widths[1] - status_w).abs() > 0.5 {
+        if (0..3).any(|i| (widths[i] - self.toolbar_widths[i]).abs() > 0.5) {
             self.toolbar_widths = widths;
             ui.ctx().request_repaint();
         }
@@ -429,7 +365,10 @@ impl PitchApp {
                     .on_hover_text(w);
             }
         }
-        ui.separator();
+    }
+
+    fn edit_controls(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_height(ui.spacing().interact_size.y + 6.0);
         let n = self.edit.cuts.len();
         let text = match n {
             0 => "Export".to_owned(),
@@ -452,7 +391,9 @@ impl PitchApp {
         if ui.add_enabled(self.tracks[1].is_some(), cut_btn).on_hover_text(tip).clicked() {
             self.toggle_cut_mode();
         }
-        ui.menu_button(icon(icons::SLIDERS, icons::AMBER), |ui| {
+        // Stays open while you edit things in it; closes on a click outside, Esc or the button again.
+        let stay_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::new(icon(icons::SLIDERS, icons::AMBER)).config(stay_open).ui(ui, |ui| {
             ui.radio_value(&mut self.cfg.cut_at, crate::config::CutAt::Click, "Cut where you click")
                 .on_hover_text("C or the scissors button switch to the cut tool; one click cuts there");
             ui.radio_value(&mut self.cfg.cut_at, crate::config::CutAt::Position, "Cut at the position line")
@@ -475,10 +416,10 @@ impl PitchApp {
                 ui.label(RichText::new(self.cfg.gap_last_summary()).weak());
             });
         })
-        .response
+        .0
         .on_hover_text("How C and the scissors button cut");
         let hover = format!(
-            "Audio and project (Ctrl+E): writes the second track from its original file, {how}, with its segments placed as shown (gaps are filled as set for each gap, overlaps are crossfaded), as a 24-bit WAV, with a .hdsync project file next to it. Project only (Ctrl+Shift+E): writes just the project file, which can be opened again"
+            "Audio and project (Ctrl+E): writes the second track from its original file, {how}, with its segments placed as shown (gaps are filled as set for each gap, overlaps are crossfaded), in the format set in the export window (WAV, FLAC, AC-3, E-AC-3, AAC or Opus, optionally normalized), with a .hdsync project file next to it. Project only (Ctrl+Shift+E): writes just the project file, which can be opened again"
         );
         ui.add_enabled_ui(self.tracks[1].is_some(), |ui| {
             ui.menu_button(rich(icons::FILE_INPUT, icons::AMBER, &text, ui), |ui| {
@@ -561,7 +502,7 @@ impl PitchApp {
                         if self.tools.is_none() {
                             ui.add_space(16.0);
                             ui.label(RichText::new(icons::prefixed(icons::TRIANGLE_ALERT, "ffmpeg and ffprobe were not found")).color(icons::ORANGE));
-                            ui.label(RichText::new("Download them, put them next to hdsync, add them to PATH, or choose them in Decoding > Tools setup…").small().weak());
+                            ui.label(RichText::new("Download them, put them next to hdsync, add them to PATH, or choose them in Tools > Tools setup…").small().weak());
                             ui.add_space(6.0);
                             if ui.button(rich(icons::FILE_INPUT, icons::LIME, "Tools setup", ui)).clicked() {
                                 self.open_tools_window(ctx);
@@ -579,14 +520,6 @@ impl PitchApp {
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (glyph, color, text) = match self.cfg.decode_mode {
-                DecodeMode::Upfront => (icons::ZAP, icons::AMBER, format!("Upfront {} kHz mono", self.cfg.upfront_rate / 1000)),
-                DecodeMode::OnDemand => (icons::AUDIO_LINES, icons::SKY, "On demand".to_owned()),
-            };
-            ui.label(text);
-            if icons::icons_shown() {
-                ui.label(icon(glyph, color));
-            }
             if self.searching.is_some() {
                 ui.add_space(8.0);
                 ui.label("searching");
@@ -599,11 +532,7 @@ impl PitchApp {
                 cancel = ui.small_button("Cancel").clicked();
                 // Right-to-left: the ETA ends up rightmost, then the percentage, the bar and the label.
                 let fraction = job.fraction();
-                let elapsed = job.started.elapsed().as_secs_f64();
-                let eta = match fraction {
-                    Some(f) if f > 0.0 && elapsed >= 2.0 => Some(format_eta(elapsed * (1.0 - f as f64) / f as f64)),
-                    _ => None,
-                };
+                let eta = job.eta().map(format_eta);
                 let mono = |text: String| RichText::new(text).text_style(egui::TextStyle::Monospace);
                 if let Some(eta) = eta {
                     ui.label(mono(format!("ETA {eta:>7}")));
@@ -613,7 +542,7 @@ impl PitchApp {
                     None => "  ...%".to_owned(),
                 }));
                 ui.add(egui::ProgressBar::new(fraction.unwrap_or(0.0)).desired_width(140.0));
-                ui.label(mono("exporting".to_owned()));
+                ui.label(mono(job.label().to_owned()));
             }
             if cancel {
                 self.cancel_export();

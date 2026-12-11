@@ -4,14 +4,15 @@
 //! `in timeline` field is for people and ignored when reading.
 //!
 //! Numbers other than `u` and `pos` are rounded to 1 ns. `action` is the join's real kind: `repeat`, `silence` or
-//! `original` for a gap (delay > 0), `overlap` (delay < 0) or `seamless` (delay 0) with fade 0 and no level.
+//! `original` for a gap (delay > 0), `overlap` (delay < 0) or `seamless` (delay 0) with fade 0.
 //! `delay` is the offset of the segment before the cut minus the offset of the one after it, so the next
 //! segment's offset is the previous one minus the delay (exact to about 1 ns per cut).
 //! `fade` is the one length the action uses: silence's fade, original's crossfade, repeat's fixed 5 ms; `dB`
-//! is only there for original (empty otherwise).
+//! is always empty (older versions stored a per-gap fill level there; it is ignored when reading).
 
 use crate::config::StretchMode;
-use crate::cut::{self, Edit, GapFill, GapMode};
+use crate::export::FillDownmix;
+use crate::cut::{self, Edit, GapFill, GapMode, OriginalFx};
 use std::path::{Path, PathBuf};
 
 /// The project file extension and the default name's extension. The only place it is spelled out.
@@ -34,6 +35,8 @@ const VERSION: u32 = 1;
 pub struct Project {
     /// The original's file and audio stream index.
     pub original: Option<(PathBuf, usize)>,
+    /// How the original is brought to the second track's channels (None: not chosen yet).
+    pub original_downmix: Option<FillDownmix>,
     /// The second track's file and audio stream index.
     pub second: (PathBuf, usize),
     pub stretch_mode: StretchMode,
@@ -81,10 +84,18 @@ pub fn write(p: &Project) -> String {
     if let Some((path, stream)) = &p.original {
         s += &format!("original={}\noriginal_stream={stream}\n", abs(path).display());
     }
+    if let Some(d) = p.original_downmix {
+        s += &format!("original_downmix={}\n", if d == FillDownmix::Dolby { "dolby" } else { "ffmpeg" });
+    }
     s += &format!("second={}\nsecond_stream={}\n", abs(&p.second.0).display(), p.second.1);
     s += &format!("stretch_mode={}\nfps_in={}\nfps_out={}\n", mode_name(p.stretch_mode), p.fps_in.trim(), p.fps_out.trim());
     s += &format!("pos={:?}\n", p.pos);
     s += &format!("offset={:?}\n", ns(p.edit.offsets[0]));
+    let fx = p.edit.original_fx.clamped();
+    s += &format!("original_gain_db={:?}\noriginal_drc={}\n", fx.gain_db, if fx.drc { "on" } else { "off" });
+    s += &format!("original_drc_threshold_db={:?}\noriginal_drc_ratio={:?}\n", fx.threshold_db, fx.ratio);
+    s += &format!("original_drc_knee_db={:?}\noriginal_drc_attack_ms={:?}\n", fx.knee_db, fx.attack_ms);
+    s += &format!("original_drc_release_ms={:?}\n", fx.release_ms);
     let mut rows: Vec<[String; 6]> = Vec::new();
     for (i, c) in p.edit.cuts.iter().enumerate() {
         let g = p.edit.gaps.get(i).copied().unwrap_or_default();
@@ -96,7 +107,7 @@ pub fn write(p: &Project) -> String {
         } else {
             match g.mode {
                 GapMode::Silence => (ns(shift), g.mode.label(), format!("{:?}", g.fade), String::new()),
-                GapMode::Original => (ns(shift), g.mode.label(), format!("{:?}", g.crossfade), format!("{:?}", g.level_db)),
+                GapMode::Original => (ns(shift), g.mode.label(), format!("{:?}", g.crossfade), String::new()),
                 GapMode::Repeat => (ns(shift), g.mode.label(), format!("{:?}", cut::FADE), String::new()),
             }
         };
@@ -151,11 +162,13 @@ pub fn parse(text: &str) -> Result<Project, String> {
     }
     let mut version = None;
     let (mut original, mut original_stream) = (None, 0usize);
+    let mut original_downmix = None;
     let (mut second, mut second_stream) = (None, 0usize);
     let (mut mode, mut fps_in, mut fps_out) = (None, None, None);
     let mut pos = 0.0f64;
     let mut cut_lines: Vec<&str> = Vec::new();
     let mut offsets = Vec::new();
+    let mut fx = OriginalFx::default();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() || line.starts_with('#') {
@@ -166,6 +179,13 @@ pub fn parse(text: &str) -> Result<Project, String> {
             "version" => version = Some(num::<u32>("version", v)?),
             "original" => original = Some(PathBuf::from(v)),
             "original_stream" => original_stream = num("original_stream", v)?,
+            "original_downmix" => {
+                original_downmix = Some(match v.trim() {
+                    "ffmpeg" => FillDownmix::Ffmpeg,
+                    "dolby" => FillDownmix::Dolby,
+                    _ => return Err(format!("invalid value for original_downmix: {v}")),
+                })
+            }
             "second" => second = Some(PathBuf::from(v)),
             "second_stream" => second_stream = num("second_stream", v)?,
             "stretch_mode" => mode = Some(mode_from(v.trim()).ok_or_else(|| format!("unknown stretch mode: {v}"))?),
@@ -174,6 +194,19 @@ pub fn parse(text: &str) -> Result<Project, String> {
             "pos" => pos = num("pos", v)?,
             "cut" => cut_lines.push(v),
             "offset" => offsets.push(num::<f64>("offset", v)?),
+            "original_gain_db" => fx.gain_db = num("original_gain_db", v)?,
+            "original_drc" => {
+                fx.drc = match v.trim() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("invalid value for original_drc: {v}")),
+                }
+            }
+            "original_drc_threshold_db" => fx.threshold_db = num("original_drc_threshold_db", v)?,
+            "original_drc_ratio" => fx.ratio = num("original_drc_ratio", v)?,
+            "original_drc_knee_db" => fx.knee_db = num("original_drc_knee_db", v)?,
+            "original_drc_attack_ms" => fx.attack_ms = num("original_drc_attack_ms", v)?,
+            "original_drc_release_ms" => fx.release_ms = num("original_drc_release_ms", v)?,
             _ => {}
         }
     }
@@ -208,7 +241,6 @@ pub fn parse(text: &str) -> Result<Project, String> {
             GapMode::Silence => g.fade = fade,
             GapMode::Original => {
                 g.crossfade = fade;
-                g.level_db = num("cut", f[5])?;
             }
             GapMode::Repeat => {}
         }
@@ -229,12 +261,13 @@ pub fn parse(text: &str) -> Result<Project, String> {
     }
     Ok(Project {
         original: original.map(|p| (p, original_stream)),
+        original_downmix,
         second: (second, second_stream),
         stretch_mode: mode.ok_or("the project has no stretch mode")?,
         fps_in: fps_in.ok_or("the project has no input frame rate")?,
         fps_out: fps_out.ok_or("the project has no output frame rate")?,
         pos,
-        edit: Edit { cuts, offsets, gaps },
+        edit: Edit { cuts, offsets, gaps, original_fx: fx.clamped() },
     })
 }
 
@@ -244,18 +277,23 @@ mod tests {
 
     fn sample() -> Project {
         let gaps = vec![
-            GapFill { mode: GapMode::Silence, fade: 0.1 + 0.2, crossfade: 1.0 / 3.0, level_db: -7.3 },
-            GapFill { mode: GapMode::Original, fade: 0.005, crossfade: 0.2, level_db: 12.0 },
-            GapFill { mode: GapMode::Repeat, fade: 0.5, crossfade: 2.0, level_db: -24.0 },
+            GapFill { mode: GapMode::Silence, fade: 0.1 + 0.2, crossfade: 1.0 / 3.0 },
+            GapFill { mode: GapMode::Original, fade: 0.005, crossfade: 0.2 },
+            GapFill { mode: GapMode::Repeat, fade: 0.5, crossfade: 2.0 },
         ];
         Project {
             original: Some((std::env::temp_dir().join("a b.mkv"), 2)),
+            original_downmix: Some(FillDownmix::Dolby),
             second: (std::env::temp_dir().join("b.ac3"), 1),
             stretch_mode: StretchMode::TimeStretch,
             fps_in: "25".into(),
             fps_out: "24000/1001".into(),
             pos: 123.456789012345,
-            edit: Edit { cuts: vec![2.0, 5.0 / 3.0 + 4.0, 9.123456789], offsets: vec![-0.1, 0.25 / 3.0, 1e-9, -2.5], gaps },
+            edit: Edit {
+                cuts: vec![2.0, 5.0 / 3.0 + 4.0, 9.123456789], offsets: vec![-0.1, 0.25 / 3.0, 1e-9, -2.5],
+                gaps,
+                original_fx: OriginalFx { gain_db: -3.5, drc: true, threshold_db: -30.25, ratio: 4.5, knee_db: 0.0, attack_ms: 0.5, release_ms: 750.0 },
+            },
         }
     }
 
@@ -275,7 +313,7 @@ mod tests {
         let d = GapFill::default();
         p.edit.gaps = vec![
             d, // the first join is an overlap
-            GapFill { mode: GapMode::Original, crossfade: 0.2, level_db: 12.0, ..d },
+            GapFill { mode: GapMode::Original, crossfade: 0.2, ..d },
             GapFill { mode: GapMode::Repeat, ..d },
         ];
         assert_eq!(q, p);
@@ -300,6 +338,7 @@ mod tests {
             cuts: vec![2.009309540390968, 2.50930953875184, 4.0, 5.0],
             offsets: vec![0.1, 0.1 - 0.5000000000000002, 0.1 - 0.5000000000000002 + 0.09999999999999887, 0.0, 0.0],
             gaps: vec![gap; 4],
+            original_fx: OriginalFx::default(),
         };
         p.edit.offsets[3] = p.edit.offsets[2] - 1e-10;
         p.edit.offsets[4] = p.edit.offsets[3] + 0.3;
@@ -334,6 +373,7 @@ mod tests {
     fn example() -> Project {
         Project {
             original: Some((PathBuf::from("X:\\code\\hdsync\\test\\eng.ec3"), 0)),
+            original_downmix: None,
             second: (PathBuf::from("X:\\code\\hdsync\\test\\hun_pal_tempo.wav"), 0),
             stretch_mode: StretchMode::Resample,
             fps_in: "25".into(),
@@ -343,6 +383,7 @@ mod tests {
                 cuts: vec![2.0012500096857555, 3.5037500228732825],
                 offsets: vec![0.0, -0.5, -0.99625],
                 gaps: vec![GapFill { mode: GapMode::Repeat, ..GapFill::default() }; 2],
+                original_fx: OriginalFx::default(),
             },
         }
     }
@@ -358,6 +399,13 @@ fps_in=25
 fps_out=24000/1001
 pos=3.0000000228732824
 offset=0.0
+original_gain_db=0.0
+original_drc=off
+original_drc_threshold_db=-24.0
+original_drc_ratio=3.0
+original_drc_knee_db=6.0
+original_drc_attack_ms=10.0
+original_drc_release_ms=200.0
 #   pos (input)         in timeline,   delay,   action, (cross)fade, dB
 cut=2.0012500096857555, 00:00:02.001s, 0.5,     repeat, 0.005,
 cut=3.5037500228732825, 00:00:04.004s, 0.49625, repeat, 0.005,
@@ -380,6 +428,24 @@ cut=3.5037500228732825, 00:00:04.004s, 0.49625, repeat, 0.005,
         assert_eq!(q.edit.gaps, example().edit.gaps);
         assert!(q.edit.offsets.iter().zip(&example().edit.offsets).all(|(a, b)| (a - b).abs() < 1e-12));
         assert_eq!((q.pos, q.fps_out.as_str()), (3.0000000228732824, "24000/1001"));
+    }
+
+    #[test]
+    fn old_gap_level_is_ignored() {
+        let old = EXAMPLE.replace("0.5,     repeat, 0.005,", "0.5,     original, 0.2, 7.5");
+        let q = parse(&old).unwrap();
+        assert_eq!(q.edit.gaps[0], GapFill { mode: GapMode::Original, crossfade: 0.2, ..GapFill::default() });
+        assert!(write(&q).contains("original, 0.2,\n"));
+    }
+
+    #[test]
+    fn original_fx_defaults_and_clamps() {
+        // an older file without the keys loads with the defaults
+        let old: String = EXAMPLE.lines().filter(|l| !l.starts_with("original_gain_db") && !l.starts_with("original_drc")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(parse(&old).unwrap().edit.original_fx, OriginalFx::default());
+        let wild = EXAMPLE.replace("original_gain_db=0.0", "original_gain_db=99").replace("original_drc=off", "original_drc=on").replace("original_drc_ratio=3.0", "original_drc_ratio=0.2");
+        let fx = parse(&wild).unwrap().edit.original_fx;
+        assert_eq!((fx.gain_db, fx.drc, fx.ratio), (24.0, true, 1.0));
     }
 
     #[test]

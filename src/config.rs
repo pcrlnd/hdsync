@@ -54,24 +54,6 @@ impl FontChoice {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DecodeMode {
-    /// Decode a mono mixdown (see `upfront_rate`) of the whole file once, cached in the temp folder.
-    Upfront,
-    /// Ask ffmpeg for small pieces of the file as they are needed.
-    OnDemand,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FillDownmix {
-    /// ffmpeg's own conversion (`-ac N`, normalized).
-    Ffmpeg,
-    /// Dolby Lo/Ro coefficients (see `export::dolby_pan`).
-    Dolby,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StretchMode {
@@ -123,6 +105,7 @@ pub enum NoteMarks {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Envelope {
+    /// Only read from old configs (`envelope = "off"`): loads as `Rms` with `show_level_meter = false`.
     Off,
     Rms,
     Peak,
@@ -131,9 +114,8 @@ pub enum Envelope {
 impl Envelope {
     pub fn next(self) -> Self {
         match self {
-            Self::Off => Self::Rms,
+            Self::Off | Self::Peak => Self::Rms,
             Self::Rms => Self::Peak,
-            Self::Peak => Self::Off,
         }
     }
     pub fn label(self) -> &'static str {
@@ -149,10 +131,20 @@ impl Envelope {
 #[serde(rename_all = "lowercase")]
 pub enum Normalize {
     Off,
-    /// Bring each track's peak to `normalize_peak_db`.
     Peak,
-    /// Bring each track's integrated loudness to `normalize_lufs`.
     Lufs,
+}
+
+/// The audio format of the export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportFormat {
+    Wav,
+    Flac,
+    Ac3,
+    Eac3,
+    Aac,
+    Opus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -235,7 +227,6 @@ pub struct GapLast {
     pub mode: crate::cut::GapMode,
     pub fade_ms: f32,
     pub crossfade_ms: f32,
-    pub level_db: f32,
 }
 
 impl GapLast {
@@ -244,7 +235,6 @@ impl GapLast {
             mode: self.mode,
             fade: self.fade_ms as f64 / 1000.0,
             crossfade: self.crossfade_ms as f64 / 1000.0,
-            level_db: self.level_db,
         }
     }
 }
@@ -280,11 +270,6 @@ pub struct Config {
     /// UI scaling in percent: 80 to 150 in steps of 10.
     pub ui_scale: u32,
     pub font: FontChoice,
-    pub decode_mode: DecodeMode,
-    /// How the original is brought to the second track's channels for gaps filled from it: `ffmpeg` or `dolby`.
-    pub fill_downmix: FillDownmix,
-    /// Sample rate of the upfront mixdown: 16000, 32000 or 48000 (anything else falls back to 16000).
-    pub upfront_rate: u32,
     pub stretch_mode: StretchMode,
     /// Frame rate the second track was made for, e.g. "25".
     pub input_fps: String,
@@ -294,13 +279,16 @@ pub struct Config {
     pub zoom: i32,
     /// Average spectrogram brightness (compare2 default: 32).
     pub brightness: f32,
+    /// What the level meter shows: `rms` or `peak` (`off` in old configs means `rms` with `show_level_meter = false`).
     pub envelope: Envelope,
-    /// Scale each track's level meter to the same peak or loudness (upfront decoding only).
-    pub normalize: Normalize,
-    /// Peak target in dB, -20..=0.
-    pub normalize_peak_db: f32,
-    /// Loudness target in LUFS, -40..=-5.
-    pub normalize_lufs: f32,
+    /// Show the spectrogram pane (at least one of the three panes stays visible).
+    pub show_spectrogram: bool,
+    /// Show the level meter pane.
+    pub show_level_meter: bool,
+    /// Show the waveform pane.
+    pub show_waveform: bool,
+    /// Fraction of the picture height used by the waveform (0.05 to 0.6).
+    pub waveform_fraction: f32,
     /// Colours of the two tracks in the comparison: `hdaudio-tools`, `hdaudio-tools-improved`, `hdsync` or `custom`.
     pub color_scheme: ColorScheme,
     /// Custom scheme: track 1 colour.
@@ -328,8 +316,13 @@ pub struct Config {
     pub low_frequencies_at_top: bool,
     /// Level meter bars grow downward from the top edge (compare2 default: false).
     pub meter_grows_down: bool,
-    /// Level meter above the spectrogram instead of below (compare2 default: false).
+    /// Level meter with a linear amplitude scale instead of dB.
+    pub meter_linear: bool,
+    /// Old setting (level meter above the spectrogram): only read to migrate a config without `pane_order`.
+    #[serde(skip_serializing)]
     pub meter_on_top: bool,
+    /// Pane order from top to bottom: each of `spectrogram`, `level_meter` and `waveform` exactly once.
+    pub pane_order: Vec<String>,
     /// Unit of `move_steps`.
     pub step_unit: StepUnit,
     /// Steps of Left / Right, Up / Down, PgUp / PgDn and [ / ] (also with Shift), in `step_unit`.
@@ -345,12 +338,37 @@ pub struct Config {
     pub gap_fade_ms: f32,
     /// Original at new gaps: crossfade length in ms, 0..=2000.
     pub gap_crossfade_ms: f32,
-    /// Original at new gaps: level of the fill in dB, -24..=12.
-    pub gap_fill_level_db: f32,
     /// The settings of the gap created or edited last (absent: none yet).
     pub gap_last: Option<GapLast>,
+    /// Export window: the format, `wav`, `flac`, `ac3`, `eac3`, `aac` or `opus`.
+    pub export_format: ExportFormat,
+    /// WAV: 16, 24 or 32 (float) bits.
+    pub export_wav_bits: u32,
+    /// FLAC: 16 or 24 bits.
+    pub export_flac_bits: u32,
+    /// FLAC: compression level, 0..=12.
+    pub export_flac_level: u32,
+    /// Bitrates in kb/s for the whole stream; 0: the default for the channel count.
+    pub export_ac3_bitrate: u32,
+    pub export_eac3_bitrate: u32,
+    pub export_aac_bitrate: u32,
+    pub export_opus_bitrate: u32,
+    /// AC-3 and E-AC-3 dialogue level in dB, -31..=-1.
+    pub export_dialnorm: i32,
+    /// Normalization of the export: `off`, `peak` or `lufs`.
+    pub export_normalize: Normalize,
+    /// Peak target in dBFS, -20..=0.
+    pub export_peak_db: f64,
+    /// Peak normalization measures the true peak (else the sample peak).
+    pub export_true_peak: bool,
+    /// Integrated loudness target in LUFS, -40..=-5.
+    pub export_lufs: f64,
+    /// True-peak ceiling of the loudness normalization in dBTP, -10..=0.
+    pub export_tp_ceiling: f64,
     /// Length of the P / O / L playback in seconds.
     pub play_seconds: f64,
+    /// Master volume of the playback in dB, -40..=0 (-40 is almost silent); not used by the export.
+    pub play_volume_db: f32,
     /// What P, O, L and the play button play.
     pub play_mode: PlayMode,
     /// How ffmpeg, ffprobe and sox are found: `auto` (the tools folder, the folder of hdsync, PATH,
@@ -372,18 +390,16 @@ impl Default for Config {
             theme: Theme::System,
             ui_scale: 100,
             font: FontChoice::InterJetBrains,
-            decode_mode: DecodeMode::Upfront,
-            fill_downmix: FillDownmix::Ffmpeg,
-            upfront_rate: 16_000,
             stretch_mode: StretchMode::Resample,
             input_fps: "25".into(),
             output_fps: "24000/1001".into(),
             zoom: 0,
             brightness: 32.0,
             envelope: Envelope::Rms,
-            normalize: Normalize::Off,
-            normalize_peak_db: 0.0,
-            normalize_lufs: -23.0,
+            show_spectrogram: true,
+            show_level_meter: true,
+            show_waveform: true,
+            waveform_fraction: 0.20,
             color_scheme: ColorScheme::HdaudioTools,
             custom_original: Rgb([255, 0, 0]),
             custom_overlap: Rgb([242, 204, 0]),
@@ -399,7 +415,9 @@ impl Default for Config {
             meter_fraction: 0.15,
             low_frequencies_at_top: false,
             meter_grows_down: false,
+            meter_linear: false,
             meter_on_top: false,
+            pane_order: default_pane_order(),
             step_unit: StepUnit::Columns,
             move_steps: DEFAULT_MOVE_STEPS,
             cut_at: CutAt::Click,
@@ -407,9 +425,23 @@ impl Default for Config {
             gap_menu_mode: crate::cut::GapMode::Silence,
             gap_fade_ms: 5.0,
             gap_crossfade_ms: 200.0,
-            gap_fill_level_db: 0.0,
             gap_last: None,
+            export_format: ExportFormat::Wav,
+            export_wav_bits: 24,
+            export_flac_bits: 24,
+            export_flac_level: 5,
+            export_ac3_bitrate: 0,
+            export_eac3_bitrate: 0,
+            export_aac_bitrate: 0,
+            export_opus_bitrate: 0,
+            export_dialnorm: -31,
+            export_normalize: Normalize::Off,
+            export_peak_db: -1.0,
+            export_true_peak: true,
+            export_lufs: -23.0,
+            export_tp_ceiling: -1.0,
             play_seconds: crate::playback::DEFAULT_SECONDS,
+            play_volume_db: 0.0,
             play_mode: PlayMode::Split,
             tools_mode: ToolsMode::Auto,
             ffmpeg_path: String::new(),
@@ -421,12 +453,51 @@ impl Default for Config {
     }
 }
 
+pub const PANE_NAMES: [&str; 3] = ["spectrogram", "level_meter", "waveform"];
+
+pub fn default_pane_order() -> Vec<String> {
+    PANE_NAMES.iter().map(|s| s.to_string()).collect()
+}
+
+/// True when `order` names each pane exactly once.
+pub fn valid_pane_order(order: &[String]) -> bool {
+    order.len() == 3 && PANE_NAMES.iter().all(|n| order.iter().filter(|o| o.as_str() == *n).count() == 1)
+}
+
 pub fn path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(exe.parent()?.join("config.toml"))
 }
 
 impl Config {
+    /// The pane order as indices (0 = spectrogram, 1 = level meter, 2 = waveform); the default if invalid.
+    pub fn pane_order_indices(&self) -> [usize; 3] {
+        if !valid_pane_order(&self.pane_order) {
+            return [0, 1, 2];
+        }
+        let mut out = [0usize; 3];
+        for (o, n) in out.iter_mut().zip(&self.pane_order) {
+            *o = PANE_NAMES.iter().position(|p| p == n).unwrap_or(0);
+        }
+        out
+    }
+
+    /// Stores the pane order given as indices.
+    pub fn set_pane_order(&mut self, order: [usize; 3]) {
+        self.pane_order = order.iter().map(|&i| PANE_NAMES[i].to_string()).collect();
+    }
+
+    /// Validates `pane_order`; without the key an old `meter_on_top = true` puts the level meter first.
+    fn migrate_pane_order(&mut self, has_key: bool) {
+        if !has_key || !valid_pane_order(&self.pane_order) {
+            self.pane_order = if !has_key && self.meter_on_top {
+                vec!["level_meter".into(), "spectrogram".into(), "waveform".into()]
+            } else {
+                default_pane_order()
+            };
+        }
+    }
+
     pub fn load() -> Self {
         let Some(path) = path() else {
             return Self::default();
@@ -445,29 +516,50 @@ impl Config {
                             c.icons = IconStyle::Monochrome;
                         }
                     }
-                    if ![16_000, 32_000, 48_000].contains(&c.upfront_rate) {
-                        c.upfront_rate = 16_000;
+                    // `envelope = "off"` of older versions: the level meter is hidden now.
+                    if c.envelope == Envelope::Off {
+                        c.envelope = Envelope::Rms;
+                        c.show_level_meter = false;
+                    }
+                    let has_order = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("pane_order"));
+                    c.migrate_pane_order(has_order);
+                    if !(c.show_spectrogram || c.show_level_meter || c.show_waveform) {
+                        c.show_spectrogram = true;
+                    }
+                    for (f, d) in [(&mut c.meter_fraction, 0.15), (&mut c.waveform_fraction, 0.20)] {
+                        *f = if f.is_finite() { f.clamp(0.05, 0.6) } else { d };
                     }
                     c.ui_scale = ((c.ui_scale + 5) / 10 * 10).clamp(80, 150);
                     c.freq_zoom = c.freq_zoom.clamp(0, 10);
                     c.freq_scroll = if c.freq_scroll.is_finite() { c.freq_scroll.clamp(0.0, 1.0) } else { 0.0 };
-                    c.normalize_peak_db = if c.normalize_peak_db.is_finite() { c.normalize_peak_db.clamp(-20.0, 0.0) } else { 0.0 };
                     for (s, d) in c.move_steps.iter_mut().zip(DEFAULT_MOVE_STEPS) {
                         if !(s.is_finite() && *s > 0.0) {
                             *s = d;
                         }
                     }
                     c.play_seconds = if c.play_seconds.is_finite() { c.play_seconds.clamp(0.5, 60.0) } else { crate::playback::DEFAULT_SECONDS };
-                    c.normalize_lufs = if c.normalize_lufs.is_finite() { c.normalize_lufs.clamp(-40.0, -5.0) } else { -23.0 };
+                    c.play_volume_db = if c.play_volume_db.is_finite() { c.play_volume_db.clamp(-40.0, 0.0) } else { 0.0 };
                     let d = Self::default();
+                    c.export_wav_bits = if [16, 24, 32].contains(&c.export_wav_bits) { c.export_wav_bits } else { d.export_wav_bits };
+                    c.export_flac_bits = if [16, 24].contains(&c.export_flac_bits) { c.export_flac_bits } else { d.export_flac_bits };
+                    c.export_flac_level = c.export_flac_level.min(12);
+                    c.export_dialnorm = c.export_dialnorm.clamp(-31, -1);
+                    // Bitrates are matched to the channel count when the export window opens; 0 is the default.
+                    for b in [&mut c.export_ac3_bitrate, &mut c.export_eac3_bitrate, &mut c.export_aac_bitrate, &mut c.export_opus_bitrate] {
+                        if *b > 6144 {
+                            *b = 0;
+                        }
+                    }
+                    let clamp64 = |v: f64, lo: f64, hi: f64, default: f64| if v.is_finite() { v.clamp(lo, hi) } else { default };
+                    c.export_peak_db = clamp64(c.export_peak_db, -20.0, 0.0, d.export_peak_db);
+                    c.export_lufs = clamp64(c.export_lufs, -40.0, -5.0, d.export_lufs);
+                    c.export_tp_ceiling = clamp64(c.export_tp_ceiling, -10.0, 0.0, d.export_tp_ceiling);
                     let clamp = |v: f32, lo: f32, hi: f32, default: f32| if v.is_finite() { v.clamp(lo, hi) } else { default };
                     c.gap_fade_ms = clamp(c.gap_fade_ms, 0.0, 500.0, d.gap_fade_ms);
                     c.gap_crossfade_ms = clamp(c.gap_crossfade_ms, 0.0, 2000.0, d.gap_crossfade_ms);
-                    c.gap_fill_level_db = clamp(c.gap_fill_level_db, -24.0, 12.0, d.gap_fill_level_db);
                     if let Some(l) = &mut c.gap_last {
                         l.fade_ms = clamp(l.fade_ms, 0.0, 500.0, d.gap_fade_ms);
                         l.crossfade_ms = clamp(l.crossfade_ms, 0.0, 2000.0, d.gap_crossfade_ms);
-                        l.level_db = clamp(l.level_db, -24.0, 12.0, d.gap_fill_level_db);
                     }
                     c
                 })
@@ -491,7 +583,6 @@ impl Config {
             },
             fade: self.gap_fade_ms as f64 / 1000.0,
             crossfade: self.gap_crossfade_ms as f64 / 1000.0,
-            level_db: self.gap_fill_level_db,
         }
     }
 
@@ -506,7 +597,6 @@ impl Config {
         self.gap_menu_mode = fill.mode;
         self.gap_fade_ms = (fill.fade * 1000.0) as f32;
         self.gap_crossfade_ms = (fill.crossfade * 1000.0) as f32;
-        self.gap_fill_level_db = fill.level_db;
     }
 
     /// What a new cut gets.
@@ -523,7 +613,6 @@ impl Config {
             mode: fill.mode,
             fade_ms: (fill.fade * 1000.0) as f32,
             crossfade_ms: (fill.crossfade * 1000.0) as f32,
-            level_db: fill.level_db,
         });
     }
 
@@ -535,7 +624,7 @@ impl Config {
             Some(l) => match l.mode {
                 GapMode::Repeat => "repeat".into(),
                 GapMode::Silence => format!("silence, fade {} ms", l.fade_ms),
-                GapMode::Original => format!("fill from original, crossfade {} ms, {:+.1} dB", l.crossfade_ms, l.level_db),
+                GapMode::Original => format!("fill from original, crossfade {} ms", l.crossfade_ms),
             },
         }
     }
@@ -598,19 +687,58 @@ mod tests {
     }
 
     #[test]
+    fn removed_keys_are_ignored() {
+        let c: Config = toml::from_str("decode_mode = \"on-demand\"\nupfront_rate = 32000\nfill_downmix = \"dolby\"\nnormalize = \"peak\"\nnormalize_peak_db = -3.0\nnormalize_lufs = -20.0\nwaveform_flip = true\nui_scale = 120").unwrap();
+        assert_eq!(c.ui_scale, 120);
+    }
+
+    #[test]
+    fn export_settings_have_defaults() {
+        let c: Config = toml::from_str("export_format = \"opus\"\nexport_opus_bitrate = 192").unwrap();
+        assert_eq!((c.export_format, c.export_opus_bitrate, c.export_wav_bits, c.export_normalize), (ExportFormat::Opus, 192, 24, Normalize::Off));
+        assert_eq!((c.export_dialnorm, c.export_peak_db, c.export_tp_ceiling), (-31, -1.0, -1.0));
+    }
+
+    #[test]
+    fn removed_gap_level_is_ignored() {
+        let c: Config = toml::from_str("gap_fill_level_db = 6.0\n[gap_last]\nmode = \"original\"\nfade_ms = 10.0\ncrossfade_ms = 200.0\nlevel_db = -3.0").unwrap();
+        assert_eq!(c.gap_last_summary(), "fill from original, crossfade 200 ms");
+    }
+
+    #[test]
     fn gap_default_and_last() {
         use crate::cut::{GapFill, GapMode};
         let c: Config = toml::from_str("gap_mode = \"original\"\ngap_default = \"last\"").unwrap();
         assert_eq!(c.new_gap_fill(), Config::default().gap_menu_fill());
         let mut c = c;
-        let f = GapFill { mode: GapMode::Original, fade: 0.01, crossfade: 0.3, level_db: -2.0 };
+        let f = GapFill { mode: GapMode::Original, fade: 0.01, crossfade: 0.3 };
         c.remember_gap(&f);
         let c: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(c.gap_default, GapDefault::Last);
         assert_eq!(c.new_gap_fill().mode, GapMode::Original);
-        assert_eq!(c.gap_last_summary(), "fill from original, crossfade 300 ms, -2.0 dB");
+        assert_eq!(c.gap_last_summary(), "fill from original, crossfade 300 ms");
         let mut c = c;
         c.gap_default = GapDefault::Repeat;
         assert_eq!(c.new_gap_fill().mode, GapMode::Repeat);
+    }
+
+    #[test]
+    fn pane_order_migration_and_validation() {
+        let load = |t: &str| {
+            let mut c: Config = toml::from_str(t).unwrap();
+            c.migrate_pane_order(t.contains("pane_order"));
+            c.pane_order_indices()
+        };
+        assert_eq!(load(""), [0, 1, 2]);
+        assert_eq!(load("meter_on_top = true"), [1, 0, 2]);
+        assert_eq!(load("meter_on_top = false"), [0, 1, 2]);
+        assert_eq!(load("pane_order = [\"waveform\", \"spectrogram\", \"level_meter\"]"), [2, 0, 1]);
+        assert_eq!(load("meter_on_top = true\npane_order = [\"waveform\", \"waveform\", \"level_meter\"]"), [0, 1, 2]);
+        assert_eq!(load("pane_order = [\"waveform\"]"), [0, 1, 2]);
+        let mut c = Config::default();
+        c.set_pane_order([1, 2, 0]);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("meter_on_top"));
+        assert_eq!(toml::from_str::<Config>(&text).unwrap().pane_order_indices(), [1, 2, 0]);
     }
 }

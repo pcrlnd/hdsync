@@ -1,14 +1,13 @@
-//! Playback, as in compare2: P plays both tracks from the position line (the
-//! original on the left, the second track on the right, delayed and stretched
-//! as shown), Shift+P only the original, Ctrl+P only the second track. O and L
-//! play only the parts where the tracks differ or match.
+//! Playback, as in compare2: P plays only the second track, O both tracks
+//! mixed, L the original on the left and the second track on the right (the
+//! second track delayed and stretched as shown), Shift+P only the original.
 
 use crate::config::StretchMode;
 use crate::cut::Edit;
+use crate::drc::GainCurve;
 use crate::source::SampleSource;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use realfft::RealFftPlanner;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Default playback length in seconds.
@@ -22,15 +21,6 @@ pub enum Which {
     Second,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Filter {
-    None,
-    /// Only where the tracks differ (compare2's O).
-    Different,
-    /// Only where the tracks match (compare2's L).
-    Matching,
-}
-
 pub struct Request {
     pub tracks: [Option<Arc<dyn SampleSource>>; 2],
     /// Position on the original, seconds.
@@ -38,13 +28,10 @@ pub struct Request {
     pub seconds: f64,
     pub out_rate: u32,
     pub which: Which,
-    pub filter: Filter,
     /// The segments of the second track: segment `k` is read at `(t + offsets[k]) * ratio` (`t + offsets[k]` when untouched).
     pub edit: Edit,
     pub ratio: f64,
     pub mode: StretchMode,
-    /// Linear gains of the two tracks.
-    pub gains: [f32; 2],
     /// Both tracks: original left, second right (true, like compare2) or both mixed in the middle.
     pub split: bool,
 }
@@ -54,8 +41,8 @@ pub fn render(req: &Request) -> Vec<[f32; 2]> {
     let n = (req.seconds * req.out_rate as f64).round().max(1.0) as usize;
     let want = |i: usize| match req.which {
         Which::Both => true,
-        Which::Original => i == 0 || req.filter != Filter::None,
-        Which::Second => i == 1 || req.filter != Filter::None,
+        Which::Original => i == 0,
+        Which::Second => i == 1,
     };
     let mut mono: [Option<Vec<f32>>; 2] = [None, None];
     // The original is also needed for the fills of gaps, when the second track is played.
@@ -77,22 +64,28 @@ pub fn render(req: &Request) -> Vec<[f32; 2]> {
                 *o += v * g as f32;
             }
         }
-        if let Some(orig) = orig.as_ref().filter(|_| fill_heard) {
+        if let (Some(orig), Some(mix)) = (orig.as_ref().filter(|_| fill_heard), req.tracks[0].as_ref()) {
+            // The compressor of the fills runs over the original's mixdown from the pre-roll before the start (it
+            // catches up on the first fill sample), so its state has settled by the time the fill is heard.
+            let fx = req.edit.original_fx;
+            let from = GainCurve::preroll_sample(mix.rate(), req.start, &fx);
+            let mut curve = GainCurve::new(mix.clone(), &fx, from);
             for (i, (o, v)) in sum.iter_mut().zip(orig).enumerate() {
-                *o += v * req.edit.fill_gain(req.start + i as f64 / req.out_rate as f64);
+                let t = req.start + i as f64 / req.out_rate as f64;
+                let fill = req.edit.fill_gain(t);
+                if fill > 0.0 {
+                    *o += v * fill * curve.gain_at(t);
+                }
             }
         }
         mono[1] = Some(sum);
-    }
-    if let (Filter::Different | Filter::Matching, [Some(a), Some(b)]) = (req.filter, &mut mono) {
-        mask_filter(a, b, req.out_rate, req.filter == Filter::Different);
     }
     let fade = ((0.005 * req.out_rate as f64) as usize).min(n / 2).max(1);
     let ramp = |i: usize| -> f32 {
         let d = i.min(n - 1 - i);
         if d >= fade { 1.0 } else { (d as f32 + 0.5) / fade as f32 }
     };
-    let get = |k: usize, i: usize| mono[k].as_ref().map_or(0.0, |v| v[i] * req.gains[k]);
+    let get = |k: usize, i: usize| mono[k].as_ref().map_or(0.0, |v| v[i]);
     (0..n)
         .map(|i| {
             let g = ramp(i);
@@ -212,70 +205,11 @@ pub fn wsola(input: &[f32], out_len: usize, rate: u32) -> Vec<f32> {
     out
 }
 
-/// Keeps only the time-frequency bins where the two tracks differ (`different`) or match.
-fn mask_filter(a: &mut Vec<f32>, b: &mut Vec<f32>, rate: u32, different: bool) {
-    let n = ((0.043 * rate as f64) as usize).next_power_of_two().max(256);
-    let hop = n / 4;
-    let len = a.len().min(b.len());
-    let mut planner = RealFftPlanner::<f32>::new();
-    let fwd = planner.plan_fft_forward(n);
-    let inv = planner.plan_fft_inverse(n);
-    let win: Vec<f32> = (0..n).map(|i| (std::f32::consts::PI * i as f32 / n as f32).sin().powi(2)).collect();
-    let mut outs = [vec![0f32; len + n], vec![0f32; len + n]];
-    let mut norm = vec![0f32; len + n];
-    let mut bufs = [fwd.make_input_vec(), fwd.make_input_vec()];
-    let mut specs = [fwd.make_output_vec(), fwd.make_output_vec()];
-    let mut time = inv.make_output_vec();
-    let srcs = [&*a, &*b];
-    let mut start = -(n as i64) / 2;
-    while start < len as i64 {
-        for k in 0..2 {
-            for i in 0..n {
-                let j = start + i as i64;
-                bufs[k][i] = if j >= 0 && (j as usize) < len { srcs[k][j as usize] * win[i] } else { 0.0 };
-            }
-            let _ = fwd.process(&mut bufs[k], &mut specs[k]);
-        }
-        let peak = specs[0].iter().chain(specs[1].iter()).map(|c| c.norm()).fold(0f32, f32::max);
-        let floor = (peak * 1e-3).max(1e-6 * n as f32);
-        for bin in 0..specs[0].len() {
-            let (m1, m2) = (specs[0][bin].norm(), specs[1][bin].norm());
-            let present = if m1.max(m2) > floor { 1.0 } else { 0.0 };
-            let d = (20.0 * ((m1 + 1e-9) / (m2 + 1e-9)).log10()).abs();
-            let diff = ((d - 3.0) / 6.0).clamp(0.0, 1.0);
-            let diff = diff * diff * (3.0 - 2.0 * diff);
-            let keep = present * if different { diff } else { 1.0 - diff };
-            for s in &mut specs {
-                s[bin] *= keep;
-            }
-        }
-        for k in 0..2 {
-            let last = specs[k].len() - 1;
-            specs[k][0].im = 0.0;
-            specs[k][last].im = 0.0;
-            let _ = inv.process(&mut specs[k], &mut time);
-            for i in 0..n {
-                let j = start + i as i64;
-                if j >= 0 && (j as usize) < len {
-                    outs[k][j as usize] += time[i] * win[i] / n as f32;
-                    if k == 0 {
-                        norm[j as usize] += win[i] * win[i];
-                    }
-                }
-            }
-        }
-        start += hop as i64;
-    }
-    for (k, v) in [a, b].into_iter().enumerate() {
-        for i in 0..len {
-            v[i] = outs[k][i] / norm[i].max(1e-3);
-        }
-    }
-}
-
 struct Shared {
     frames: Mutex<Option<Arc<Vec<[f32; 2]>>>>,
     pos: AtomicUsize,
+    /// Master volume as the bits of a linear `f32` gain; read by the audio callback, so changes act at once.
+    volume: AtomicU32,
 }
 
 /// The audio output: one stream on the default device, kept open once used.
@@ -291,7 +225,7 @@ impl Player {
         let device = host.default_output_device().ok_or("no audio output device")?;
         let config = device.default_output_config().map_err(|e| format!("audio output: {e}"))?;
         let rate = config.sample_rate();
-        let shared = Arc::new(Shared { frames: Mutex::new(None), pos: AtomicUsize::new(0) });
+        let shared = Arc::new(Shared { frames: Mutex::new(None), pos: AtomicUsize::new(0), volume: AtomicU32::new(1.0f32.to_bits()) });
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => build::<f32>(&device, config.into(), shared.clone()),
             cpal::SampleFormat::I16 => build::<i16>(&device, config.into(), shared.clone()),
@@ -312,6 +246,17 @@ impl Player {
         let mut slot = self.shared.frames.lock().unwrap();
         self.shared.pos.store(0, Ordering::Relaxed);
         *slot = Some(Arc::new(frames));
+    }
+
+    /// Sets the master volume in dB (at most 0), effective at once, also while playing.
+    pub fn set_volume_db(&self, db: f32) {
+        let gain = if db.is_finite() { 10f32.powf(db.min(0.0) / 20.0) } else { 1.0 };
+        self.shared.volume.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Sets the master gain to 0 (mute), effective at once; `set_volume_db` undoes it.
+    pub fn set_silent(&self) {
+        self.shared.volume.store(0f32.to_bits(), Ordering::Relaxed);
     }
 
     pub fn stop(&self) {
@@ -338,6 +283,7 @@ where
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 let frames = shared.frames.try_lock().ok().and_then(|f| f.clone());
                 let mut pos = shared.pos.load(Ordering::Relaxed);
+                let vol = f32::from_bits(shared.volume.load(Ordering::Relaxed));
                 for out in data.chunks_mut(channels.max(1)) {
                     let f = frames.as_ref().and_then(|v| v.get(pos)).copied();
                     if f.is_some() {
@@ -351,7 +297,7 @@ where
                             (_, 1) => r,
                             _ => 0.0,
                         };
-                        *s = T::from_sample(v);
+                        *s = T::from_sample(v * vol);
                     }
                 }
                 if frames.is_some() {
@@ -394,9 +340,6 @@ mod tests {
         fn version(&self) -> u64 {
             0
         }
-        fn kind(&self) -> String {
-            String::new()
-        }
     }
 
     /// Frequency from the zero crossings.
@@ -413,11 +356,9 @@ mod tests {
             seconds: 2.0,
             out_rate: 48_000,
             which,
-            filter: Filter::None,
             edit: Edit::new(0.0),
             ratio: 0.96,
             mode,
-            gains: [1.0, 1.0],
             split: true,
         }
     }
@@ -435,17 +376,6 @@ mod tests {
         assert!((freq(&r, 48_000) - 440.0).abs() < 4.0, "{}", freq(&r, 48_000));
         let rms = (r.iter().map(|s| s * s).sum::<f32>() / r.len() as f32).sqrt();
         assert!((rms - 0.5 / 2f32.sqrt()).abs() < 0.05, "{rms}");
-    }
-
-    #[test]
-    fn matching_tracks_survive_the_matching_filter_only() {
-        let mut req = request(StretchMode::Untouched, Which::Both);
-        req.filter = Filter::Matching;
-        let rms = |v: &[[f32; 2]]| (v.iter().map(|s| s[0] * s[0]).sum::<f32>() / v.len() as f32).sqrt();
-        let same = rms(&render(&req));
-        req.filter = Filter::Different;
-        let diff = rms(&render(&req));
-        assert!(same > 0.3 && diff < 0.02, "{same} {diff}");
     }
 
     #[test]
@@ -469,14 +399,11 @@ mod tests {
             fn version(&self) -> u64 {
                 0
             }
-            fn kind(&self) -> String {
-                String::new()
-            }
         }
         let mut req = request(StretchMode::Untouched, Which::Second);
         req.tracks[1] = Some(Arc::new(Silent));
         let fill = GapFill { mode: GapMode::Original, crossfade: 0.1, ..GapFill::default() };
-        req.edit = Edit { cuts: vec![1.5], offsets: vec![0.0, -0.5], gaps: vec![fill] };
+        req.edit = Edit { cuts: vec![1.5], offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default() };
         let out = render(&req);
         let rms = |a: usize, b: usize| (out[a..b].iter().map(|s| s[1] * s[1]).sum::<f32>() / (b - a) as f32).sqrt();
         assert!(rms(0, 18_000) < 1e-6, "before the fill");
@@ -488,7 +415,7 @@ mod tests {
     fn second_track_is_silent_in_a_gap() {
         // The second track is cut at 1.5 s and the right part starts 0.5 s later: a gap from 1.5 s to 2.0 s.
         let mut req = request(StretchMode::Untouched, Which::Second);
-        req.edit = Edit { cuts: vec![1.5], offsets: vec![0.0, -0.5], gaps: vec![GapFill::default()] };
+        req.edit = Edit { cuts: vec![1.5], offsets: vec![0.0, -0.5], gaps: vec![GapFill::default()], original_fx: Default::default() };
         let out = render(&req);
         let rms = |a: usize, b: usize| (out[a..b].iter().map(|s| s[1] * s[1]).sum::<f32>() / (b - a) as f32).sqrt();
         assert!(rms(0, 20_000) > 0.3, "before the gap");

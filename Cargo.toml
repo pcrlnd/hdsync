@@ -1,6 +1,6 @@
 [package]
 name = "hdsync"
-version = "0.10.2"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Compare the pitch and speed of two audio tracks on an overlaid spectrogram"
@@ -25,6 +25,9 @@ sha2 = "0.11"
 zip = { version = "9.5", default-features = false, features = ["deflate"] }
 tar = { version = "0.4", default-features = false }
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz", "optimization"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
 
 [build-dependencies]
 winresource = "0.1"

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 pub const VOLUME_2: &str = "\u{e1ab}";
+pub const VOLUME_X: &str = "\u{e1ac}";
 pub const FOLDER_OPEN: &str = "\u{e247}";
 pub const FILE_MUSIC: &str = "\u{e55e}";
 pub const AUDIO_WAVEFORM: &str = "\u{e55b}";

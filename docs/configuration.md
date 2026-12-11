@@ -1,0 +1,69 @@
+# Configuration
+
+Settings are stored in `config.toml` next to the binary. Missing keys use the defaults.
+
+| Key | Description | Default |
+| --- | --- | --- |
+| `theme` | `system`, `dark` or `light` | `system` |
+| `ui_scale` | UI scaling in percent: 80 to 150 in steps of 10 | `100` |
+| `font` | `inter-jetbrains`, `ibm-plex`, `geist`, `fira` (bundled font pairs), `egui` (Ubuntu and Hack) or `system` (the system's UI and monospace fonts) | `inter-jetbrains` |
+| `icons` | Menu and button icons: `colored`, `monochrome` or `none` | `colored` |
+| `stretch_mode` | `resample`, `time-stretch` or `untouched` | `resample` |
+| `input_fps` | Frame rate the second track was made for | `"25"` |
+| `output_fps` | Frame rate to compare against | `"24000/1001"` |
+| `zoom` | Each column is 10 ms * 2^-zoom | `0` |
+| `brightness` | Average spectrogram brightness | `32.0` |
+| `envelope` | Level meter: `rms` or `peak` (an old `off` loads as `rms` with `show_level_meter = false`) | `rms` |
+| `show_spectrogram` | Show the spectrogram pane (at least one pane stays visible) | `true` |
+| `show_level_meter` | Show the level meter pane | `true` |
+| `show_waveform` | Show the waveform pane | `true` |
+| `export_format` | Export window: `wav`, `flac`, `ac3`, `eac3`, `aac` or `opus` | `wav` |
+| `export_wav_bits` | WAV sample format: 16, 24 or 32 (float) | `24` |
+| `export_flac_bits` | FLAC bit depth: 16 or 24 | `24` |
+| `export_flac_level` | FLAC compression level, 0 to 12 | `5` |
+| `export_ac3_bitrate` | AC-3 bitrate in kb/s; 0 or missing: the default for the channel count | `0` |
+| `export_eac3_bitrate` | E-AC-3 bitrate in kb/s; 0: default for the channel count | `0` |
+| `export_dialnorm` | AC-3 and E-AC-3 dialnorm in dB (-31 to -1) | `-31` |
+| `export_aac_bitrate` | AAC total bitrate in kb/s; 0: default for the channel count | `0` |
+| `export_opus_bitrate` | Opus total bitrate in kb/s; 0: default for the channel count | `0` |
+| `export_normalize` | Export normalization: `off`, `peak` or `lufs` | `off` |
+| `export_peak_db` | Export peak target in dBFS (-20 to 0) | `-1.0` |
+| `export_true_peak` | Peak normalization measures the true peak (else the sample peak) | `true` |
+| `export_lufs` | Export loudness target in LUFS (-40 to -5) | `-23.0` |
+| `export_tp_ceiling` | True-peak ceiling of the loudness normalization in dBTP (-10 to 0) | `-1.0` |
+| `color_scheme` | Comparison colours: `hdaudio-tools`, `hdaudio-tools-improved`, `hdsync` or `custom` (`pitchcompare`, the old name of `hdsync`, is still accepted) | `hdaudio-tools` |
+| `custom_original` | Track 1 colour of the `custom` scheme, as `"#rrggbb"` | `"#ff0000"` |
+| `custom_overlap` | Colour of the `custom` scheme where both tracks match | `"#f2cc00"` |
+| `custom_second` | Track 2 colour of the `custom` scheme | `"#00ff00"` |
+| `log_frequency` | Logarithmic frequency axis | `false` |
+| `freq_zoom` | Vertical zoom step, 0 to 10 (visible span is 2^(-n/2) of the axis) | `0` |
+| `freq_scroll` | Position of the visible frequency window, 0 (low end) to 1 | `0` |
+| `max_frequency` | Highest frequency shown, in Hz | `8000` |
+| `note_marks` | Music note names with ticks at the right of the spectrogram: `a440` (A4 = 440 Hz), `a432` (A4 = 432 Hz) or `off` | `a440` |
+| `fft_window_ms` | FFT window length in ms | `43.0` |
+| `show_position_line` | Draw the position line at the centre of the comparison area | `true` |
+| `step_unit` | Unit of `move_steps`: `columns` or `ms` | `columns` |
+| `move_steps` | Steps of Left / Right, Up / Down, PgUp / PgDn and [ / ] | `[1, 10, 100, 1000]` |
+| `cut_at` | Where C and the scissors button cut: `click` (switch to the cut tool, one click cuts there) or `position` (cut at once at the position line) | `click` |
+| `gap_default` | What new gaps get: `repeat`, `silence`, `original` (with the settings below) or `last` (the settings of the gap created or edited last) | `silence` |
+| `gap_menu_mode` | The mode the menu shows while `gap_default` is `last`: the one chosen last among the first three | `silence` |
+| `gap_fade_ms` | Silence at new gaps: fade-out of the left segment and fade-in of the right one in ms (0 to 500) | `5.0` |
+| `gap_crossfade_ms` | Original at new gaps: crossfade length at both ends of the fill in ms (0 to 2000) | `200.0` |
+| `[gap_last]` | The settings of the gap created or edited last, a table with `mode`, `fade_ms`, and `crossfade_ms` (absent: nothing remembered yet) | absent |
+| `play_seconds` | Length of the playback in seconds (0.5 to 60) | `5.0` |
+| `play_volume_db` | Master volume of the playback in dB (-40 to 0; -40 is almost silent); not used by the export | `0.0` |
+| `play_mode` | What P and the play button play: `second` (only the second track), `both` (both mixed in the middle) or `split` (original left, second track right) | `split` |
+| `meter_fraction` | Fraction of the height used by the level meter (0.05 to 0.6) | `0.15` |
+| `waveform_fraction` | Fraction of the height used by the waveform (0.05 to 0.6) | `0.20` |
+| `low_frequencies_at_top` | Low frequencies at the top of the spectrogram | `false` |
+| `meter_grows_down` | Level meter bars grow downward from the top edge | `false` |
+| `meter_linear` | Level meter with a linear amplitude scale instead of dB | `false` |
+| `pane_order` | Order of the panes from top to bottom: `spectrogram`, `level_meter` and `waveform`, each exactly once (anything else resets it); set by dragging a pane's label | `["spectrogram", "level_meter", "waveform"]` |
+| `meter_on_top` | Removed, not written any more. Only read when there is no `pane_order`: `true` gives `["level_meter", "spectrogram", "waveform"]` | |
+| `tools_mode` | How ffmpeg, ffprobe and sox are found (Tools > Tools setup…): `auto` (the tools folder, next to the program, PATH, Homebrew), `manual` (`ffmpeg_path` and `sox_path`) or `downloaded` (only the tools folder). A config without it gets `manual` if `ffmpeg_path` is set, else `auto` | `auto` |
+| `ffmpeg_path` | Manual mode: the folder of ffmpeg and ffprobe, or ffmpeg's file (remembered in the other modes) | `""` |
+| `sox_path` | Manual mode: sox's file or its folder; empty means sox is searched automatically | `""` |
+| `last_dir` | Last folder used in the open dialog | `""` |
+| `window_width` | Window width | `1400.0` |
+| `window_height` | Window height | `820.0` |
+

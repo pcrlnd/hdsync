@@ -3,6 +3,8 @@
 use super::changelog::{changelog_page_url, changelog_since_current, changelog_ui, releases_url};
 use super::menus::rich;
 use super::{ChangelogState, PitchApp, UpdateState, VERSION};
+use crate::config::{ExportFormat, Normalize};
+use crate::export::FillDownmix;
 use crate::icons;
 use crate::update;
 use eframe::egui::{self, Align2, Color32, RichText, Vec2};
@@ -13,6 +15,7 @@ impl PitchApp {
         self.custom_colors_window(ctx);
         self.gap_popup_window(ctx);
         self.tools_window_ui(ctx);
+        self.export_window(ctx);
 
         if let Some(picker) = &mut self.picker {
             let mut open = true;
@@ -42,6 +45,8 @@ impl PitchApp {
                 self.picker = None;
             }
         }
+
+        self.downmix_prompt_window(ctx);
 
         if self.show_shortcuts {
             let mut open = true;
@@ -273,11 +278,11 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["S"], "Search the delay (one column precision)"),
     (&["Shift+S"], "Search the delay to 1 ms (S searches the segment under the mouse, or at the position line, around the mouse position; around the position line when the mouse is not over the picture)"),
     (&["Ctrl+S"], "Search the delay to 1 sample"),
-    (&["E"], "Cycle the level meter: RMS, peak, off"),
-    (&["P"], "Play from the mouse position, or the position line when the mouse is not over the picture, as the box right of the play button says (second track / both mixed / original left, second right)"),
-    (&["Shift+P / Ctrl+P"], "Play from the mouse position only the original / the second track"),
-    (&["O / Shift+O"], "Play from the mouse position only where the tracks differ (as the play mode / the original)"),
-    (&["L / Shift+L / Ctrl+L"], "Play from the mouse position only where the tracks match (as the play mode / original / second)"),
+    (&["E"], "Cycle the level meter: RMS, peak, hidden"),
+    (&["P"], "Play only the second track, from the mouse position (the position line when the mouse is not over the picture); the play button then repeats this mode"),
+    (&["O"], "Play both tracks mixed, from the mouse position; the play button then repeats this mode"),
+    (&["L"], "Play the original on the left and the second track on the right, from the mouse position; the play button then repeats this mode"),
+    (&["Shift+P"], "Play only the original, from the mouse position"),
     (&["Esc", "Space"], "Stop playing (Esc also leaves the cut tool)"),
     (&["C"], "Cut the second track: switch to the cut tool and click where to cut (Esc leaves it), or, with the Cut at the position line setting, cut at the position line"),
     (&["Shift+C"], "Line the segment under the mouse up with the one before it"),
@@ -288,7 +293,7 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["Ctrl+E / Ctrl+Shift+E"], "Export the cut second track with its project file / write only the project file"),
     (&["Ctrl+O / Ctrl+Shift+O"], "Open the original / second track"),
     (&["Wheel on the frequency scrollbar"], "Scroll the frequency range"),
-    (&["Drag the divider"], "Resize the spectrogram and the level meter"),
+    (&["Drag the divider"], "Resize the panes (spectrogram, level meter, waveform)"),
     (&["F1"], "Show this list"),
 ];
 
@@ -304,4 +309,188 @@ pub(super) fn title_frame(ctx: &egui::Context) -> egui::Frame {
 pub(super) fn title(ctx: &egui::Context, text: impl Into<String>) -> RichText {
     let size = egui::TextStyle::Heading.resolve(&ctx.global_style()).size * 0.85;
     RichText::new(text).size(size)
+}
+
+fn stream_channels(s: &crate::ffmpeg::AudioStream) -> String {
+    if s.layout.is_empty() { format!("{} ch", s.channels) } else { format!("{} ({} ch)", crate::ffmpeg::layout_label(&s.layout, s.channels), s.channels) }
+}
+
+impl PitchApp {
+    /// Asks how the original is brought to the second track's channels (see `downmix_prompt_needed`).
+    /// The export window: format, its settings and the normalization.
+    fn export_window(&mut self, ctx: &egui::Context) {
+        if !self.show_export {
+            return;
+        }
+        let Some(stream) = self.tracks[1].as_ref().map(|t| t.stream.clone()) else {
+            self.show_export = false;
+            return;
+        };
+        let (channels, rate) = (stream.channels as usize, stream.sample_rate);
+        let mut open = true;
+        let (mut go, mut cancel) = (false, false);
+        let s = &mut self.export_settings;
+        egui::Window::new(title(ctx, icons::prefixed(icons::FILE_INPUT, "Export")))
+            .collapsible(false)
+            .title_frame(title_frame(ctx))
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(format!("Second track: {}, {} Hz", stream_channels(&stream), rate));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for f in ExportFormat::ALL {
+                        let why = f.unavailable(channels, &stream.layout, rate);
+                        let r = ui.add_enabled(why.is_none(), egui::RadioButton::new(s.format == f, f.label()));
+                        let r = match &why {
+                            Some(why) => r.on_disabled_hover_text(why.as_str()),
+                            None => r,
+                        };
+                        if r.clicked() {
+                            s.format = f;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                let f = s.format;
+                match f {
+                    ExportFormat::Wav => {
+                        ui.horizontal(|ui| {
+                            ui.label("Sample format");
+                            ui.radio_value(&mut s.wav_bits, 16, "16-bit").on_hover_text("With triangular dither");
+                            ui.radio_value(&mut s.wav_bits, 24, "24-bit");
+                            ui.radio_value(&mut s.wav_bits, 32, "32-bit float");
+                        });
+                        ui.label(RichText::new("RF64 is used automatically when the file gets over 4 GB.").weak());
+                    }
+                    ExportFormat::Flac => {
+                        ui.horizontal(|ui| {
+                            ui.label("Bit depth");
+                            ui.radio_value(&mut s.flac_bits, 16, "16-bit").on_hover_text("With triangular dither");
+                            ui.radio_value(&mut s.flac_bits, 24, "24-bit");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Compression level");
+                            ui.add(egui::Slider::new(&mut s.flac_level, 0..=12))
+                                .on_hover_text("Higher is smaller and slower; the audio is the same");
+                        });
+                    }
+                    ExportFormat::Ac3 | ExportFormat::Eac3 | ExportFormat::Aac | ExportFormat::Opus => {
+                        let list = f.bitrates(channels);
+                        let bitrate = s.bitrate_mut(f).unwrap();
+                        ui.horizontal(|ui| {
+                            ui.label("Bitrate");
+                            egui::ComboBox::from_id_salt("export_bitrate")
+                                .selected_text(format!("{bitrate} kb/s"))
+                                .show_ui(ui, |ui| {
+                                    for b in list {
+                                        ui.selectable_value(bitrate, b, format!("{b} kb/s"));
+                                    }
+                                });
+                            ui.label(RichText::new(format!("default {} kb/s", f.default_bitrate(channels))).weak());
+                        });
+                        if matches!(f, ExportFormat::Ac3 | ExportFormat::Eac3) {
+                            ui.horizontal(|ui| {
+                                ui.label("Dialnorm");
+                                ui.add(egui::Slider::new(&mut s.dialnorm, -31..=-1).suffix(" dB"))
+                                    .on_hover_text("The dialogue level stored in the stream (-31: no change in a decoder's level)");
+                            });
+                        }
+                    }
+                }
+                if let Some(note) = f.rate_note(rate) {
+                    ui.label(RichText::new(note).color(icons::AMBER));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Normalize");
+                    ui.radio_value(&mut s.normalize, Normalize::Off, "Off");
+                    ui.radio_value(&mut s.normalize, Normalize::Peak, "Peak");
+                    ui.radio_value(&mut s.normalize, Normalize::Lufs, "LUFS");
+                });
+                match s.normalize {
+                    Normalize::Off => {}
+                    Normalize::Peak => {
+                        ui.horizontal(|ui| {
+                            ui.label("Peak");
+                            ui.add(egui::Slider::new(&mut s.peak_db, -20.0..=0.0).suffix(" dBFS").fixed_decimals(1));
+                        });
+                        ui.checkbox(&mut s.true_peak, "True peak")
+                            .on_hover_text("Measure the true (inter-sample) peak instead of the sample peak");
+                    }
+                    Normalize::Lufs => {
+                        ui.horizontal(|ui| {
+                            ui.label("Loudness");
+                            ui.add(egui::Slider::new(&mut s.lufs, -40.0..=-5.0).suffix(" LUFS").fixed_decimals(1));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("True-peak ceiling");
+                            ui.add(egui::Slider::new(&mut s.tp_ceiling, -10.0..=0.0).suffix(" dBTP").fixed_decimals(1))
+                                .on_hover_text("When the gain would put the true peak above this, it is lowered (there is no limiter)");
+                        });
+                    }
+                }
+                if s.normalize != Normalize::Off {
+                    ui.label(RichText::new("The audio is processed twice: a first pass measures it (nothing is written), the second encodes it with one gain.").weak());
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    go = ui.button(rich(icons::FILE_INPUT, icons::AMBER, "Export...", ui)).clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        self.show_export = open && !cancel;
+        if go {
+            self.export_save_dialog();
+        }
+    }
+
+    fn downmix_prompt_window(&mut self, ctx: &egui::Context) {
+        if self.picker.is_some() || !self.downmix_prompt_needed() {
+            return;
+        }
+        let (Some(orig), Some(dub)) = (self.tracks[0].as_ref(), self.tracks[1].as_ref()) else { return };
+        let (from, to, n) = (stream_channels(&orig.stream), stream_channels(&dub.stream), dub.stream.channels);
+        let mut chosen = None;
+        egui::Window::new(title(ctx, icons::prefixed(icons::AUDIO_WAVEFORM, "Downmix the original")))
+            .collapsible(false)
+            .title_frame(title_frame(ctx))
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(format!(
+                    "The original is {from}, the second track {to}. How should the original be brought to {n} channels, for the spectrogram, playback and the gaps filled from it?"
+                ));
+                ui.add_space(8.0);
+                let labels = [format!("ffmpeg (-ac {n})"), "Dolby coefficients".to_owned()];
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let color = ui.visuals().text_color();
+                let pad = ui.spacing().button_padding.x * 2.0;
+                let row_w: f32 = labels
+                    .iter()
+                    .map(|t| ui.painter().layout_no_wrap(t.clone(), font.clone(), color).size().x + pad)
+                    .sum::<f32>()
+                    + ui.spacing().item_spacing.x;
+                let lead = ((ui.available_width() - row_w) / 2.0 - ui.spacing().item_spacing.x).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(lead);
+                    if ui.button(labels[0].as_str()).on_hover_text("ffmpeg's own conversion").clicked() {
+                        chosen = Some(FillDownmix::Ffmpeg);
+                    }
+                    if ui
+                        .button("Dolby coefficients")
+                        .on_hover_text("Centre and surrounds at 0.7071, LFE dropped, not normalized")
+                        .clicked()
+                    {
+                        chosen = Some(FillDownmix::Dolby);
+                    }
+                });
+            });
+        if let Some(d) = chosen {
+            self.set_fill_downmix(d);
+        }
+    }
 }

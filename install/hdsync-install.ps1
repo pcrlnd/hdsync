@@ -11,7 +11,8 @@
 # download is only shown when it fails.
 #
 # Installs into %LOCALAPPDATA%\Programs\hdsync, adds that folder to the user
-# PATH (the machine PATH is never touched) and creates a Start menu and a desktop shortcut.
+# PATH (the machine PATH is never touched), creates a Start menu and a desktop shortcut
+# and associates .hdsync project files with hdsync (per user, in HKCU\Software\Classes).
 # config.toml and the tools already there are never removed.
 #
 # Options. With "irm | iex" use the environment variables (set them first,
@@ -101,8 +102,31 @@ function New-HdsyncShortcut([string]$LinkPath, [string]$Target, [string]$WorkDir
     $lnk = $sh.CreateShortcut($LinkPath)
     $lnk.TargetPath = $Target
     $lnk.WorkingDirectory = $WorkDir
-    $lnk.Description = 'Compare the pitch and speed of two audio tracks'
+    $lnk.Description = 'Sync a dub to the original audio track'
     $lnk.Save()
+}
+
+# Associates .hdsync project files with $Exe for the current user (HKCU only, no
+# admin). A choice the user made in Explorer (FileExts\.hdsync\UserChoice) is not touched.
+function Register-HdsyncFileType([string]$Exe) {
+    $classes = 'HKCU:\Software\Classes'
+    $set = {
+        param([string]$Path, [string]$Value)
+        if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
+        Set-ItemProperty -LiteralPath $Path -Name '(default)' -Value $Value
+    }
+    & $set "$classes\.hdsync" 'hdsync.project'
+    & $set "$classes\hdsync.project" 'hdsync project'
+    & $set "$classes\hdsync.project\DefaultIcon" ('"' + $Exe + '",0')
+    & $set "$classes\hdsync.project\shell\open\command" ('"' + $Exe + '" "%1"')
+}
+
+# Tells Explorer that file associations changed (SHCNE_ASSOCCHANGED).
+function Send-AssocChange {
+    if (-not ('HdsyncShell' -as [type])) {
+        Add-Type -Namespace '' -Name 'HdsyncShell' -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);'
+    }
+    [HdsyncShell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
 }
 
 # Used only to load the functions above for testing.
@@ -352,6 +376,19 @@ function Invoke-Install {
     }
     Step-Spin
 
+    # ---- .hdsync file association (per user; failures are warnings) -----------
+    try {
+        Register-HdsyncFileType $dest
+    } catch {
+        $warnings += "Could not associate .hdsync files with hdsync ($($_.Exception.Message))."
+    }
+    try {
+        Send-AssocChange
+    } catch {
+        $warnings += "Could not tell Explorer about the .hdsync association ($($_.Exception.Message)); it may need a restart or sign-out to show."
+    }
+    Step-Spin
+
     # ---- tools (output is only shown when it fails) --------------------------
     $toolsFailed = $false
     $toolsLines = @()
@@ -385,7 +422,7 @@ function Invoke-Install {
     # ---- warnings -----------------------------------------------------------
     foreach ($w in $warnings) { Write-Warn $w }
     if ($toolsFailed) {
-        Write-Warn 'some tools could not be downloaded; run hdsync --get-tools again later (or use Decoding > Tools setup in the app).'
+        Write-Warn 'some tools could not be downloaded; run hdsync --get-tools again later (or use Tools > Tools setup in the app).'
         foreach ($l in $toolsLines) { Write-Segments @(, @("    $l", 'gray')) }
     }
 

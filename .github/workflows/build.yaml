@@ -86,9 +86,41 @@ jobs:
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>NSHighResolutionCapable</key><true/>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key><string>hdsync project</string>
+                <key>CFBundleTypeRole</key><string>Editor</string>
+                <key>LSHandlerRank</key><string>Owner</string>
+                <key>CFBundleTypeIconFile</key><string>AppIcon</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>io.github.pcrlnd.hdsync.project</string>
+                </array>
+              </dict>
+            </array>
+            <key>UTExportedTypeDeclarations</key>
+            <array>
+              <dict>
+                <key>UTTypeIdentifier</key><string>io.github.pcrlnd.hdsync.project</string>
+                <key>UTTypeDescription</key><string>hdsync project</string>
+                <key>UTTypeConformsTo</key>
+                <array>
+                  <string>public.plain-text</string>
+                </array>
+                <key>UTTypeTagSpecification</key>
+                <dict>
+                  <key>public.filename-extension</key>
+                  <array>
+                    <string>hdsync</string>
+                  </array>
+                </dict>
+              </dict>
+            </array>
           </dict>
           </plist>
           EOF
+          plutil -lint "$APP/Contents/Info.plist"
           # assets/macos/ holds the icon compiled from assets/AppIcon.icon by Xcode 26's actool (Assets.car for macOS 26, AppIcon.icns for older macOS); run the Build macOS icon workflow after changing the artwork.
           cp assets/macos/Assets.car assets/macos/AppIcon.icns "$APP/Contents/Resources/"
           test -s "$APP/Contents/Resources/Assets.car" || { echo "::error::Assets.car missing from the app"; exit 1; }

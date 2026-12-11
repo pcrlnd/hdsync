@@ -17,6 +17,8 @@ pub enum Kind {
     Reset(usize),
     /// Changed the settings of the gap at cut `n`.
     Gap(usize),
+    /// Changed the gain or compressor of the original's fills.
+    OriginalFx,
     Cut,
     Delete,
     Align,
@@ -30,6 +32,7 @@ impl Kind {
             Kind::Move(k) => format!("move segment {}", k + 1),
             Kind::Reset(k) => format!("reset delay of segment {}", k + 1),
             Kind::Gap(j) => format!("change gap {}", j + 1),
+            Kind::OriginalFx => "change original gain/compressor".to_owned(),
             Kind::Cut => "cut".to_owned(),
             Kind::Delete => "remove cut".to_owned(),
             Kind::Align => "line up with previous segment".to_owned(),

@@ -21,7 +21,7 @@ pub fn load_tracks() -> Option<Tracks> {
         .map(|p| {
             let path = Path::new(p);
             let stream = ffmpeg::probe(&tools, path).expect("probe").into_iter().next().expect("no audio stream");
-            source::start_upfront(&tools, path, &stream, 16_000, &ctx)
+            source::start_upfront(&tools, path, &stream, None, &ctx)
         })
         .collect();
     let start = Instant::now();

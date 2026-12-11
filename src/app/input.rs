@@ -3,14 +3,14 @@
 use super::canvas::{freq_span, freq_window};
 use super::{PitchApp, SearchStep};
 use crate::history::Kind as EditKind;
-use crate::config::StepUnit;
-use crate::playback::{Filter, Which};
+use crate::config::{Envelope, PlayMode, StepUnit};
+use crate::playback::Which;
 use eframe::egui::{self, Key};
 use std::path::PathBuf;
 
 impl PitchApp {
     pub(super) fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() || self.picker.is_some() {
+        if ctx.egui_wants_keyboard_input() || self.picker.is_some() || self.downmix_prompt_needed() {
             return;
         }
         let events = ctx.input(|i| i.events.clone());
@@ -91,15 +91,20 @@ impl PitchApp {
                 self.jump_to_cut();
             } else if is(Key::Delete) {
                 self.delete_cut();
-            } else if is(Key::P) {
-                self.play(if ctrl { Which::Second } else if shift { Which::Original } else { Which::Both }, Filter::None);
-            } else if is(Key::O) && !ctrl {
-                self.play(if shift { Which::Original } else { Which::Both }, Filter::Different);
-            } else if is(Key::L) {
-                self.play(if ctrl { Which::Second } else if shift { Which::Original } else { Which::Both }, Filter::Matching);
+            } else if is(Key::P) && !ctrl {
+                if shift { self.play(Which::Original) } else { self.play_mode(PlayMode::Second) }
+            } else if is(Key::O) && !ctrl && !shift {
+                self.play_mode(PlayMode::Both);
+            } else if is(Key::L) && !ctrl && !shift {
+                self.play_mode(PlayMode::Split);
             } else if is(Key::Escape) {
-                self.cut_mode = false;
-                self.stop_play();
+                if let Some(d) = &mut self.pane_drag {
+                    // Escape cancels a pane drag and nothing else.
+                    d.cancelled = true;
+                } else {
+                    self.cut_mode = false;
+                    self.stop_play();
+                }
             } else if is(Key::Space) {
                 if self.play_position().is_some() || self.play_rx.is_some() {
                     self.stop_play();
@@ -107,7 +112,16 @@ impl PitchApp {
             } else if is(Key::E) && ctrl {
                 if shift { self.export_project_dialog() } else { self.export_dialog() }
             } else if is(Key::E) && !ctrl {
-                self.cfg.envelope = self.cfg.envelope.next();
+                // RMS -> Peak -> hidden -> RMS; a level meter that is the only visible pane is never hidden.
+                let cfg = &mut self.cfg;
+                if !cfg.show_level_meter {
+                    cfg.show_level_meter = true;
+                    cfg.envelope = Envelope::Rms;
+                } else if cfg.envelope == Envelope::Peak && (cfg.show_spectrogram || cfg.show_waveform) {
+                    cfg.show_level_meter = false;
+                } else {
+                    cfg.envelope = cfg.envelope.next();
+                }
             } else if is(Key::F1) {
                 self.show_shortcuts = !self.show_shortcuts;
             }
@@ -214,6 +228,11 @@ impl PitchApp {
 
     pub(super) fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        self.open_dropped(dropped);
+    }
+
+    /// Opens files that were dropped on the window (or handed over by the OS): a project, or up to two tracks.
+    pub(super) fn open_dropped(&mut self, dropped: Vec<PathBuf>) {
         if dropped.is_empty() {
             return;
         }

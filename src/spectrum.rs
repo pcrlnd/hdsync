@@ -46,7 +46,9 @@ fn window_len(n: usize, squeeze: f64) -> usize {
 
 /// First source sample of a window of `m` samples centred on `center`.
 fn window_start(center: f64, m: usize) -> i64 {
-    (center - m as f64 / 2.0).round() as i64
+    // The tiny bias makes ties (x.5 up to float noise from `pos + k * step` sums) round the same way
+    // however the column time was reached, so scrolled and preloaded columns share a key.
+    (center - m as f64 / 2.0 + 1e-6).round() as i64
 }
 
 /// Computes the column whose FFT window is centred on sample `center`.
@@ -124,7 +126,18 @@ struct Key {
 /// Columns are reused while scrolling, so they are cached by source position.
 #[derive(Default)]
 pub struct ColumnCache {
-    map: Mutex<HashMap<Key, Arc<Column>>>,
+    map: Mutex<Inner>,
+    /// The waveform pane's min / max summaries of the sources, forgotten together with their columns.
+    pub waves: crate::wave::WaveCache,
+    /// The compressor's gain curves of the original, forgotten together with its columns.
+    pub envelopes: crate::drc::EnvelopeCache,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// Column and the tick of its last use.
+    map: HashMap<Key, (Arc<Column>, u64)>,
+    tick: u64,
 }
 
 const CACHE_LIMIT: usize = 60_000;
@@ -137,19 +150,33 @@ impl ColumnCache {
             n: n as u32,
             squeeze_bits: squeeze.to_bits(),
         };
-        if let Some(c) = self.map.lock().unwrap().get(&key) {
-            return Some(c.clone());
+        {
+            let mut g = self.map.lock().unwrap();
+            g.tick += 1;
+            let tick = g.tick;
+            if let Some((c, used)) = g.map.get_mut(&key) {
+                *used = tick;
+                return Some(c.clone());
+            }
         }
         let col = Arc::new(compute(src, center, n, squeeze, wait)?);
-        let mut map = self.map.lock().unwrap();
-        if map.len() >= CACHE_LIMIT {
-            map.clear();
+        let mut g = self.map.lock().unwrap();
+        if g.map.len() >= CACHE_LIMIT {
+            // Drop the least recently used half.
+            let mut ticks: Vec<u64> = g.map.values().map(|(_, t)| *t).collect();
+            let mid = ticks.len() / 2;
+            let cut = *ticks.select_nth_unstable(mid).1;
+            g.map.retain(|_, (_, t)| *t > cut);
         }
-        map.insert(key, col.clone());
+        g.tick += 1;
+        let tick = g.tick;
+        g.map.insert(key, (col.clone(), tick));
         Some(col)
     }
 
     pub fn forget_source(&self, id: u64) {
-        self.map.lock().unwrap().retain(|k, _| k.source != id);
+        self.map.lock().unwrap().map.retain(|k, _| k.source != id);
+        self.waves.forget(id);
+        self.envelopes.forget(id);
     }
 }

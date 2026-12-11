@@ -1,12 +1,12 @@
 //! The spectrogram canvas (ruler, axes, level meter, overview bar, labels, controls) and its helpers.
 
 use super::{PitchApp, RenderKey};
-use super::menus::{rich, rich_after};
-use crate::config::{DecodeMode, Envelope, NoteMarks, PlayMode, StepUnit};
-use crate::playback::{Filter, Which};
+use super::menus::rich;
+use crate::config::{Config, NoteMarks, PlayMode, StepUnit};
+use crate::playback::Which;
 use crate::icons;
 use crate::render::{self, Request, View};
-use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Vec2, WidgetText};
+use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Vec2};
 use std::time::{Duration, Instant};
 
 pub(super) fn format_time(t: f64, millis: bool) -> String {
@@ -30,14 +30,6 @@ fn format_freq(f: f64) -> String {
     }
 }
 
-fn format_range(a: f64, b: f64) -> String {
-    if b >= 1000.0 {
-        format!("{} \u{2013} {} kHz", trim_num(a / 1000.0), trim_num(b / 1000.0))
-    } else {
-        format!("{a:.0} \u{2013} {b:.0} Hz")
-    }
-}
-
 /// Visible fraction of the frequency axis at a vertical zoom step.
 pub(super) fn freq_span(zoom: i32) -> f64 {
     2f64.powf(-(zoom.clamp(0, 10) as f64) / 2.0)
@@ -49,6 +41,9 @@ pub(super) fn freq_window(zoom: i32, scroll: f64) -> (f64, f64) {
     let lo = scroll.clamp(0.0, 1.0) * (1.0 - span);
     (lo, lo + span)
 }
+
+/// Width of the frequency scrollbar and of the square zoom buttons below it, in px.
+const FREQ_SB_W: f32 = 16.0;
 
 /// The scrollbar thumb inside `track`; with low frequencies at the bottom the window at the low end is at the bottom.
 fn freq_thumb(track: Rect, zoom: i32, scroll: f64, low_at_top: bool) -> Rect {
@@ -104,6 +99,136 @@ fn trim_num(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+/// Pane indices: the arrays of rows, visibility and heights are in this order.
+const SPEC: usize = 0;
+const METER: usize = 1;
+const WAVE: usize = 2;
+
+/// Rows of [spectrogram, level meter, waveform] out of `total`. `frac` holds the level meter's and the waveform's
+/// share of the height (the spectrogram's entry is unused); the spectrogram takes the rest (at least 20 %). When it
+/// is hidden the two shares are scaled up to fill the height. Hidden panes get 0 rows, every visible pane at least
+/// `min_rows` as far as `total` allows.
+fn pane_rows(total: usize, min_rows: usize, show: [bool; 3], frac: [f32; 3]) -> [usize; 3] {
+    let vis: Vec<usize> = (0..3).filter(|&i| show[i]).collect();
+    let mut out = [0usize; 3];
+    match vis.len() {
+        0 => return out,
+        1 => {
+            out[vis[0]] = total;
+            return out;
+        }
+        _ => {}
+    }
+    let others: f32 = [METER, WAVE].iter().filter(|&&i| show[i]).map(|&i| frac[i]).sum();
+    let mut w = [0f32; 3];
+    for &i in &vis {
+        w[i] = if i == SPEC { (1.0 - others).max(0.2) } else { frac[i].max(0.0) };
+    }
+    let sum: f32 = w.iter().sum::<f32>().max(1e-6);
+    let mins = min_rows.min(total / vis.len()) as f32;
+    let mut r = [0f32; 3];
+    for &i in &vis {
+        r[i] = total as f32 * w[i] / sum;
+    }
+    for _ in 0..3 {
+        let low: Vec<usize> = vis.iter().copied().filter(|&i| r[i] < mins).collect();
+        if low.is_empty() {
+            break;
+        }
+        let need: f32 = low.iter().map(|&i| mins - r[i]).sum();
+        for &i in &low {
+            r[i] = mins;
+        }
+        let rest: Vec<usize> = vis.iter().copied().filter(|i| !low.contains(i)).collect();
+        let pool: f32 = rest.iter().map(|&i| r[i] - mins).sum();
+        if pool <= 0.0 {
+            break;
+        }
+        for &i in &rest {
+            r[i] -= need * (r[i] - mins) / pool;
+        }
+    }
+    // The spectrogram (else the last pane) takes what rounding leaves.
+    let rem = if show[SPEC] { SPEC } else { *vis.last().unwrap() };
+    let mut used = 0;
+    for &i in vis.iter().filter(|&&i| i != rem) {
+        out[i] = r[i].round() as usize;
+        used += out[i];
+    }
+    out[rem] = total.saturating_sub(used);
+    out
+}
+
+/// Moves the divider between the neighbouring panes `upper` and `lower` by `dy` (fraction of the height),
+/// changing the stored shares of the level meter and the waveform. `lo` is the smallest share (fraction).
+fn drag_divider(cfg: &mut Config, upper: usize, lower: usize, dy: f32, show: [bool; 3], lo: f32) {
+    let get = |cfg: &Config, i: usize| if i == METER { cfg.meter_fraction } else { cfg.waveform_fraction };
+    let set = |cfg: &mut Config, i: usize, v: f32| {
+        if i == METER {
+            cfg.meter_fraction = v;
+        } else {
+            cfg.waveform_fraction = v;
+        }
+    };
+    if upper == SPEC || lower == SPEC {
+        // The pane above the spectrogram grows when the divider moves down, the one below when it moves up.
+        let (x, grow) = if lower == SPEC { (upper, dy) } else { (lower, -dy) };
+        let other = [METER, WAVE].into_iter().find(|&i| i != x && show[i]).map_or(0.0, |i| get(cfg, i));
+        let hi = (1.0 - lo - other).min(0.6).max(lo);
+        let v = (get(cfg, x) + grow).clamp(lo, hi);
+        set(cfg, x, v);
+    } else {
+        // Level meter above the waveform: the two share their combined height (all of it without the spectrogram).
+        let total = cfg.meter_fraction + cfg.waveform_fraction;
+        let scale = if show[SPEC] { 1.0 } else { total };
+        let (lo, hi) = (lo * scale, (total - lo * scale).max(lo * scale));
+        let v = (get(cfg, upper) + dy * scale).clamp(lo, hi);
+        set(cfg, upper, v);
+        set(cfg, lower, total - v);
+    }
+}
+
+/// Side of the square gutter buttons, the gap between them and the offset of the first one below the pane top
+/// (the pane's label sits above it).
+const GB: f32 = 18.0;
+const GB_GAP: f32 = 2.0;
+const GB_TOP: f32 = 16.0;
+
+/// How many gutter button slots fit under the label in a pane `h` px high (a slot needs 4 px of room below).
+fn gutter_slots(h: f32) -> usize {
+    if h < GB_TOP + GB + 4.0 { 0 } else { ((h - (GB_TOP + GB + 4.0)) / (GB + GB_GAP)).floor() as usize + 1 }
+}
+
+/// The preset buttons of the spectrogram gutter: label and maximum frequency.
+const PRESETS: [(&str, u32); 4] = [("4k", 4000), ("8k", 8000), ("16k", 16000), ("24k", 24000)];
+
+/// Moves `pane` to the drop `slot` (0 = above the first visible pane, n = below the last) among the visible
+/// panes; hidden panes keep their place relative to their neighbours as far as possible.
+fn move_pane(order: [usize; 3], show: [bool; 3], pane: usize, slot: usize) -> [usize; 3] {
+    let vis: Vec<usize> = order.iter().copied().filter(|&i| show[i]).collect();
+    let Some(idx) = vis.iter().position(|&i| i == pane) else { return order };
+    let rest: Vec<usize> = vis.iter().copied().filter(|&i| i != pane).collect();
+    let at = if slot > idx { slot - 1 } else { slot }.min(rest.len());
+    let mut base: Vec<usize> = order.iter().copied().filter(|&i| i != pane).collect();
+    let Some(&last) = rest.last() else { return order };
+    if at < rest.len() {
+        let pos = base.iter().position(|&i| i == rest[at]).unwrap();
+        base.insert(pos, pane);
+    } else {
+        let pos = base.iter().position(|&i| i == last).unwrap();
+        base.insert(pos + 1, pane);
+    }
+    [base[0], base[1], base[2]]
+}
+
+/// A pane being dragged by its label to a new place.
+#[derive(Clone, Copy)]
+pub(super) struct PaneDrag {
+    pub pane: usize,
+    /// Escape was pressed: nothing moves on release.
+    pub cancelled: bool,
+}
+
 impl PitchApp {
     pub(super) fn canvas(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -117,9 +242,16 @@ impl PitchApp {
         let ruler = 22.0;
         let min_pane = 80.0_f32;
         let min_rows = (min_pane * ppp).round() as usize;
-        let (bar_h, bar_gap, bar_pad, base_margin) = (12.0, 4.0, 3.0, 12.0_f32);
+        let (bar_h, bar_gap, bar_pad, base_margin) = (12.0, 4.0, 3.0, FREQ_SB_W + 4.0);
         // With note marks on, the right margin also holds the labels, right of the frequency scrollbar.
-        let margin = if self.cfg.note_marks == NoteMarks::Off {
+        let show = [self.cfg.show_spectrogram, self.cfg.show_level_meter, self.cfg.show_waveform];
+        // At least one pane stays visible, whatever the config says.
+        let show = if show.iter().any(|s| *s) { show } else { [true, false, false] };
+        let [has_spec, has_meter, has_wave] = show;
+        // Without the spectrogram there is no frequency scrollbar and no note marks: the margin is small.
+        let margin = if !has_spec {
+            4.0
+        } else if self.cfg.note_marks == NoteMarks::Off {
             base_margin
         } else {
             let w = painter.layout_no_wrap("C#10".to_owned(), FontId::proportional(11.0), Color32::WHITE).size().x;
@@ -127,9 +259,9 @@ impl PitchApp {
         };
         let row_h = ui.spacing().interact_size.y;
         let controls_gap = ui.spacing().item_spacing.x * 2.0 + 6.0;
-        let controls_avail = (full.right() - margin) - (full.left() + gutter);
-        let controls_wrapped = self.controls_widths[0] + controls_gap + self.controls_widths[1] > controls_avail;
-        let controls_h = if controls_wrapped { row_h * 2.0 + bar_gap } else { row_h };
+        let controls_avail = full.width() - 2.0 * bar_pad;
+        let bar_layout = bar_rows(self.controls_widths, controls_gap, controls_avail);
+        let controls_h = bar_layout.len() as f32 * row_h + (bar_layout.len() - 1) as f32 * bar_gap;
         let area = Rect::from_min_max(
             Pos2::new(full.left() + gutter, full.top() + ruler),
             Pos2::new(
@@ -140,22 +272,14 @@ impl PitchApp {
         let cols = ((area.width() * ppp).floor() as usize).max(1);
         self.last_area = Some((area, cols));
         let total_rows = (area.height() * ppp).floor().max(1.0) as usize;
-        let has_meter = self.cfg.envelope != Envelope::Off;
-        let meter_on_top = self.cfg.meter_on_top;
-        let env_rows_for = |fraction: f32| -> usize {
-            if has_meter {
-                let rows = (total_rows as f32 * fraction).round() as usize;
-                let hi = total_rows.saturating_sub(min_rows);
-                let lo = min_rows.min(hi);
-                rows.clamp(lo, hi)
-            } else {
-                0
-            }
-        };
+        let frac = |cfg: &Config| [0.0, cfg.meter_fraction, cfg.waveform_fraction];
+        // The panes in the configured order, the visible ones from top to bottom.
+        let pane_order = self.cfg.pane_order_indices();
+        let order: Vec<usize> = pane_order.iter().copied().filter(|&i| show[i]).collect();
 
         // Overview bar: the whole timeline, the visible part highlighted.
         let bar_rect = Rect::from_min_size(Pos2::new(area.left(), area.bottom() + bar_gap), Vec2::new(area.width(), bar_h));
-        let row_rect = Rect::from_min_size(Pos2::new(area.left(), bar_rect.bottom() + bar_gap), Vec2::new(area.width(), controls_h));
+        let row_rect = Rect::from_min_size(Pos2::new(full.left() + bar_pad, bar_rect.bottom() + bar_gap), Vec2::new(controls_avail, controls_h));
         let timeline = self.timeline_len().filter(|l| *l > 0.0);
         let bar_resp = ui
             .interact(bar_rect, ui.scope_id().with("overview"), Sense::click_and_drag())
@@ -172,50 +296,122 @@ impl PitchApp {
             }
         }
 
-        // Divider between the spectrogram and the level meter.
-        let mut divider_resp = None;
-        if has_meter {
-            let env_rows = env_rows_for(self.cfg.meter_fraction);
-            let boundary = if meter_on_top {
-                area.top() + env_rows as f32 / ppp
-            } else {
-                area.bottom() - env_rows as f32 / ppp
-            };
-            let handle = Rect::from_center_size(Pos2::new(area.center().x, boundary), Vec2::new(area.width(), 8.0)).intersect(area);
-            let r = ui.interact(handle, ui.scope_id().with("divider"), Sense::drag());
-            let r = r.on_hover_cursor(egui::CursorIcon::ResizeVertical);
-            if r.dragged() {
-                ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                let dy = r.drag_delta().y / area.height().max(1.0);
-                let f = if meter_on_top { self.cfg.meter_fraction + dy } else { self.cfg.meter_fraction - dy };
-                let h = area.height().max(1.0);
-                let lo = (min_pane / h).min(1.0);
-                let hi = (1.0 - min_pane / h).min(0.6).max(lo);
-                self.cfg.meter_fraction = f.clamp(lo, hi);
+        // Dividers between the neighbouring panes: (y, highlighted).
+        let mut dividers: Vec<(f32, bool)> = Vec::new();
+        let mut blocked = bar_resp.dragged();
+        {
+            let rows = pane_rows(total_rows, min_rows, show, frac(&self.cfg));
+            let mut above = 0usize;
+            for (k, pair) in order.windows(2).enumerate() {
+                above += rows[pair[0]];
+                let boundary = area.top() + above as f32 / ppp;
+                let handle = Rect::from_center_size(Pos2::new(area.center().x, boundary), Vec2::new(area.width(), 8.0)).intersect(area);
+                let r = ui.interact(handle, ui.scope_id().with(("divider", k)), Sense::drag());
+                let r = r.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                if r.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    let dy = r.drag_delta().y / area.height().max(1.0);
+                    let lo = (min_pane / area.height().max(1.0)).min(0.3);
+                    drag_divider(&mut self.cfg, pair[0], pair[1], dy, show, lo);
+                    blocked = true;
+                }
+                dividers.push((boundary, r.hovered() || r.dragged()));
             }
-            divider_resp = Some(r);
         }
-        let divider_active = divider_resp.as_ref().is_some_and(|r| r.hovered() || r.dragged());
-        let blocked = bar_resp.dragged() || divider_resp.as_ref().is_some_and(|r| r.dragged());
 
-        let env_rows = env_rows_for(self.cfg.meter_fraction);
-        let spec_rows = total_rows - env_rows;
+        let rows = pane_rows(total_rows, min_rows, show, frac(&self.cfg));
+        let [spec_rows, env_rows, wave_rows] = rows;
         let size_of = |rows: usize| Vec2::new(cols as f32 / ppp, rows as f32 / ppp);
-        let (spec_rect, env_rect) = if meter_on_top {
-            let env = Rect::from_min_size(area.min, size_of(env_rows));
-            (Rect::from_min_size(env.left_bottom(), size_of(spec_rows)), env)
-        } else {
-            let spec = Rect::from_min_size(area.min, size_of(spec_rows));
-            (spec, Rect::from_min_size(spec.left_bottom(), size_of(env_rows)))
-        };
+        let mut rects = [Rect::from_min_size(area.min, size_of(0)); 3];
+        let mut pane_y = area.top();
+        for &i in &order {
+            rects[i] = Rect::from_min_size(Pos2::new(area.left(), pane_y), size_of(rows[i]));
+            pane_y += rows[i] as f32 / ppp;
+        }
+        let [spec_rect, env_rect, wave_rect] = rects;
 
-        // Frequency scrollbar in the right margin, next to the spectrogram.
-        let sb_rect = Rect::from_min_max(Pos2::new(area.right() + 2.0, spec_rect.top()), Pos2::new(area.right() + 10.0, spec_rect.bottom()));
-        let sb_resp = ui
-            .interact(sb_rect, ui.scope_id().with("freq_scroll"), Sense::click_and_drag())
-            .on_hover_text("Drag to move the frequency range");
-        self.freq_scrollbar_interact(ui, sb_rect, &sb_resp);
-        let blocked = blocked || sb_resp.dragged();
+        // Gutter button slots in use per pane. The spectrogram has the curve and flip buttons and, below them, the
+        // four presets (six slots) or, when those do not fit, one "kHz" button that opens them (three slots).
+        let spec_fit = gutter_slots(spec_rect.height()).max(1);
+        let spec_slots = if spec_fit >= 6 { 6 } else if spec_fit >= 3 { 3 } else { spec_fit };
+        let env_slots = gutter_slots(env_rect.height()).min(2);
+
+        // Pane drag handles: the labels. The drop slot is the pane boundary nearest to the pointer.
+        let drop_zone = Rect::from_min_max(Pos2::new(full.left(), area.top()), Pos2::new(area.right(), area.bottom()));
+        let slot_at = |y: f32| -> usize {
+            let mut bounds: Vec<f32> = order.iter().map(|&i| rects[i].top()).collect();
+            bounds.push(order.last().map_or(area.bottom(), |&i| rects[i].bottom()));
+            (0..bounds.len()).min_by(|&a, &b| (bounds[a] - y).abs().total_cmp(&(bounds[b] - y).abs())).unwrap_or(0)
+        };
+        if order.len() > 1 {
+            let mut stopped = None;
+            let mut dragging = false;
+            for &p in &order {
+                let handle = Rect::from_min_size(Pos2::new(full.left() + 2.0, rects[p].top()), Vec2::new(38.0, rects[p].height().min(GB_TOP)));
+                let mut r = ui.interact(handle, ui.scope_id().with(("pane_drag", p)), Sense::drag());
+                if self.pane_drag.is_none() {
+                    r = r.on_hover_text("Drag to move this pane");
+                }
+                let r = r.on_hover_cursor(egui::CursorIcon::Grab);
+                if r.drag_started() {
+                    self.pane_drag = Some(PaneDrag { pane: p, cancelled: false });
+                }
+                if r.dragged() {
+                    dragging = true;
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                if r.drag_stopped() {
+                    stopped = Some(p);
+                }
+            }
+            if let Some(d) = self.pane_drag {
+                if stopped.is_some() {
+                    self.pane_drag = None;
+                    let target = ctx.pointer_latest_pos().filter(|p| drop_zone.contains(*p));
+                    if let (false, Some(pos)) = (d.cancelled, target) {
+                        let new = move_pane(pane_order, show, d.pane, slot_at(pos.y));
+                        if new != pane_order {
+                            self.cfg.set_pane_order(new);
+                        }
+                    }
+                } else if !dragging {
+                    self.pane_drag = None;
+                }
+            }
+        } else {
+            self.pane_drag = None;
+        }
+
+        // Frequency scrollbar in the right margin, next to the spectrogram (not without it).
+        // The zoom buttons sit stacked at its bottom end (FREQ_SB_W squares, x from +2 to +2+FREQ_SB_W: the right
+        // margin is at least FREQ_SB_W + 4 wide and the note labels start at +2+FREQ_SB_W+4), the track is
+        // shorter by their height.
+        let zb = FREQ_SB_W;
+        let zoom_rects = [
+            Rect::from_min_size(Pos2::new(area.right() + 2.0, spec_rect.bottom() - 2.0 * zb - 2.0), Vec2::splat(zb)),
+            Rect::from_min_size(Pos2::new(area.right() + 2.0, spec_rect.bottom() - zb), Vec2::splat(zb)),
+        ];
+        let sb_rect = Rect::from_min_max(Pos2::new(area.right() + 2.0, spec_rect.top()), Pos2::new(area.right() + 2.0 + FREQ_SB_W, zoom_rects[0].top() - 2.0));
+        let freq_ctl = if has_spec {
+            let zoom_resps = [
+                ui.interact(zoom_rects[0], ui.scope_id().with("freq_zoom_in"), Sense::click()).on_hover_text("Zoom the frequency axis in"),
+                ui.interact(zoom_rects[1], ui.scope_id().with("freq_zoom_out"), Sense::click()).on_hover_text("Zoom the frequency axis out"),
+            ];
+            if zoom_resps[0].clicked() && self.cfg.freq_zoom < 10 {
+                self.freq_zoom(1);
+            }
+            if zoom_resps[1].clicked() && self.cfg.freq_zoom > 0 {
+                self.freq_zoom(-1);
+            }
+            let sb_resp = ui
+                .interact(sb_rect, ui.scope_id().with("freq_scroll"), Sense::click_and_drag())
+                .on_hover_text("Drag to move the frequency range");
+            self.freq_scrollbar_interact(ui, sb_rect, &sb_resp);
+            blocked = blocked || sb_resp.dragged();
+            Some((zoom_resps, sb_resp))
+        } else {
+            None
+        };
         let view = self.view();
 
         // The time under the pointer, for the Shift moves.
@@ -236,13 +432,7 @@ impl PitchApp {
         let view = self.view();
 
         // Ask for a new picture when something changed.
-        self.submit_render(&ctx, cols, spec_rows, env_rows, &view);
-
-        if self.last_complete {
-            self.incomplete_since = None;
-        } else {
-            self.incomplete_since.get_or_insert_with(Instant::now);
-        }
+        self.submit_render(&ctx, cols, spec_rows, env_rows, wave_rows, &view);
 
         // Background and picture.
         let gutter_bg = visuals.faint_bg_color;
@@ -282,23 +472,127 @@ impl PitchApp {
         Self::paint_time_ruler(&painter, &view, cols, area, full, &time_x, ppp, grid, weak, text_color, &mono);
 
         // Frequency grid.
-        Self::paint_freq_axis(&painter, &view, area, full, spec_rect, &tint, &small, weak);
-
-        // Note marks right of the frequency scrollbar.
-        if let Some(a) = match self.cfg.note_marks {
-            NoteMarks::Off => None,
-            NoteMarks::A440 => Some(440.0),
-            NoteMarks::A432 => Some(432.0),
-        } {
-            Self::paint_note_marks(&painter, &view, area, spec_rect, sb_rect, a, &tint, &small, weak, text_color);
+        if has_spec {
+            Self::paint_freq_axis(&painter, &view, area, full, spec_rect, Self::stack_bottom(spec_rect, spec_slots), &tint, &small, weak);
         }
 
-        // Frequency scrollbar.
-        self.paint_freq_scrollbar(&painter, &visuals, light, sb_rect, &sb_resp);
+        // Note marks right of the frequency scrollbar.
+        let mut note_strip_hover = false;
+        if let Some((zoom_resps, sb_resp)) = &freq_ctl {
+            if let Some(a) = match self.cfg.note_marks {
+                NoteMarks::Off => None,
+                NoteMarks::A440 => Some(440.0),
+                NoteMarks::A432 => Some(432.0),
+            } {
+                // Pointer in the tick strip (inside the spectrogram's right edge, up to the scrollbar) or in the label
+                // column (right of the scrollbar), over the spectrogram's height. The scrollbar and zoom buttons in
+                // between are excluded by x.
+                let col_rect = Rect::from_min_max(Pos2::new(sb_rect.right(), spec_rect.top()), Pos2::new(full.right(), spec_rect.bottom()));
+                let strip_rect = Rect::from_min_max(Pos2::new(area.right() - 14.0, spec_rect.top()), Pos2::new(sb_rect.left(), spec_rect.bottom()));
+                let hover = response.hover_pos();
+                note_strip_hover = hover.is_some_and(|p| strip_rect.contains(p));
+                let hover_y = hover.filter(|p| (col_rect.contains(*p) || strip_rect.contains(*p)) && !sb_resp.hovered()).map(|p| p.y);
+                if note_strip_hover {
+                    painter.rect_filled(strip_rect, 0.0, tint(18));
+                }
+                let label_bg = if light { Color32::from_white_alpha(215) } else { Color32::from_black_alpha(170) };
+                let label_fg = if light { Color32::from_gray(30) } else { Color32::from_gray(230) };
+                Self::paint_note_marks(&painter, &view, area, spec_rect, sb_rect, a, &tint, &small, weak, text_color, hover_y, label_bg, label_fg);
+            }
 
-        // Level meter scale.
-        if env_rows > 0 {
-            Self::paint_level_meter_scale(&painter, &view, area, full, env_rect, meter_on_top, divider_active, &tint, &small, weak);
+            // Frequency scrollbar.
+            self.paint_freq_scrollbar(&painter, &visuals, light, sb_rect, sb_resp);
+            self.paint_freq_zoom_buttons(&painter, &visuals, light, &zoom_rects, zoom_resps, text_color);
+        }
+
+        // Gutter buttons under the "Hz", "dB" and "wave" labels, which always sit at the top of their pane (only the
+        // content and the scale ticks flip): the axis curve button, then the flip button, and
+        // in the spectrogram the maximum frequency presets (none for the waveform).
+        {
+            let ico = |pane: Rect, slot: usize, w: f32| {
+                let top = pane.top() + GB_TOP + slot as f32 * (GB + GB_GAP);
+                Rect::from_min_size(Pos2::new(full.left() + 4.0, top), Vec2::new(w, GB))
+            };
+            if has_spec {
+                let log = self.cfg.log_frequency;
+                let tip = if log { "Frequency axis: logarithmic (click for linear)" } else { "Frequency axis: linear (click for logarithmic)" };
+                if Self::toggle_icon(ui, &painter, &visuals, ico(spec_rect, 0, GB), "freq_axis_toggle", log, tip) {
+                    self.cfg.log_frequency = !log;
+                }
+                if spec_fit >= 2 {
+                    let flipped = self.cfg.low_frequencies_at_top;
+                    let tip = if flipped { "Spectrogram: low frequencies at the top (click to put them at the bottom)" } else { "Spectrogram: low frequencies at the bottom (click to put them at the top)" };
+                    if Self::flip_button(ui, &painter, &visuals, ico(spec_rect, 1, GB), "spec_flip", flipped, tip) {
+                        self.cfg.low_frequencies_at_top = !flipped;
+                    }
+                }
+                if spec_slots == 6 {
+                    for (k, (label, x)) in PRESETS.into_iter().enumerate() {
+                        let w = (painter.layout_no_wrap(label.to_owned(), FontId::proportional(11.0), Color32::WHITE).size().x + 10.0).max(GB);
+                        let active = self.cfg.max_frequency == x && self.cfg.freq_zoom == 0;
+                        let tip = self.preset_tip(x);
+                        if Self::text_button(ui, &painter, &visuals, ico(spec_rect, 2 + k, w), &format!("preset_{x}"), label, active, &tip).clicked() {
+                            self.apply_preset(x);
+                        }
+                    }
+                } else if spec_slots == 3 {
+                    let rect = ico(spec_rect, 2, 34.0);
+                    let resp = Self::text_button(ui, &painter, &visuals, rect, "preset_menu", "kHz", false, "Show 0-4, 8, 16 or 24 kHz");
+                    egui::Popup::menu(&resp).show(|ui| {
+                        for (label, x) in PRESETS {
+                            let active = self.cfg.max_frequency == x && self.cfg.freq_zoom == 0;
+                            let tip = self.preset_tip(x);
+                            if ui.add(egui::Button::new(label).selected(active)).on_hover_text(tip).clicked() {
+                                self.apply_preset(x);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
+            if has_meter && env_slots >= 1 {
+                let lin = self.cfg.meter_linear;
+                let tip = if lin { "Level meter: linear amplitude (click for dB scale)" } else { "Level meter: dB scale (click for linear amplitude)" };
+                if Self::toggle_icon(ui, &painter, &visuals, ico(env_rect, 0, GB), "meter_scale_toggle", !lin, tip) {
+                    self.cfg.meter_linear = !lin;
+                }
+                if env_slots >= 2 {
+                    let down = self.cfg.meter_grows_down;
+                    let tip = if down { "Level meter: bars grow down from the top (click to make them grow up from the bottom)" } else { "Level meter: bars grow up from the bottom (click to make them grow down from the top)" };
+                    if Self::flip_button(ui, &painter, &visuals, ico(env_rect, 1, GB), "meter_flip", down, tip) {
+                        self.cfg.meter_grows_down = !down;
+                    }
+                }
+            }
+        }
+
+        // Dividers between the panes.
+        for (y, active) in &dividers {
+            let stroke = if *active { Stroke::new(2.0, tint(140)) } else { Stroke::new(1.0, tint(70)) };
+            painter.line_segment([Pos2::new(area.left(), *y), Pos2::new(area.right(), *y)], stroke);
+        }
+
+        // Pane drag: the dragged pane and where it would land.
+        if let Some(d) = self.pane_drag.filter(|d| !d.cancelled) {
+            if let Some(pos) = ctx.pointer_latest_pos().filter(|p| drop_zone.contains(*p)) {
+                let slot = slot_at(pos.y);
+                if move_pane(pane_order, show, d.pane, slot) != pane_order {
+                    let sel = visuals.selection.stroke.color;
+                    let r = rects[d.pane];
+                    painter.rect_filled(Rect::from_min_max(Pos2::new(full.left(), r.top()), Pos2::new(area.right(), r.bottom())), 0.0, sel.gamma_multiply(0.15));
+                    let y = order.get(slot).map_or(area.bottom(), |&i| rects[i].top());
+                    painter.line_segment([Pos2::new(full.left(), y), Pos2::new(area.right(), y)], Stroke::new(2.0, sel));
+                }
+            }
+        }
+
+        // Level meter and waveform scales.
+        if has_meter {
+            let stack = Self::stack_bottom(env_rect, env_slots);
+            Self::paint_level_meter_scale(&painter, &view, area, full, env_rect, stack, &tint, &small, weak);
+        }
+        if has_wave {
+            Self::paint_wave_scale(&painter, area, full, wave_rect, wave_rect.top(), &tint, &small, weak);
         }
 
         // Cuts, gaps, overlaps and the active segment; a click on a gap's label opens its settings.
@@ -317,15 +611,18 @@ impl PitchApp {
         if self.cut_mode {
             if let Some(p) = response.hover_pos().filter(|p| area.contains(*p)) {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                let c = if light { Color32::from_rgb(0xC2, 0x41, 0x0C) } else { icons::AMBER };
-                painter.line_segment([Pos2::new(p.x, area.top()), Pos2::new(p.x, area.bottom())], Stroke::new(1.0, c));
-                let col = (p.x - area.left()) as f64 * ppp as f64;
-                let t = view.pos + (col - (cols / 2) as f64) * view.step;
-                let galley = painter.layout_no_wrap(icons::prefixed(icons::SCISSORS, &format_time(t, true)), small.clone(), c);
-                let x = if p.x + 8.0 + galley.size().x + 6.0 > area.right() { p.x - 8.0 - galley.size().x - 6.0 } else { p.x + 8.0 };
-                let r = Rect::from_min_size(Pos2::new(x, p.y - galley.size().y - 8.0), galley.size() + Vec2::new(6.0, 2.0));
-                paint_label_box(&painter, r, light);
-                painter.galley(r.min + Vec2::new(3.0, 1.0), galley, c);
+                // Keep the note line clear while the pointer is in the note tick strip.
+                if !note_strip_hover {
+                    let c = if light { Color32::from_rgb(0xC2, 0x41, 0x0C) } else { icons::AMBER };
+                    painter.line_segment([Pos2::new(p.x, area.top()), Pos2::new(p.x, area.bottom())], Stroke::new(1.0, c));
+                    let col = (p.x - area.left()) as f64 * ppp as f64;
+                    let t = view.pos + (col - (cols / 2) as f64) * view.step;
+                    let galley = painter.layout_no_wrap(icons::prefixed(icons::SCISSORS, &format_time(t, true)), small.clone(), c);
+                    let x = if p.x + 8.0 + galley.size().x + 6.0 > area.right() { p.x - 8.0 - galley.size().x - 6.0 } else { p.x + 8.0 };
+                    let r = Rect::from_min_size(Pos2::new(x, p.y - galley.size().y - 8.0), galley.size() + Vec2::new(6.0, 2.0));
+                    paint_label_box(&painter, r, light);
+                    painter.galley(r.min + Vec2::new(3.0, 1.0), galley, c);
+                }
             }
         }
 
@@ -382,13 +679,13 @@ impl PitchApp {
         // Track labels and decoding progress.
         let label_bg = if light { Color32::from_white_alpha(215) } else { Color32::from_black_alpha(170) };
         let label_text = if light { Color32::from_gray(30) } else { Color32::from_gray(230) };
-        self.paint_track_labels(ui, &ctx, &painter, area, spec_rect, light, &small, label_text);
+        self.paint_track_labels(ui, &ctx, &painter, area, light, &small, label_text);
 
         // Cursor readout.
-        Self::paint_cursor_readout(&painter, &response, area, spec_rect, &view, cols, ppp, &mono, light, label_bg, label_text);
+        Self::paint_cursor_readout(&painter, &response, area, spec_rect, env_rect, wave_rect, &view, cols, ppp, &mono, light, label_bg, label_text);
 
         // Zoom and brightness controls below the overview bar.
-        self.controls_row(ui, &ctx, row_rect, row_h, bar_gap, controls_wrapped);
+        self.controls_row(ui, &ctx, row_rect, row_h, bar_gap, &bar_layout);
 
         if self.tracks.iter().all(Option::is_none) {
             self.welcome(&ctx, area.center());
@@ -434,7 +731,9 @@ impl PitchApp {
                 self.select_segment(self.edit.active_at(t));
             }
         }
-        if response.dragged() && !blocked {
+        // Only a drag that started inside the picture moves the timeline.
+        let started_inside = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| area.contains(p));
+        if response.dragged() && !blocked && started_inside {
             let dx = response.drag_delta().x as f64 * ppp as f64 * view.step;
             if ui.input(|i| i.modifiers.shift) {
                 self.sync_edit();
@@ -448,7 +747,7 @@ impl PitchApp {
         if response.drag_stopped() {
             self.end_gesture();
         }
-        if response.hovered() {
+        if response.hover_pos().is_some_and(|p| area.contains(p)) {
             let (scroll, zoom, shift, notches) = ui.input(|i| {
                 // egui has no raw scroll delta, so read the wheel events directly.
                 // Shift may turn vertical wheel motion into horizontal, so sum both axes.
@@ -497,15 +796,20 @@ impl PitchApp {
         }
     }
 
-    fn submit_render(&mut self, ctx: &egui::Context, cols: usize, spec_rows: usize, env_rows: usize, view: &View) {
+    fn submit_render(&mut self, ctx: &egui::Context, cols: usize, spec_rows: usize, env_rows: usize, wave_rows: usize, view: &View) {
         let key = RenderKey {
             cols,
             spec_rows,
             env_rows,
+            wave_rows,
             view: view.clone(),
             ids: [0, 1].map(|i| self.tracks[i].as_ref().map(|t| t.source.id())),
         };
-        let versions = [0, 1].map(|i| self.tracks[i].as_ref().map_or(0, |t| t.source.version()));
+        let versions = [
+            self.tracks[0].as_ref().map_or(0, |t| t.source.version()),
+            self.tracks[1].as_ref().map_or(0, |t| t.source.version()),
+            self.cache.envelopes.version(),
+        ];
         let data_changed = versions != self.last_versions && !self.last_complete;
         if self.last_key.as_ref() != Some(&key)
             || (data_changed && self.last_submit.elapsed() > Duration::from_millis(120))
@@ -516,6 +820,7 @@ impl PitchApp {
                 cols,
                 spec_rows,
                 env_rows,
+                wave_rows,
                 view: view.clone(),
                 tracks: self.sources(),
             });
@@ -585,7 +890,7 @@ impl PitchApp {
         }
     }
 
-    fn paint_freq_axis(painter: &egui::Painter, view: &View, area: Rect, full: Rect, spec_rect: Rect, tint: &dyn Fn(u8) -> Color32, small: &FontId, weak: Color32) {
+    fn paint_freq_axis(painter: &egui::Painter, view: &View, area: Rect, full: Rect, spec_rect: Rect, stack_bottom: f32, tint: &dyn Fn(u8) -> Color32, small: &FontId, weak: Color32) {
         let spec_h = spec_rect.height() as f64;
         let (fa, fb) = (view.freq_at(0.0), view.freq_at(1.0));
         let (vis_lo, vis_hi) = (fa.min(fb), fa.max(fb));
@@ -612,17 +917,13 @@ impl PitchApp {
         for f in ticks {
             let y = spec_rect.top() + (view.freq_to_v(f) * spec_h) as f32;
             painter.line_segment([Pos2::new(area.left(), y), Pos2::new(area.right(), y)], Stroke::new(1.0, tint(22)));
-            painter.text(Pos2::new(area.left() - 6.0, y), Align2::RIGHT_CENTER, format_freq(f), small.clone(), weak);
+            Self::tick_label(painter, area, full, y, stack_bottom, format_freq(f), small, weak);
         }
-        if view.low_at_top {
-            painter.text(Pos2::new(full.left() + 4.0, spec_rect.bottom() - 2.0), Align2::LEFT_BOTTOM, "Hz", small.clone(), weak);
-        } else {
-            painter.text(Pos2::new(full.left() + 4.0, spec_rect.top() + 2.0), Align2::LEFT_TOP, "Hz", small.clone(), weak);
-        }
+        painter.text(Pos2::new(full.left() + 4.0, spec_rect.top() + 2.0), Align2::LEFT_TOP, "Hz", small.clone(), weak);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_note_marks(painter: &egui::Painter, view: &View, area: Rect, spec_rect: Rect, sb_rect: Rect, a: f64, tint: &dyn Fn(u8) -> Color32, small: &FontId, weak: Color32, text_color: Color32) {
+    fn paint_note_marks(painter: &egui::Painter, view: &View, area: Rect, spec_rect: Rect, sb_rect: Rect, a: f64, tint: &dyn Fn(u8) -> Color32, small: &FontId, weak: Color32, text_color: Color32, hover_y: Option<f32>, label_bg: Color32, label_fg: Color32) {
         const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
         let spec_h = spec_rect.height() as f64;
         let (fa, fb) = (view.freq_at(0.0), view.freq_at(1.0));
@@ -639,22 +940,44 @@ impl PitchApp {
         let label_h = painter.layout_no_wrap("C4".to_owned(), small.clone(), Color32::WHITE).size().y;
         let need = label_h + 2.0;
         let plan = plan_note_marks(&notes, need);
+        // The semitone nearest to the pointer, among all visible ones.
+        let hot = hover_y.and_then(|py| notes.iter().copied().min_by(|a, b| (a.1 - py).abs().total_cmp(&(b.1 - py).abs()))).map(|(n, _)| n);
+        let name_of = |n: i32| format!("{}{}", NAMES[n.rem_euclid(12) as usize], n / 12 - 1);
         for ((n, y), (tick, label)) in notes.iter().zip(plan) {
+            if Some(*n) == hot {
+                let hl = text_color;
+                painter.line_segment([Pos2::new(area.right() - 12.0, *y), Pos2::new(area.right(), *y)], Stroke::new(2.0, hl));
+            }
             let is_a = n.rem_euclid(12) == 9;
             if tick {
                 let len = if is_a { 8.0 } else { 5.0 };
                 painter.line_segment([Pos2::new(area.right() - len, *y), Pos2::new(area.right(), *y)], Stroke::new(1.0, tint(150)));
             }
             if label {
-                let name = format!("{}{}", NAMES[n.rem_euclid(12) as usize], n / 12 - 1);
+                let name = name_of(*n);
                 painter.text(Pos2::new(sb_rect.right() + 4.0, *y), Align2::LEFT_CENTER, name, small.clone(), if is_a { text_color } else { weak });
             }
+        }
+        // Line across the spectrogram and a label box for the hovered note.
+        if let Some(n) = hot {
+            let y = notes.iter().find(|(m, _)| *m == n).map(|(_, y)| *y).unwrap_or(0.0);
+            let line = if text_color.r() > 128 { Color32::from_white_alpha(200) } else { Color32::from_black_alpha(200) };
+            painter.with_clip_rect(spec_rect).line_segment([Pos2::new(area.left(), y), Pos2::new(area.right(), y)], Stroke::new(1.0, line));
+            let galley = painter.layout_no_wrap(format!("{}  {:.1} Hz", name_of(n), freq(n)), small.clone(), label_fg);
+            let size = galley.size() + Vec2::new(10.0, 6.0);
+            let top = (y - size.y / 2.0).min(spec_rect.bottom() - size.y).max(spec_rect.top());
+            let r = Rect::from_min_size(Pos2::new(area.right() - size.x - 18.0, top), size);
+            painter.rect_filled(r, 4.0, label_bg);
+            if label_fg.r() < 128 {
+                painter.rect_stroke(r, 4.0, Stroke::new(1.0, Color32::from_black_alpha(40)), egui::StrokeKind::Inside);
+            }
+            painter.galley(r.min + Vec2::new(5.0, 3.0), galley, label_fg);
         }
     }
 
     fn paint_freq_scrollbar(&self, painter: &egui::Painter, visuals: &egui::Visuals, light: bool, sb_rect: Rect, sb_resp: &egui::Response) {
         let track = if light { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(14) };
-        painter.rect_filled(sb_rect, 4.0, track);
+        painter.rect_filled(sb_rect, 5.0, track);
         let thumb = freq_thumb(sb_rect, self.cfg.freq_zoom, self.cfg.freq_scroll, self.cfg.low_frequencies_at_top);
         let base = visuals.selection.bg_fill;
         let color = if sb_resp.hovered() || sb_resp.dragged() {
@@ -662,26 +985,166 @@ impl PitchApp {
         } else {
             base
         };
-        painter.rect_filled(thumb, 4.0, color);
+        painter.rect_filled(thumb, 5.0, color);
     }
 
-    fn paint_level_meter_scale(painter: &egui::Painter, view: &View, area: Rect, full: Rect, env_rect: Rect, meter_on_top: bool, divider_active: bool, tint: &dyn Fn(u8) -> Color32, small: &FontId, weak: Color32) {
-            let (ay, by) = if meter_on_top { (env_rect.bottom(), env_rect.bottom()) } else { (env_rect.top(), env_rect.top()) };
-            let stroke = if divider_active { Stroke::new(2.0, tint(140)) } else { Stroke::new(1.0, tint(70)) };
-            painter.line_segment([Pos2::new(env_rect.left(), ay), Pos2::new(env_rect.right(), by)], stroke);
-            for db in [-12.0f32, -24.0, -36.0, -48.0] {
-                let frac = (db + render::ENV_RANGE_DB) / render::ENV_RANGE_DB * env_rect.height();
+    /// Small clickable icon (or tiny text without icons), highlighted when `active`. True when clicked.
+    #[allow(clippy::too_many_arguments)]
+    /// Axis-scale toggle drawn as a vector curve: a straight line (linear) or a logarithmic curve.
+    fn toggle_icon(ui: &mut egui::Ui, painter: &egui::Painter, visuals: &egui::Visuals, rect: Rect, id: &str, log_curve: bool, tip: &str) -> bool {
+        let (resp, color) = Self::gutter_button(ui, painter, visuals, rect, id, tip);
+        let inner = rect.shrink(4.5);
+        let pts: Vec<Pos2> = if log_curve {
+            const K: f32 = 20.0;
+            (0..=16)
+                .map(|i| {
+                    let x = i as f32 / 16.0;
+                    let y = (1.0 + K * x).ln() / (1.0 + K).ln();
+                    Pos2::new(inner.left() + x * inner.width(), inner.bottom() - y * inner.height())
+                })
+                .collect()
+        } else {
+            vec![inner.left_bottom(), inner.right_top()]
+        };
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
+        resp.clicked()
+    }
+
+    /// The permanent button background of the small gutter buttons; returns the response and the icon colour.
+    fn gutter_button(ui: &mut egui::Ui, painter: &egui::Painter, visuals: &egui::Visuals, rect: Rect, id: &str, tip: &str) -> (egui::Response, Color32) {
+        let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click()).on_hover_text(tip);
+        let hovered = resp.hovered();
+        let w = if resp.is_pointer_button_down_on() { &visuals.widgets.active } else if hovered { &visuals.widgets.hovered } else { &visuals.widgets.inactive };
+        painter.rect_filled(rect, 4.0, w.weak_bg_fill);
+        if w.bg_stroke.width > 0.0 {
+            painter.rect_stroke(rect, 4.0, w.bg_stroke, egui::StrokeKind::Inside);
+        }
+        let base = icons::icon_color(icons::CYAN, visuals.text_color());
+        let color = if hovered { visuals.strong_text_color() } else { base.gamma_multiply(0.85) };
+        (resp, color)
+    }
+
+    /// Bottom edge of the label + gutter button stack at the top of a pane with `n` button slots in use (the pane
+    /// top when nothing is stacked).
+    fn stack_bottom(pane: Rect, n: usize) -> f32 {
+        if n == 0 { pane.top() } else { pane.top() + GB_TOP + n as f32 * (GB + GB_GAP) - GB_GAP }
+    }
+
+    fn preset_tip(&self, x: u32) -> String {
+        // The lowest rate among the open tracks, for the presets above its Nyquist frequency.
+        let low = self.tracks.iter().flatten().map(|t| t.source.rate()).min();
+        let mut tip = format!("Show 0-{} kHz", x / 1000);
+        if let Some(rate) = low.filter(|r| r / 2 < x) {
+            let (rate_khz, nyquist_khz) = (rate as f64 / 1000.0, rate as f64 / 2000.0);
+            tip += &format!("\nA track is {rate_khz} kHz: it has nothing above {nyquist_khz} kHz");
+        }
+        tip
+    }
+
+    fn apply_preset(&mut self, x: u32) {
+        self.cfg.max_frequency = x;
+        self.cfg.freq_zoom = 0;
+        self.cfg.freq_scroll = 0.0;
+    }
+
+    /// Gutter button with a short text, highlighted when `selected`.
+    #[allow(clippy::too_many_arguments)]
+    fn text_button(ui: &mut egui::Ui, painter: &egui::Painter, visuals: &egui::Visuals, rect: Rect, id: &str, label: &str, selected: bool, tip: &str) -> egui::Response {
+        let (resp, color) = Self::gutter_button(ui, painter, visuals, rect, id, tip);
+        if selected {
+            painter.rect_filled(rect, 4.0, visuals.selection.bg_fill);
+        }
+        let c = if selected { visuals.selection.stroke.color } else { color };
+        painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.0), c);
+        resp
+    }
+
+    /// Right-aligned scale tick label in the gutter; skipped when it would sit under the label/button stack
+    /// (which ends at `stack_bottom` and spans the gutter's left 36 px).
+    #[allow(clippy::too_many_arguments)]
+    fn tick_label(painter: &egui::Painter, area: Rect, full: Rect, y: f32, stack_bottom: f32, text: String, small: &FontId, weak: Color32) {
+        let galley = painter.layout_no_wrap(text, small.clone(), weak);
+        let left = area.left() - 6.0 - galley.size().x;
+        if left < full.left() + 36.0 && y - galley.size().y / 2.0 < stack_bottom + 1.0 {
+            return;
+        }
+        painter.galley(Pos2::new(area.left() - 6.0 - galley.size().x, y - galley.size().y / 2.0), galley, weak);
+    }
+
+    /// Flip-vertical button: a dashed mirror axis with a triangle above (pointing up) and one below (pointing
+    /// down); the filled triangle shows the state (top = normal, bottom = flipped). True when clicked.
+    fn flip_button(ui: &mut egui::Ui, painter: &egui::Painter, visuals: &egui::Visuals, rect: Rect, id: &str, flipped: bool, tip: &str) -> bool {
+        let (resp, color) = Self::gutter_button(ui, painter, visuals, rect, id, tip);
+        let c = rect.center();
+        let stroke = Stroke::new(1.2, color);
+        // Dashed axis.
+        let half = 6.5;
+        let mut x = c.x - half;
+        while x < c.x + half {
+            painter.line_segment([Pos2::new(x, c.y), Pos2::new((x + 2.0).min(c.x + half), c.y)], stroke);
+            x += 3.5;
+        }
+        let (hw, h, gap) = (3.5, 4.5, 1.5);
+        let up = vec![Pos2::new(c.x, c.y - gap - h), Pos2::new(c.x - hw, c.y - gap), Pos2::new(c.x + hw, c.y - gap)];
+        let down = vec![Pos2::new(c.x, c.y + gap + h), Pos2::new(c.x - hw, c.y + gap), Pos2::new(c.x + hw, c.y + gap)];
+        for (pts, filled) in [(up, !flipped), (down, flipped)] {
+            if filled {
+                painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+            } else {
+                painter.add(egui::Shape::closed_line(pts, stroke));
+            }
+        }
+        resp.clicked()
+    }
+
+    /// Waveform scale: the centre line, lines at +-0.5 (-6 dBFS) and the "wave" label.
+    fn paint_wave_scale(painter: &egui::Painter, area: Rect, full: Rect, wave_rect: Rect, stack_bottom: f32, tint: &dyn Fn(u8) -> Color32, small: &FontId, weak: Color32) {
+        let (mid, half) = (wave_rect.center().y, wave_rect.height() / 2.0);
+        painter.line_segment([Pos2::new(area.left(), mid), Pos2::new(area.right(), mid)], Stroke::new(1.0, tint(40)));
+        for y in [mid - 0.5 * half, mid + 0.5 * half] {
+            painter.line_segment([Pos2::new(area.left(), y), Pos2::new(area.right(), y)], Stroke::new(1.0, tint(18)));
+            if wave_rect.height() > 60.0 {
+                Self::tick_label(painter, area, full, y, stack_bottom, "-6".to_string(), small, weak);
+            }
+        }
+        painter.text(Pos2::new(full.left() + 4.0, wave_rect.top() + 2.0), Align2::LEFT_TOP, "wave", small.clone(), weak);
+    }
+
+    fn paint_freq_zoom_buttons(&self, painter: &egui::Painter, visuals: &egui::Visuals, light: bool, rects: &[Rect; 2], resps: &[egui::Response; 2], text_color: Color32) {
+        let track = if light { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(14) };
+        let base = visuals.selection.bg_fill;
+        let enabled = [self.cfg.freq_zoom < 10, self.cfg.freq_zoom > 0];
+        for (i, (rect, glyph, plain)) in [(rects[0], icons::PLUS, "+"), (rects[1], icons::MINUS, "\u{2212}")].into_iter().enumerate() {
+            let fill = if enabled[i] && resps[i].hovered() {
+                Color32::from_rgb(base.r().saturating_add(40), base.g().saturating_add(40), base.b().saturating_add(40))
+            } else {
+                track
+            };
+            painter.rect_filled(rect, 5.0, fill);
+            let c = if enabled[i] { text_color } else { text_color.gamma_multiply(0.35) };
+            let (txt, font) = if icons::icons_shown() { (glyph, FontId::proportional(12.0)) } else { (plain, FontId::proportional(13.0)) };
+            painter.text(rect.center(), Align2::CENTER_CENTER, txt, font, c);
+        }
+    }
+
+    fn paint_level_meter_scale(painter: &egui::Painter, view: &View, area: Rect, full: Rect, env_rect: Rect, stack_bottom: f32, tint: &dyn Fn(u8) -> Color32, small: &FontId, weak: Color32) {
+            // (dB label, bar height as a fraction of the strip, label always shown)
+            let marks: Vec<(f32, f32, bool)> = if view.meter_linear {
+                // Linear amplitude: the lines at 0.75, 0.5 and 0.25, labelled with their level in dB.
+                [0.75f32, 0.5, 0.25].into_iter().map(|a| (20.0 * a.log10(), a, a == 0.5)).collect()
+            } else {
+                [-12.0f32, -24.0, -36.0, -48.0].into_iter().map(|db| (db, (db + render::ENV_RANGE_DB) / render::ENV_RANGE_DB, db as i32 % 24 == 0)).collect()
+            };
+            for (db, f, always) in marks {
+                let frac = f * env_rect.height();
                 let y = if view.meter_down { env_rect.top() + frac } else { env_rect.bottom() - frac };
                 painter.line_segment([Pos2::new(area.left(), y), Pos2::new(area.right(), y)], Stroke::new(1.0, tint(18)));
-                if env_rect.height() > 60.0 || db as i32 % 24 == 0 {
-                    painter.text(Pos2::new(area.left() - 6.0, y), Align2::RIGHT_CENTER, format!("{db:.0}"), small.clone(), weak);
+                if env_rect.height() > 60.0 || always {
+                    let label = if (db - db.round()).abs() < 0.05 { format!("{db:.0}") } else { format!("{db:.1}") };
+                    Self::tick_label(painter, area, full, y, stack_bottom, label, small, weak);
                 }
             }
-            if view.meter_down {
-                painter.text(Pos2::new(full.left() + 4.0, env_rect.bottom() - 2.0), Align2::LEFT_BOTTOM, "dB", small.clone(), weak);
-            } else {
-                painter.text(Pos2::new(full.left() + 4.0, env_rect.top() + 2.0), Align2::LEFT_TOP, "dB", small.clone(), weak);
-            }
+            painter.text(Pos2::new(full.left() + 4.0, env_rect.top() + 2.0), Align2::LEFT_TOP, "dB", small.clone(), weak);
     }
 
     fn paint_position_lines(&self, painter: &egui::Painter, area: Rect, col_x: &dyn Fn(f64) -> f32, cols: usize, light: bool) {
@@ -842,24 +1305,41 @@ impl PitchApp {
         gap_labels
     }
 
-    fn paint_track_labels(&self, ui: &egui::Ui, ctx: &egui::Context, painter: &egui::Painter, area: Rect, spec_rect: Rect, light: bool, small: &FontId, label_text: Color32) {
+    fn paint_track_labels(&self, ui: &egui::Ui, ctx: &egui::Context, painter: &egui::Painter, area: Rect, light: bool, small: &FontId, label_text: Color32) {
         let mut y = area.top() + 8.0;
+        let weak = label_text.gamma_multiply(0.6);
+        let layout = |text: String, color: Color32| painter.layout_no_wrap(text, small.clone(), color);
+        // The stream column starts at the same x for every track.
+        let name_w = self.tracks.iter().flatten().map(|t| layout(t.name.clone(), label_text).size().x).fold(0.0, f32::max);
         for (i, track) in self.tracks.iter().enumerate() {
             let Some(track) = track else { continue };
             let [c1, _, c2] = self.sample_colors(self.cfg.color_scheme, light);
             let color = if i == 0 { c1 } else { c2 };
-            let label = format!("{}   {}   {}", track.name, track.stream.describe(), track.source.kind());
-            let galley = painter.layout_no_wrap(label, small.clone(), label_text);
-            let mut h = galley.size().y + 8.0;
+            let name = layout(track.name.clone(), label_text);
+            let stream = layout(track.stream.summary(), label_text);
+            let matched = track.matched.as_ref().map(|m| layout(m.describe(&track.stream), weak));
+            let stream_x = 23.0 + name_w + 18.0;
+            let matched_x = stream_x + stream.size().x + 18.0;
+            let text_w = matched.as_ref().map_or(stream_x + stream.size().x, |m| matched_x + m.size().x);
+            let waiting = track.awaiting_downmix.then(|| layout("waiting for the downmix choice".to_owned(), weak));
+            let text_w = waiting.as_ref().map_or(text_w, |w| text_w.max(matched_x + w.size().x));
+            let mut h = name.size().y + 8.0;
             let progress = track.progress.as_ref().filter(|p| !p.is_finished());
             if progress.is_some() {
                 h += 14.0;
             }
-            let width = (galley.size().x + 30.0).max(if progress.is_some() { 260.0 } else { 0.0 });
+            let width = (text_w + 7.0).max(if progress.is_some() { 260.0 } else { 0.0 });
             let bg = Rect::from_min_size(Pos2::new(area.left() + 8.0, y), Vec2::new(width, h));
             paint_label_box(&painter, bg, light);
             painter.rect_filled(Rect::from_min_size(bg.min + Vec2::new(8.0, 7.0), Vec2::splat(9.0)), 2.0, color);
-            painter.galley(bg.min + Vec2::new(23.0, 4.0), galley, label_text);
+            painter.galley(bg.min + Vec2::new(23.0, 4.0), name, label_text);
+            painter.galley(bg.min + Vec2::new(stream_x, 4.0), stream, label_text);
+            if let Some(w) = waiting {
+                painter.galley(bg.min + Vec2::new(matched_x, 4.0), w, icons::ORANGE);
+            }
+            if let Some(m) = matched {
+                painter.galley(bg.min + Vec2::new(matched_x, 4.0), m, weak);
+            }
             if let Some(p) = progress {
                 let bar = Rect::from_min_size(bg.min + Vec2::new(8.0, h - 12.0), Vec2::new(width - 16.0, 6.0));
                 painter.rect_filled(bar, 3.0, Color32::from_white_alpha(40));
@@ -880,29 +1360,11 @@ impl PitchApp {
             if let Some(err) = track.progress.as_ref().and_then(|p| p.error()).filter(|e| e != "cancelled") {
                 painter.text(bg.right_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, icons::prefixed(icons::TRIANGLE_ALERT, &err.to_string()), small.clone(), icons::ORANGE);
             }
-            if let Some(err) = track.on_demand.as_ref().and_then(|s| s.error()) {
-                painter.text(bg.right_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, icons::prefixed(icons::TRIANGLE_ALERT, &err.to_string()), small.clone(), icons::ORANGE);
-            }
             y += h + 6.0;
-        }
-        if self.cfg.decode_mode == DecodeMode::OnDemand {
-            if let Some(since) = self.incomplete_since {
-                let shown_after = Duration::from_millis(250);
-                if since.elapsed() >= shown_after {
-                    let galley = painter.layout_no_wrap(icons::prefixed(icons::LOADER, "decoding (on demand)"), small.clone(), label_text);
-                    let size = galley.size() + Vec2::new(16.0, 8.0);
-                    let bg = Rect::from_min_size(Pos2::new(spec_rect.left() + 8.0, spec_rect.bottom() - 8.0 - size.y), size);
-                    paint_label_box(&painter, bg, light);
-                    painter.galley(bg.min + Vec2::new(8.0, 4.0), galley, label_text);
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                } else {
-                    ctx.request_repaint_after(shown_after - since.elapsed());
-                }
-            }
         }
     }
 
-    fn paint_cursor_readout(painter: &egui::Painter, response: &egui::Response, area: Rect, spec_rect: Rect, view: &View, cols: usize, ppp: f32, mono: &FontId, light: bool, label_bg: Color32, label_text: Color32) {
+    fn paint_cursor_readout(painter: &egui::Painter, response: &egui::Response, area: Rect, spec_rect: Rect, env_rect: Rect, wave_rect: Rect, view: &View, cols: usize, ppp: f32, mono: &FontId, light: bool, label_bg: Color32, label_text: Color32) {
         if let Some(p) = response.hover_pos().filter(|p| area.contains(*p)) {
             let c = (p.x - area.left()) as f64 * ppp as f64;
             let t = view.pos + (c - (cols / 2) as f64) * view.step;
@@ -910,6 +1372,29 @@ impl PitchApp {
             if p.y >= spec_rect.top() && p.y < spec_rect.bottom() {
                 let f = view.freq_at(((p.y - spec_rect.top()) / spec_rect.height()) as f64);
                 text += &format!("   {} Hz", f.round());
+            }
+            else if env_rect.height() > 0.0 && p.y >= env_rect.top() && p.y < env_rect.bottom() {
+                let frac = if view.meter_down { (p.y - env_rect.top()) / env_rect.height() } else { (env_rect.bottom() - p.y) / env_rect.height() };
+                let frac = frac.clamp(0.0, 1.0);
+                let db = if view.meter_linear {
+                    if frac <= 0.0 { f32::NEG_INFINITY } else { 20.0 * frac.log10() }
+                } else {
+                    frac * render::ENV_RANGE_DB - render::ENV_RANGE_DB
+                };
+                if db == f32::NEG_INFINITY {
+                    text += "   -inf dB";
+                } else {
+                    text += &format!("   {db:.1} dB");
+                }
+            } else if wave_rect.height() > 0.0 && p.y >= wave_rect.top() && p.y < wave_rect.bottom() {
+                // Amplitude at the pointer height; the pane's half-height is full scale.
+                let half = wave_rect.height() / 2.0;
+                let off = (wave_rect.center().y - p.y).abs();
+                if off < 0.5 {
+                    text += "   -inf dBFS";
+                } else {
+                    text += &format!("   {:.1} dBFS", 20.0 * (off / half).min(1.0).log10());
+                }
             }
             let galley = painter.layout_no_wrap(text, mono.clone(), if light { Color32::from_gray(30) } else { Color32::from_gray(235) });
             let r = Rect::from_min_size(area.right_top() + Vec2::new(-galley.size().x - 18.0, 8.0), galley.size() + Vec2::new(10.0, 6.0));
@@ -964,54 +1449,73 @@ impl PitchApp {
         .on_hover_text(format!("How far the movement keys move: {steps}"));
     }
 
-    /// Play / stop button and the Playback menu (length, volume, channels).
-    /// Volume slider of the track in `slot`; saved to the file's settings when the change is committed.
-    fn volume_slider(&mut self, ui: &mut egui::Ui, slot: usize) {
-        let enabled = self.tracks[slot].is_some();
-        let mut db = self.tracks[slot].as_ref().map_or(0.0, |t| t.volume_db);
-        let response = ui.add_enabled(enabled, egui::Slider::new(&mut db, -24.0..=12.0).step_by(1.0).suffix(" dB"));
-        let Some(track) = self.tracks[slot].as_mut() else { return };
-        if response.changed() {
-            track.volume_db = db;
+    /// Master volume: speaker icon (click toggles mute) and a slider; applies to the playback output at once.
+    fn volume_control(&mut self, ui: &mut egui::Ui) {
+        let mut db = self.cfg.play_volume_db;
+        let muted = self.muted;
+        let glyph = if muted || db <= -40.0 { icons::VOLUME_X } else { icons::VOLUME_2 };
+        let mute_tip = if muted { "Unmute" } else { "Mute" };
+        let tip = format!("Playback volume: {db:+.0} dB (does not affect the export). Double-click: 0 dB");
+        let mut toggle = false;
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if icons::icons_shown() {
+            let b = egui::Button::new(icons::icon(glyph, icons::GREEN)).frame(false);
+            toggle |= ui.add(b).on_hover_text(mute_tip).clicked();
+        } else {
+            toggle |= ui.small_button(mute_tip).clicked();
         }
-        if response.drag_stopped() || (response.changed() && !response.dragged()) {
-            crate::source::FileSettings { play_volume_db: track.volume_db }.save(&crate::source::settings_file(&track.path, &track.stream));
+        ui.spacing_mut().slider_width = 90.0;
+        let r = ui.add_enabled(!muted, egui::Slider::new(&mut db, -40.0..=0.0).step_by(1.0).show_value(false)).on_hover_text(&tip);
+        if !muted && r.double_clicked() {
+            db = 0.0;
+        }
+        // Fixed width (measured with "-66. dB") so the controls to the right don't jump while sliding; value is left-aligned next to the slider.
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let w = ui.fonts_mut(|f| f.layout_no_wrap("-66. dB".to_owned(), font, egui::Color32::WHITE)).size().x.ceil();
+        let h = ui.spacing().interact_size.y;
+        ui.allocate_ui_with_layout(egui::vec2(w, h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(w);
+            ui.set_min_height(h);
+            let mut text = egui::RichText::new(format!("{db:+.0} dB"));
+            if muted {
+                text = text.color(ui.visuals().weak_text_color());
+            }
+            ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
+        });
+        if toggle {
+            self.muted = !self.muted;
+        }
+        self.cfg.play_volume_db = db;
+        // Cheap atomic store each frame keeps the player in sync.
+        if let Some(p) = &self.player {
+            if self.muted {
+                p.set_silent();
+            } else {
+                p.set_volume_db(self.cfg.play_volume_db);
+            }
         }
     }
 
+    /// Play / stop button and the Playback menu (length, channels).
     fn playback_controls(&mut self, ui: &mut egui::Ui, size: Vec2) {
         let playing = self.play_position().is_some() || self.play_rx.is_some();
-        let (glyph, tip) = if playing { (icons::SQUARE, "Stop (Esc)") } else { (icons::PLAY, "Play from the position line, what the box right of this button says (P plays from the mouse position)") };
+        let mode_name = match self.cfg.play_mode {
+            PlayMode::Second => "second track only (P)",
+            PlayMode::Both => "both mixed (O)",
+            PlayMode::Split => "original left / second right (L)",
+        };
+        let play_tip = format!("Play from the position line: {mode_name}. P: second track only, O: both mixed, L: original left / second right, Shift+P: original only");
+        let (glyph, tip) = if playing { (icons::SQUARE, "Stop (Esc)") } else { (icons::PLAY, play_tip.as_str()) };
         let any = self.tracks.iter().any(Option::is_some);
         let btn = egui::Button::new(icons::icon(glyph, icons::GREEN)).min_size(size);
         if ui.add_enabled(any || playing, btn).on_hover_text(tip).clicked() {
             if playing {
                 self.stop_play();
             } else {
-                self.play(Which::Both, Filter::None);
+                self.play(Which::Both);
             }
         }
-        let mode_label = |m: PlayMode| match m {
-            PlayMode::Second => "Second",
-            PlayMode::Both => "Both",
-            PlayMode::Split => "L / R",
-        };
-        egui::ComboBox::from_id_salt("play_mode")
-            .selected_text(mode_label(self.cfg.play_mode))
-            .width(60.0)
-            .show_ui(ui, |ui| {
-                for (m, tip) in [
-                    (PlayMode::Second, "Only the second track"),
-                    (PlayMode::Both, "Both tracks at the same time, mixed"),
-                    (PlayMode::Split, "Original left, second track right"),
-                ] {
-                    ui.selectable_value(&mut self.cfg.play_mode, m, mode_label(m)).on_hover_text(tip);
-                }
-            })
-            .response
-            .on_hover_text("What P, O, L and the play button play");
-        let vols = [0, 1].map(|i| self.tracks[i].as_ref().map_or(0.0, |t| t.volume_db));
-        let summary = format!("{:.2} s, {:+.0} / {:+.0} dB", self.cfg.play_seconds, vols[0], vols[1]);
+        let summary = format!("{:.2} s", self.cfg.play_seconds);
         ui.menu_button(rich(icons::HEADPHONES, icons::GREEN, "Playback", ui), |ui| {
             egui::Grid::new("playback_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label(RichText::new("Length").strong());
@@ -1022,29 +1526,69 @@ impl PitchApp {
                     }
                 });
                 ui.end_row();
-                ui.label(RichText::new("Original").strong());
-                self.volume_slider(ui, 0);
-                ui.end_row();
-                ui.label(RichText::new("Second track").strong());
-                self.volume_slider(ui, 1);
-                ui.end_row();
             });
             ui.add_space(4.0);
-            ui.label(
-                RichText::new("P as set · Shift+P original · Ctrl+P second\nO only the differences · L only the matching part · Esc stop")
-                    .small()
-                    .weak(),
-            );
-            if self.cfg.decode_mode == DecodeMode::Upfront {
-                ui.label(RichText::new(format!("Plays the {} kHz mixdown: a higher upfront rate sounds better.", self.cfg.upfront_rate / 1000)).small().weak());
-            }
+            let cur = self.cfg.play_mode;
+            egui::Grid::new("playback_keys").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                for (key, text, mode) in [
+                    ("P", "second track only", Some(PlayMode::Second)),
+                    ("O", "both tracks mixed", Some(PlayMode::Both)),
+                    ("L", "original left, second track right", Some(PlayMode::Split)),
+                    ("Shift+P", "original only", None),
+                    ("Esc / Space", "stop", None),
+                ] {
+                    ui.label(RichText::new(key).strong().monospace());
+                    if mode == Some(cur) {
+                        ui.label(format!("{text} · play button"));
+                    } else {
+                        ui.label(text);
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("Keys play from the mouse position over the picture, otherwise from the position line.").small().weak());
         })
         .response
         .on_hover_text(format!("Playback: {summary}"));
+        self.volume_control(ui);
+        self.original_fx_button(ui);
     }
 
-    fn controls_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, row_rect: Rect, row_h: f32, bar_gap: f32, controls_wrapped: bool) {
-        let freq_view = self.view();
+    /// The "Original" button: a popup with the gain and compressor of the original's fills. It stays open while
+    /// you edit in it and closes on a click outside, Esc or the button again.
+    fn original_fx_button(&mut self, ui: &mut egui::Ui) {
+        let fx = self.edit.original_fx;
+        let mut state = String::from("Original");
+        let mut parts = Vec::new();
+        if fx.gain_db != 0.0 {
+            parts.push(format!("{:+.1} dB", fx.gain_db));
+        }
+        if fx.drc {
+            parts.push("DRC".to_owned());
+        }
+        if !parts.is_empty() {
+            state += &format!(" {}", parts.join(" \u{b7} "));
+        }
+        let tip = "Gain and compressor (DRC) of the original track: they apply to every gap filled from the original, \
+                   in playback and in the export. The level meter and the waveform show the original track and its fills with \
+                   them; the spectrogram shows the original unchanged";
+        let stay_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let enabled = self.tracks[0].is_some();
+        ui.add_enabled_ui(enabled, |ui| {
+            egui::containers::menu::MenuButton::new(rich(icons::SLIDERS, icons::GREEN, &state, ui))
+                .config(stay_open)
+                .ui(ui, |ui| {
+                    ui.label(RichText::new("Original track (all fills)").strong());
+                    self.original_fx_ui(ui, true);
+                })
+                .0
+                .on_hover_text(tip)
+                .on_disabled_hover_text(format!("{tip}. Open the original track first"));
+        });
+    }
+
+    fn controls_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, row_rect: Rect, row_h: f32, bar_gap: f32, layout: &[Vec<usize>]) {
         let small = Vec2::new(row_h, row_h);
         let group_a = |this: &mut Self, ui: &mut egui::Ui| {
             let btn = |t: &str| egui::Button::new(t).min_size(small);
@@ -1067,78 +1611,98 @@ impl PitchApp {
             }
             ui.separator();
             this.steps_menu(ui);
-            ui.separator();
+        };
+        let group_c = |this: &mut Self, ui: &mut egui::Ui| {
             this.playback_controls(ui, small);
         };
-        let group_b = |this: &mut Self, ui: &mut egui::Ui| {
-            let btn = |t: &str| egui::Button::new(t).min_size(small);
-            if ui.add_enabled(this.cfg.freq_zoom > 0, btn(icons::MINUS)).on_hover_text("Zoom the frequency axis out").clicked() {
-                this.freq_zoom(-1);
-            }
-            let (fa, fb) = (freq_view.freq_at(0.0), freq_view.freq_at(1.0));
-            ui.label(rich(icons::WAVES, icons::CYAN, "Frequency", ui)).on_hover_text(format!(
-                "{} (drag the scrollbar on the right to move)",
-                format_range(fa.min(fb), fa.max(fb))
-            ));
-            if ui.add_enabled(this.cfg.freq_zoom < 10, btn(icons::PLUS)).on_hover_text("Zoom the frequency axis in").clicked() {
-                this.freq_zoom(1);
-            }
-            ui.add_space(-2.0);
-            ui.separator();
-            ui.add_space(-2.0);
-            for (label, x) in [("4k", 4000u32), ("8k", 8000), ("16k", 16000), ("24k", 24000)] {
-                let upfront = this.cfg.decode_mode == DecodeMode::Upfront;
-                let needs = upfront && x > this.cfg.upfront_rate / 2;
-                let active = this.cfg.max_frequency == x && this.cfg.freq_zoom == 0;
-                let text: WidgetText = if needs { rich_after(label, icons::ZAP, icons::AMBER, ui) } else { label.into() };
-                let resp = ui.add(egui::Button::new(text).selected(active).min_size(Vec2::new(0.0, row_h)));
-                let resp = if needs {
-                    let r = [16000u32, 32000, 48000].into_iter().find(|r| r / 2 >= x).unwrap_or(48000);
-                    resp.on_hover_text(format!(
-                        "Needs Upfront {} kHz: switches decoding and re-decodes the files (cached)",
-                        r / 1000
-                    ))
+        // Group D: show or hide the panes. The last visible pane cannot be hidden.
+        let group_d = |this: &mut Self, ui: &mut egui::Ui| {
+            ui.set_min_height(row_h);
+            let shown = [this.cfg.show_spectrogram, this.cfg.show_level_meter, this.cfg.show_waveform];
+            let count = shown.iter().filter(|s| **s).count();
+            let items = [
+                ("Spectrogram", icons::AUDIO_LINES, icons::VIOLET),
+                ("Level meter", icons::CHART_COLUMN, icons::GREEN),
+                ("Waveform", icons::AUDIO_WAVEFORM, icons::SKY),
+            ];
+            for (i, (label, glyph, color)) in items.into_iter().enumerate() {
+                let last = shown[i] && count == 1;
+                let text = ui
+                    .scope(|ui| {
+                        if !shown[i] {
+                            let weak = ui.visuals().weak_text_color();
+                            ui.visuals_mut().override_text_color = Some(weak);
+                        }
+                        rich(glyph, color, label, ui)
+                    })
+                    .inner;
+                let mut checked = shown[i];
+                let resp = ui.add_enabled(!last, egui::Checkbox::new(&mut checked, text));
+                if last {
+                    resp.on_disabled_hover_text("At least one pane must stay visible");
                 } else {
-                    resp.on_hover_text(format!("Show 0-{} kHz", x / 1000))
-                };
-                if resp.clicked() {
-                    if needs {
-                        let r = [16000u32, 32000, 48000].into_iter().find(|r| r / 2 >= x).unwrap_or(48000);
-                        this.set_decode(DecodeMode::Upfront, r);
-                        this.info(format!("Switched to Upfront {} kHz for the 0-{} kHz view", r / 1000, x / 1000));
+                    resp.on_hover_text(format!("{} the {}", if shown[i] { "Hide" } else { "Show" }, label.to_lowercase()));
+                }
+                if checked != shown[i] {
+                    match i {
+                        0 => this.cfg.show_spectrogram = checked,
+                        1 => this.cfg.show_level_meter = checked,
+                        _ => this.cfg.show_waveform = checked,
                     }
-                    this.cfg.max_frequency = x;
-                    this.cfg.freq_zoom = 0;
-                    this.cfg.freq_scroll = 0.0;
                 }
             }
         };
         let row_clip = row_rect.intersect(ui.clip_rect());
-        let row1_rect = Rect::from_min_size(row_rect.min, Vec2::new(row_rect.width(), row_h));
-        let row2_rect = Rect::from_min_size(row_rect.min + Vec2::new(0.0, row_h + bar_gap), Vec2::new(row_rect.width(), row_h));
-        let mut widths = [0.0_f32; 2];
-        if controls_wrapped {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(row1_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+        let mut widths = [0.0_f32; 3];
+        for (r, groups) in layout.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                row_rect.min + Vec2::new(0.0, r as f32 * (row_h + bar_gap)),
+                Vec2::new(row_rect.width(), row_h),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| {
                 ui.set_clip_rect(row_clip);
-                widths[0] = ui.horizontal(|ui| group_a(self, ui)).response.rect.width();
-            });
-            ui.scope_builder(egui::UiBuilder::new().max_rect(row2_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
-                ui.set_clip_rect(row_clip);
-                widths[1] = ui.horizontal(|ui| group_b(self, ui)).response.rect.width();
-            });
-        } else {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
-                ui.set_clip_rect(row_clip);
-                widths[0] = ui.horizontal(|ui| group_a(self, ui)).response.rect.width();
-                ui.separator();
-                widths[1] = ui.horizontal(|ui| group_b(self, ui)).response.rect.width();
+                for (k, &g) in groups.iter().enumerate() {
+                    if k > 0 {
+                        ui.separator();
+                    }
+                    widths[g] = match g {
+                        0 => ui.horizontal(|ui| group_a(self, ui)).response.rect.width(),
+                        1 => ui.horizontal(|ui| group_c(self, ui)).response.rect.width(),
+                        _ => ui.horizontal(|ui| group_d(self, ui)).response.rect.width(),
+                    };
+                }
             });
         }
-        if (widths[0] - self.controls_widths[0]).abs() > 0.5 || (widths[1] - self.controls_widths[1]).abs() > 0.5 {
+        if (0..3).any(|i| (widths[i] - self.controls_widths[i]).abs() > 0.5) {
             self.controls_widths = widths;
             ctx.request_repaint();
         }
     }
+}
+
+/// Splits the bottom bar's groups (0 = A zoom/brightness, 1 = C playback, 2 = D panes) into rows.
+/// Everything on one row if it fits; else the playback moves off row 1 first: row 1 is A plus D if it fits
+/// (playback alone on row 2), else A alone and then C, D flow greedily onto the following rows. A group wider
+/// than `avail` gets its own row (and is clipped).
+fn bar_rows(w: [f32; 3], gap: f32, avail: f32) -> Vec<Vec<usize>> {
+    if w.iter().sum::<f32>() + 2.0 * gap <= avail {
+        return vec![vec![0, 1, 2]];
+    }
+    if w[0] + gap + w[2] <= avail {
+        return vec![vec![0, 2], vec![1]];
+    }
+    let mut rows = vec![vec![0]];
+    let mut used = 0.0_f32;
+    let mut cur: Vec<usize> = Vec::new();
+    for g in [1, 2] {
+        if !cur.is_empty() && used + gap + w[g] > avail {
+            rows.push(std::mem::take(&mut cur));
+        }
+        used = if cur.is_empty() { w[g] } else { used + gap + w[g] };
+        cur.push(g);
+    }
+    rows.push(cur);
+    rows
 }
 
 /// Decides which notes get a tick and which a label. Input: (midi number, y) per visible note and the
@@ -1195,7 +1759,65 @@ fn plan_note_marks(notes: &[(i32, f32)], need: f32) -> Vec<(bool, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::plan_note_marks;
+    use super::{bar_rows, drag_divider, gutter_slots, move_pane, pane_rows, plan_note_marks, METER, SPEC, WAVE};
+    use crate::config::Config;
+
+    #[test]
+    fn pane_rows_split_and_hide() {
+        let frac = [0.0, 0.15, 0.20];
+        let all = pane_rows(1000, 80, [true; 3], frac);
+        assert_eq!(all, [650, 150, 200]);
+        assert_eq!(pane_rows(1000, 80, [true, false, false], frac), [1000, 0, 0]);
+        assert_eq!(pane_rows(1000, 80, [false, false, true], frac), [0, 0, 1000]);
+        let no_spec = pane_rows(1000, 80, [false, true, true], frac);
+        assert_eq!(no_spec[SPEC], 0);
+        assert_eq!(no_spec[METER] + no_spec[WAVE], 1000);
+        assert!(no_spec[METER] > 400 && no_spec[METER] < 500, "{no_spec:?}");
+        // Tiny shares are raised to the minimum, the total stays.
+        let small = pane_rows(600, 80, [true; 3], [0.0, 0.05, 0.05]);
+        assert_eq!(small.iter().sum::<usize>(), 600);
+        assert!(small.iter().all(|r| *r >= 80), "{small:?}");
+    }
+
+    #[test]
+    fn dividers_move_the_shares() {
+        let mut cfg = Config::default();
+        // Meter below the spectrogram, waveform below the meter: the divider between the last two keeps their sum.
+        let sum = cfg.meter_fraction + cfg.waveform_fraction;
+        drag_divider(&mut cfg, METER, WAVE, 0.05, [true; 3], 0.1);
+        assert!((cfg.meter_fraction - 0.20).abs() < 1e-6 && (cfg.meter_fraction + cfg.waveform_fraction - sum).abs() < 1e-6);
+        // Divider above the waveform, spectrogram above it: dragging up grows the waveform.
+        let w = cfg.waveform_fraction;
+        drag_divider(&mut cfg, SPEC, WAVE, -0.02, [true; 3], 0.1);
+        assert!((cfg.waveform_fraction - (w + 0.02)).abs() < 1e-6);
+        // Never below the minimum.
+        drag_divider(&mut cfg, SPEC, WAVE, 5.0, [true; 3], 0.1);
+        assert!((cfg.waveform_fraction - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn move_pane_cases() {
+        let all = [true; 3];
+        assert_eq!(move_pane([0, 1, 2], all, 2, 0), [2, 0, 1]);
+        assert_eq!(move_pane([0, 1, 2], all, 0, 3), [1, 2, 0]);
+        assert_eq!(move_pane([0, 1, 2], all, 0, 0), [0, 1, 2]);
+        assert_eq!(move_pane([0, 1, 2], all, 0, 1), [0, 1, 2]);
+        assert_eq!(move_pane([0, 1, 2], all, 1, 0), [1, 0, 2]);
+        assert_eq!(move_pane([0, 1, 2], all, 1, 3), [0, 2, 1]);
+        assert_eq!(move_pane([0, 1, 2], [true, false, true], 2, 0), [2, 0, 1]);
+        assert_eq!(move_pane([0, 1, 2], [true, false, true], 0, 2), [1, 2, 0]);
+        assert_eq!(move_pane([0, 1, 2], [false, false, true], 2, 0), [0, 1, 2]);
+    }
+
+    #[test]
+    fn gutter_slots_by_height() {
+        assert_eq!(gutter_slots(30.0), 0);
+        assert_eq!(gutter_slots(38.0), 1);
+        assert_eq!(gutter_slots(58.0), 2);
+        assert_eq!(gutter_slots(80.0), 3);
+        assert_eq!(gutter_slots(137.0), 5);
+        assert_eq!(gutter_slots(138.0), 6);
+    }
 
     fn notes(px: f32) -> Vec<(i32, f32)> {
         (21..=108).map(|n| (n, 1000.0 - (n - 21) as f32 * px)).collect()
@@ -1216,6 +1838,20 @@ mod tests {
         assert!(labelled.contains(&69));
         assert!(labelled.iter().all(|n| n.rem_euclid(12) == 9));
         assert!(labelled.len() < 8);
+    }
+
+    #[test]
+    fn bar_rows_cases() {
+        let w = [100.0, 80.0, 120.0];
+        assert_eq!(bar_rows(w, 10.0, 400.0), vec![vec![0, 1, 2]]);
+        // Playback moves off row 1 first.
+        assert_eq!(bar_rows(w, 10.0, 250.0), vec![vec![0, 2], vec![1]]);
+        assert_eq!(bar_rows(w, 10.0, 230.0), vec![vec![0, 2], vec![1]]);
+        // A and D no longer fit together: A alone, then C and D flow.
+        assert_eq!(bar_rows(w, 10.0, 215.0), vec![vec![0], vec![1, 2]]);
+        assert_eq!(bar_rows(w, 10.0, 205.0), vec![vec![0], vec![1], vec![2]]);
+        assert_eq!(bar_rows([100.0, 50.0, 60.0], 10.0, 125.0), vec![vec![0], vec![1, 2]]);
+        assert_eq!(bar_rows(w, 10.0, 90.0), vec![vec![0], vec![1], vec![2]]);
     }
 
     #[test]

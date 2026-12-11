@@ -24,7 +24,8 @@
 #          tools in its tools subfolder, so they do not shadow the system's
 #          ffmpeg or sox), that folder added to PATH in the shell's startup
 #          file, and the menu entry $HOME/.local/share/applications/hdsync.desktop
-#          with its icon
+#          with its icon; .hdsync project files are associated with it
+#          (MIME type in $HOME/.local/share/mime/packages/hdsync.xml)
 #   macOS: /Applications/hdsync.app, or $HOME/Applications/hdsync.app when
 #          /Applications is not writable, with its Contents/MacOS folder added
 #          to PATH in the shell's startup file; the tools go to
@@ -354,14 +355,44 @@ if [ "$PLATFORM" = linux ]; then
             printf '[Desktop Entry]\n'
             printf 'Type=Application\n'
             printf 'Name=hdsync\n'
-            printf 'Comment=Compare the pitch and speed of two audio tracks\n'
+            printf 'Comment=Sync a dub to the original audio track\n'
             printf 'Exec="%s" %%F\n' "$HDSYNC"
             printf 'Terminal=false\n'
             printf 'Categories=AudioVideo;Audio;\n'
+            printf 'MimeType=application/x-hdsync-project;\n'
             printf 'StartupWMClass=hdsync\n'
             [ -z "$ICON_LINE" ] || printf '%s\n' "$ICON_LINE"
         } >"$APPS_DIR/hdsync.desktop" || add_warn "could not write $APPS_DIR/hdsync.desktop"
         command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+    fi
+    spin_tick
+
+    # .hdsync project files: MIME type (shared-mime-info) and default application
+    MIME_ROOT="$HOME/.local/share/mime"
+    MIME_DIR="$MIME_ROOT/packages"
+    if mkdir -p "$MIME_DIR" 2>/dev/null; then
+        {
+            printf '<?xml version="1.0" encoding="UTF-8"?>\n'
+            printf '<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">\n'
+            printf '  <mime-type type="application/x-hdsync-project">\n'
+            printf '    <comment>hdsync project</comment>\n'
+            printf '    <sub-class-of type="text/plain"/>\n'
+            if [ -n "$ICON_LINE" ]; then
+                printf '    <icon name="hdsync"/>\n'
+                printf '    <generic-icon name="hdsync"/>\n'
+            fi
+            printf '    <glob pattern="*.hdsync"/>\n'
+            printf '  </mime-type>\n'
+            printf '</mime-info>\n'
+        } >"$MIME_DIR/hdsync.xml" || add_warn "could not write $MIME_DIR/hdsync.xml"
+        if command -v update-mime-database >/dev/null 2>&1; then
+            update-mime-database "$MIME_ROOT" >/dev/null 2>&1 || add_warn "update-mime-database failed; .hdsync files may not be recognized until it is run"
+        fi
+        if command -v xdg-mime >/dev/null 2>&1; then
+            xdg-mime default hdsync.desktop application/x-hdsync-project >/dev/null 2>&1 || add_warn "could not make hdsync the default for .hdsync files (xdg-mime failed)"
+        fi
+    else
+        add_warn "cannot create $MIME_DIR; .hdsync files are not associated with hdsync"
     fi
     spin_tick
 else
@@ -376,6 +407,11 @@ else
     rm -rf "${APPS:?}/hdsync.app"
     ditto "$TMP/x/hdsync.app" "$APPS/hdsync.app" || die "could not copy the app into $APPS"
     xattr -dr com.apple.quarantine "$APPS/hdsync.app" 2>/dev/null || true
+    # register the app (and its .hdsync document type) with Launch Services
+    LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+    if [ -x "$LSREGISTER" ]; then
+        "$LSREGISTER" -f "$APPS/hdsync.app" >/dev/null 2>&1 || add_warn "could not register hdsync.app with Launch Services; .hdsync files may not open with it until you open the app once"
+    fi
     HDSYNC="$APPS/hdsync.app/Contents/MacOS/hdsync"
     SUMMARY_LOC="$APPS/hdsync.app"
     spin_tick
@@ -469,7 +505,7 @@ spin_end
 
 flush_warnings
 if [ "$TOOLS_FAILED" = 1 ]; then
-    warn "some tools could not be downloaded; run ${E_BY}hdsync --get-tools${E_0} again later (or use Decoding > Tools setup in the app)"
+    warn "some tools could not be downloaded; run ${E_BY}hdsync --get-tools${E_0} again later (or use Tools > Tools setup in the app)"
     # same stream as warn (stderr), so the grey follows the stderr colour setting
     if [ -n "$E_0" ]; then E_D="$ESC[38;5;240m"; else E_D=''; fi
     while IFS= read -r l || [ -n "$l" ]; do

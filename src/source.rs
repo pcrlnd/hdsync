@@ -1,15 +1,14 @@
-//! Audio sample sources: the whole file decoded upfront (16/32/48 kHz mono, cached in
-//! the temp folder) or small pieces decoded on demand with ffmpeg.
+//! Audio sample source: the whole file decoded upfront (mono, at the file's own sample
+//! rate, cached as a mono 16-bit WAV in the temp folder).
 
+use crate::export::{self, FillDownmix};
 use crate::ffmpeg::{self, AudioStream, Tools};
-use crate::loudness::LoudnessMeter;
 use eframe::egui;
-use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
@@ -19,6 +18,10 @@ pub trait SampleSource: Send + Sync {
     fn rate(&self) -> u32;
     /// Length in samples, exact once known, otherwise an estimate.
     fn len(&self) -> Option<i64>;
+    /// Samples decoded so far: `read` is complete for every range that ends at or before this.
+    fn available(&self) -> i64 {
+        self.len().unwrap_or(0)
+    }
     /// Copies samples `start..start + out.len()` into `out`. Samples outside the
     /// file are zero. Returns `false` if part of the range is not decoded yet;
     /// the missing part has then been requested. With `wait` it blocks instead.
@@ -27,16 +30,6 @@ pub trait SampleSource: Send + Sync {
     fn version(&self) -> u64;
     /// Forgets requests that have not started yet (a new view replaces them).
     fn cancel_queued(&self) {}
-    /// Short description for the status line.
-    fn kind(&self) -> String;
-    /// Peak as a fraction of full scale, once known (upfront decoding only).
-    fn peak(&self) -> Option<f32> {
-        None
-    }
-    /// Integrated loudness in LUFS, once measured (upfront decoding only).
-    fn lufs(&self) -> Option<f32> {
-        None
-    }
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -71,7 +64,7 @@ impl Progress {
 }
 
 // ---------------------------------------------------------------------------
-// Upfront: mono at 16/32/48 kHz, readable while it is still decoding.
+// Upfront: mono at the file's sample rate, readable while it is still decoding.
 
 pub struct PcmSource {
     id: u64,
@@ -80,63 +73,30 @@ pub struct PcmSource {
     pub progress: Arc<Progress>,
     version: AtomicU64,
     signal: (Mutex<()>, Condvar),
-    /// Largest absolute sample seen so far, 0..=32768.
-    peak: AtomicU32,
-    peak_known: AtomicBool,
-    /// Measures the loudness while samples arrive; `None` when it is already known from the cache.
-    meter: Mutex<Option<LoudnessMeter>>,
-    lufs: Mutex<Option<f32>>,
-}
-
-/// Largest absolute value of `samples` (-32768 counts as 32768).
-fn chunk_peak(samples: &[i16]) -> u32 {
-    samples.iter().map(|s| s.unsigned_abs() as u32).max().unwrap_or(0)
-}
-
-/// Parses the content of a `.peak` file: `peak=N` (0..=32768) and `lufs=X` lines. Unknown keys are ignored.
-fn parse_peak_file(text: &str) -> (Option<u32>, Option<f32>) {
-    let valid_peak = |t: &str| t.trim().parse::<u32>().ok().filter(|p| *p <= 32768);
-    let (mut peak, mut lufs) = (None, None);
-    for line in text.lines() {
-        match line.split_once('=') {
-            Some(("peak", v)) => peak = valid_peak(v),
-            Some(("lufs", v)) => lufs = v.trim().parse::<f32>().ok().filter(|l| l.is_finite()),
-            _ => {}
-        }
-    }
-    (peak, lufs)
-}
-
-fn format_peak_file(peak: u32, lufs: Option<f32>) -> String {
-    let mut text = format!("peak={peak}\n");
-    if let Some(l) = lufs {
-        text.push_str(&format!("lufs={l:.2}\n"));
-    }
-    text
-}
-
-fn peak_file(cache: &Path) -> PathBuf {
-    cache.with_extension("peak")
 }
 
 impl PcmSource {
-    fn write_peak(&self, cache: &Path) {
-        let text = format_peak_file(self.peak.load(Ordering::Relaxed), *self.lufs.lock().unwrap());
-        let _ = std::fs::write(peak_file(cache), text);
-    }
-
-    /// Stores the measured loudness; call once all samples have been pushed.
-    fn finish_loudness(&self) {
-        if let Some(meter) = self.meter.lock().unwrap().take() {
-            *self.lufs.lock().unwrap() = meter.integrated();
-        }
+    /// An empty source that decodes nothing (a track waiting for a choice): no samples, reads give silence at once.
+    pub fn placeholder(stream: &AudioStream) -> Arc<PcmSource> {
+        let rate = if stream.sample_rate == 0 { 48_000 } else { stream.sample_rate };
+        Arc::new(PcmSource {
+            id: next_id(),
+            rate,
+            data: RwLock::new(Vec::new()),
+            progress: Arc::new(Progress {
+                done: AtomicU64::new(0),
+                total: Some(0),
+                finished: AtomicBool::new(true),
+                cancel: AtomicBool::new(false),
+                error: Mutex::new(None),
+                from_cache: false,
+            }),
+            version: AtomicU64::new(0),
+            signal: (Mutex::new(()), Condvar::new()),
+        })
     }
 
     fn push(&self, samples: &[i16]) {
-        self.peak.fetch_max(chunk_peak(samples), Ordering::Relaxed);
-        if let Some(m) = self.meter.lock().unwrap().as_mut() {
-            m.push(samples);
-        }
         self.data.write().unwrap().extend_from_slice(samples);
         self.progress.done.fetch_add(samples.len() as u64, Ordering::Relaxed);
         self.version.fetch_add(1, Ordering::Release);
@@ -180,6 +140,9 @@ impl SampleSource for PcmSource {
             self.progress.total.map(|t| t as i64)
         }
     }
+    fn available(&self) -> i64 {
+        self.data.read().unwrap().len() as i64
+    }
     fn read(&self, start: i64, out: &mut [f32], wait: bool) -> bool {
         loop {
             if self.fill(start, out) || !wait {
@@ -191,15 +154,6 @@ impl SampleSource for PcmSource {
     }
     fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
-    }
-    fn kind(&self) -> String {
-        format!("{} kHz mono", self.rate / 1000)
-    }
-    fn peak(&self) -> Option<f32> {
-        self.peak_known.load(Ordering::Acquire).then(|| self.peak.load(Ordering::Relaxed) as f32 / 32768.0)
-    }
-    fn lufs(&self) -> Option<f32> {
-        if self.peak_known.load(Ordering::Acquire) { *self.lufs.lock().unwrap() } else { None }
     }
 }
 
@@ -238,57 +192,109 @@ fn file_stem(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn cache_file(path: &Path, stream: &AudioStream, rate: u32) -> PathBuf {
+/// What the original is decoded to before the mono mixdown, so that it has the second track's channels
+/// (the same conversion the export uses for the gaps filled from the original).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MatchTo {
+    pub channels: u32,
+    /// The second track's channel layout, empty if unknown.
+    pub layout: String,
+    pub downmix: FillDownmix,
+}
+
+impl MatchTo {
+    /// For labels: `\u{2192} stereo (ffmpeg downmix)`, `\u{2192} 5.1 (ffmpeg upmix)`.
+    pub fn describe(&self, from: &AudioStream) -> String {
+        let how = match self.downmix {
+            FillDownmix::Ffmpeg => "ffmpeg",
+            FillDownmix::Dolby => "Dolby",
+        };
+        let kind = if self.channels > from.channels { "upmix" } else { "downmix" };
+        format!("\u{2192} {} ({how} {kind})", crate::ffmpeg::layout_label(&self.layout, self.channels))
+    }
+}
+
+fn cache_file(path: &Path, stream: &AudioStream, rate: u32, matched: Option<&MatchTo>) -> PathBuf {
     let mut h = file_hasher(path, stream);
-    (rate, "s16le-mono-v1").hash(&mut h);
-    cache_dir().join(format!("{}-{:016x}.s16", file_stem(path), h.finish()))
-}
-
-/// Per-file settings file in the cache folder; the same for every decode mode and rate.
-pub fn settings_file(path: &Path, stream: &AudioStream) -> PathBuf {
-    cache_dir().join(format!("{}-{:016x}.settings", file_stem(path), file_hasher(path, stream).finish()))
-}
-
-/// Settings remembered per audio file.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FileSettings {
-    /// Playback volume in dB (-24..=12).
-    pub play_volume_db: f32,
-}
-
-impl Default for FileSettings {
-    fn default() -> Self {
-        Self { play_volume_db: 0.0 }
+    match matched {
+        None => (rate, "s16le-mono-v1").hash(&mut h),
+        Some(m) => (rate, "matched-v1", m).hash(&mut h),
     }
+    cache_dir().join(format!("{}-{:016x}.wav", file_stem(path), h.finish()))
 }
 
-/// Parses `key=value` lines. Unknown keys and invalid values are ignored.
-fn parse_settings(text: &str) -> FileSettings {
-    let mut s = FileSettings::default();
-    for line in text.lines() {
-        if let Some(("play_volume_db", v)) = line.split_once('=') {
-            if let Some(db) = v.trim().parse::<f32>().ok().filter(|d| d.is_finite()) {
-                s.play_volume_db = db.clamp(-24.0, 12.0);
+/// Largest data chunk a canonical 44-byte-header WAV can hold.
+const WAV_MAX_DATA: u64 = u32::MAX as u64 - 36;
+
+/// Canonical 44-byte header of a mono 16-bit PCM WAV with `data_len` bytes of samples.
+fn wav_header(rate: u32, data_len: u32) -> [u8; 44] {
+    let mut h = [0u8; 44];
+    h[0..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
+    h[8..16].copy_from_slice(b"WAVEfmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes());
+    h[20..22].copy_from_slice(&1u16.to_le_bytes());
+    h[22..24].copy_from_slice(&1u16.to_le_bytes());
+    h[24..28].copy_from_slice(&rate.to_le_bytes());
+    h[28..32].copy_from_slice(&(rate * 2).to_le_bytes());
+    h[32..34].copy_from_slice(&2u16.to_le_bytes());
+    h[34..36].copy_from_slice(&16u16.to_le_bytes());
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&data_len.to_le_bytes());
+    h
+}
+
+/// Validates a WAV (RIFF/WAVE, PCM 16-bit mono at `rate`) and returns the byte offset and byte length of its
+/// data chunk. `file_len` is the whole file's length; a data chunk that runs past it is rejected.
+fn parse_wav<R: Read + Seek>(r: &mut R, rate: u32, file_len: u64) -> Option<(u64, u64)> {
+    let mut h = [0u8; 12];
+    r.read_exact(&mut h).ok()?;
+    if &h[0..4] != b"RIFF" || &h[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12u64;
+    let mut fmt_ok = false;
+    loop {
+        let mut c = [0u8; 8];
+        r.read_exact(&mut c).ok()?;
+        let size = u32::from_le_bytes([c[4], c[5], c[6], c[7]]) as u64;
+        let body = pos + 8;
+        match &c[0..4] {
+            b"fmt " => {
+                if size < 16 {
+                    return None;
+                }
+                let mut f = [0u8; 16];
+                r.read_exact(&mut f).ok()?;
+                let u16_at = |i: usize| u16::from_le_bytes([f[i], f[i + 1]]);
+                let u32_at = |i: usize| u32::from_le_bytes([f[i], f[i + 1], f[i + 2], f[i + 3]]);
+                fmt_ok = u16_at(0) == 1 && u16_at(2) == 1 && u32_at(4) == rate && u16_at(14) == 16;
+                if !fmt_ok {
+                    return None;
+                }
             }
+            b"data" => {
+                if !fmt_ok || body + size > file_len {
+                    return None;
+                }
+                return Some((body, size));
+            }
+            _ => {}
         }
+        pos = body + size + (size & 1);
+        if pos >= file_len {
+            return None;
+        }
+        r.seek(SeekFrom::Start(pos)).ok()?;
     }
-    s
 }
 
-fn format_settings(s: &FileSettings) -> String {
-    format!("play_volume_db={}\n", s.play_volume_db)
-}
-
-impl FileSettings {
-    pub fn load(path: &Path) -> Self {
-        parse_settings(&std::fs::read_to_string(path).unwrap_or_default())
-    }
-
-    /// Errors are ignored (it is only a cache).
-    pub fn save(&self, path: &Path) {
-        let _ = std::fs::create_dir_all(cache_dir());
-        let _ = std::fs::write(path, format_settings(self));
-    }
+/// Byte offset and sample count of the usable cache file, or `None` (missing or invalid: decode again).
+fn cache_info(cache: &Path, rate: u32) -> Option<(u64, u64)> {
+    let mut f = std::fs::File::open(cache).ok()?;
+    let len = f.metadata().ok()?.len();
+    let (off, bytes) = parse_wav(&mut f, rate, len)?;
+    (bytes >= 2).then_some((off, bytes / 2))
 }
 
 fn le_to_i16(bytes: &[u8], out: &mut Vec<i16>) {
@@ -297,9 +303,18 @@ fn le_to_i16(bytes: &[u8], out: &mut Vec<i16>) {
 }
 
 /// Starts decoding (or loading the cached mixdown of) `path` in the background.
-pub fn start_upfront(tools: &Tools, path: &Path, stream: &AudioStream, rate: u32, ctx: &egui::Context) -> Arc<PcmSource> {
-    let cache = cache_file(path, stream, rate);
-    let cached_len = std::fs::metadata(&cache).ok().map(|m| m.len() / 2).filter(|n| *n > 0);
+/// With `matched`, the file is first brought to those channels like the export does (see `decode_upfront`).
+pub fn start_upfront(
+    tools: &Tools,
+    path: &Path,
+    stream: &AudioStream,
+    matched: Option<MatchTo>,
+    ctx: &egui::Context,
+) -> Arc<PcmSource> {
+    let rate = if stream.sample_rate == 0 { 48_000 } else { stream.sample_rate };
+    let cache = cache_file(path, stream, rate, matched.as_ref());
+    let cached = cache_info(&cache, rate);
+    let cached_len = cached.map(|(_, n)| n);
     let total = cached_len.or_else(|| stream.duration.map(|d| (d * rate as f64).round() as u64));
     let source = Arc::new(PcmSource {
         id: next_id(),
@@ -315,32 +330,19 @@ pub fn start_upfront(tools: &Tools, path: &Path, stream: &AudioStream, rate: u32
         }),
         version: AtomicU64::new(0),
         signal: (Mutex::new(()), Condvar::new()),
-        peak: AtomicU32::new(0),
-        peak_known: AtomicBool::new(false),
-        meter: Mutex::new(Some(LoudnessMeter::new(rate))),
-        lufs: Mutex::new(None),
     });
-    if cached_len.is_some() {
-        let text = std::fs::read_to_string(peak_file(&cache)).unwrap_or_default();
-        if let (Some(p), Some(l)) = parse_peak_file(&text) {
-            source.peak.store(p, Ordering::Relaxed);
-            *source.lufs.lock().unwrap() = Some(l);
-            *source.meter.lock().unwrap() = None;
-            source.peak_known.store(true, Ordering::Release);
-        }
-    }
     let src = source.clone();
     let ctx = ctx.clone();
     let tools = tools.clone();
     let path = path.to_path_buf();
-    let audio_index = stream.audio_index;
+    let stream = stream.clone();
     std::thread::Builder::new()
         .name("upfront-decode".into())
         .spawn(move || {
-            let result = if cached_len.is_some() {
-                load_cache(&src, &cache, &ctx)
+            let result = if let Some((offset, count)) = cached {
+                load_cache(&src, &cache, offset, count, &ctx)
             } else {
-                decode_upfront(&src, &tools, &path, audio_index, &cache, &ctx)
+                decode_upfront(&src, &tools, &path, &stream, matched.as_ref(), &cache, &ctx)
             };
             src.finish(result.err());
             ctx.request_repaint();
@@ -349,8 +351,10 @@ pub fn start_upfront(tools: &Tools, path: &Path, stream: &AudioStream, rate: u32
     source
 }
 
-fn load_cache(src: &PcmSource, cache: &Path, ctx: &egui::Context) -> Result<(), String> {
+fn load_cache(src: &PcmSource, cache: &Path, offset: u64, count: u64, ctx: &egui::Context) -> Result<(), String> {
     let mut file = std::fs::File::open(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let mut file = file.take(count * 2);
     let mut buf = vec![0u8; 1 << 20];
     let mut samples = Vec::new();
     loop {
@@ -359,11 +363,6 @@ fn load_cache(src: &PcmSource, cache: &Path, ctx: &egui::Context) -> Result<(), 
         }
         let n = file.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
-            if !src.peak_known.load(Ordering::Acquire) {
-                src.finish_loudness();
-                src.peak_known.store(true, Ordering::Release);
-                src.write_peak(cache);
-            }
             return Ok(());
         }
         le_to_i16(&buf[..n & !1], &mut samples);
@@ -372,34 +371,79 @@ fn load_cache(src: &PcmSource, cache: &Path, ctx: &egui::Context) -> Result<(), 
     }
 }
 
+/// Kills and reaps its processes when dropped (an early return, a cancel).
+struct Children(Vec<std::process::Child>);
+
+impl Drop for Children {
+    fn drop(&mut self) {
+        for c in &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn stderr_thread(stderr: Option<std::process::ChildStderr>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut e) = stderr {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    })
+}
+
+/// Decodes to the mono s16 cache. Without `matched` it is one ffmpeg with `-ac 1`. With it, the export's
+/// decoding of the original (to the second track's channels, f32) is piped into a second ffmpeg that folds
+/// that to mono, so the levels are what the export mixes in.
 fn decode_upfront(
     src: &PcmSource,
     tools: &Tools,
     path: &Path,
-    audio_index: usize,
+    stream: &AudioStream,
+    matched: Option<&MatchTo>,
     cache: &Path,
     ctx: &egui::Context,
 ) -> Result<(), String> {
-    let mut child = ffmpeg::command(&tools.ffmpeg)
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-drc_scale", "0", "-i"])
-        .arg(path)
-        .args(["-map", &format!("0:a:{audio_index}"), "-vn", "-sn", "-dn"])
-        .args(["-ac", "1", "-ar", &src.rate.to_string(), "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run ffmpeg: {e}"))?;
+    let mut kids = Children(Vec::new());
+    let mut err_readers = Vec::new();
+    let mut mono = ffmpeg::command(&tools.ffmpeg);
+    mono.args(["-hide_banner", "-nostdin"]);
+    match matched {
+        None => {
+            mono.args(["-v", "error", "-drc_scale", "0", "-i"]).arg(path);
+            mono.args(["-map", &format!("0:a:{}", stream.audio_index), "-vn", "-sn", "-dn"]);
+            mono.args(["-ar", &src.rate.to_string()]);
+        }
+        Some(m) => {
+            let mut first = export::original_decode_command(tools, path, stream, m.channels as usize, &m.layout, m.downmix, None);
+            first.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = first.spawn().map_err(|e| format!("cannot run ffmpeg: {e}"))?;
+            let pipe = child.stdout.take().unwrap();
+            err_readers.push(stderr_thread(child.stderr.take()));
+            kids.0.push(child);
+            mono.args(["-v", "error", "-f", "f32le", "-ar", &src.rate.to_string()]);
+            if m.layout.is_empty() {
+                mono.args(["-ac", &m.channels.to_string()]);
+            } else {
+                mono.args(["-ch_layout", &m.layout]);
+            }
+            mono.args(["-i", "-"]).stdin(Stdio::from(pipe));
+        }
+    }
+    mono.args(["-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = mono.spawn().map_err(|e| format!("cannot run ffmpeg: {e}"))?;
     let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let err_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
+    err_readers.push(stderr_thread(child.stderr.take()));
+    kids.0.push(child);
 
     let _ = std::fs::create_dir_all(cache_dir());
     let partial = cache.with_extension("partial");
-    let mut out_file = std::fs::File::create(&partial).ok().map(std::io::BufWriter::new);
+    let mut out_file = std::fs::File::create(&partial).ok().and_then(|mut f| {
+        f.write_all(&wav_header(src.rate, 0)).ok()?;
+        Some(std::io::BufWriter::new(f))
+    });
+    let mut data_bytes = 0u64;
 
     let mut buf = vec![0u8; 1 << 16];
     let mut carry: Option<u8> = None;
@@ -407,8 +451,7 @@ fn decode_upfront(
     let mut samples = Vec::new();
     loop {
         if src.progress.cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(kids);
             drop(out_file);
             let _ = std::fs::remove_file(&partial);
             return Err("cancelled".into());
@@ -426,304 +469,110 @@ fn decode_upfront(
             carry = bytes.pop();
         }
         if let Some(f) = out_file.as_mut() {
-            if f.write_all(&bytes).is_err() {
+            if data_bytes + bytes.len() as u64 > WAV_MAX_DATA {
+                crate::console::log("Mixdown too long for a WAV file; not cached");
                 out_file = None;
+            } else if f.write_all(&bytes).is_err() {
+                out_file = None;
+            } else {
+                data_bytes += bytes.len() as u64;
             }
         }
         le_to_i16(&bytes, &mut samples);
         src.push(&samples);
         ctx.request_repaint_after(Duration::from_millis(150));
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let errors = err_reader.join().unwrap_or_default();
+    // Every process must have succeeded (a failing first stage leaves the second with a short but "successful" run).
+    let mut success = true;
+    for c in &mut kids.0 {
+        success &= c.wait().map_err(|e| e.to_string())?.success();
+    }
+    let errors: Vec<String> = err_readers.into_iter().map(|h| h.join().unwrap_or_default()).collect();
     let decoded = src.progress.done.load(Ordering::Relaxed);
-    if !status.success() && decoded == 0 {
+    if !success && decoded == 0 {
         let _ = std::fs::remove_file(&partial);
-        let last = errors.lines().last().unwrap_or("ffmpeg failed").to_owned();
-        return Err(last);
+        let last = errors.iter().find_map(|e| e.lines().rev().find(|l| !l.trim().is_empty())).unwrap_or("ffmpeg failed");
+        return Err(last.to_owned());
     }
     match out_file.map(|f| f.into_inner()) {
-        Some(Ok(file)) if status.success() => {
+        Some(Ok(mut file)) if success => {
+            // Patch the RIFF and data sizes now that the decode is complete.
+            let patched = file.seek(SeekFrom::Start(0)).is_ok()
+                && file.write_all(&wav_header(src.rate, data_bytes as u32)).is_ok()
+                && file.flush().is_ok();
             drop(file);
-            if std::fs::rename(&partial, cache).is_ok() {
-                src.finish_loudness();
-                src.write_peak(cache);
+            if patched && std::fs::rename(&partial, cache).is_ok() {
+                let _ = std::fs::remove_file(cache.with_extension("s16"));
+            } else {
+                let _ = std::fs::remove_file(&partial);
             }
         }
         _ => {
             let _ = std::fs::remove_file(&partial);
         }
     }
-    src.finish_loudness();
-    src.peak_known.store(true, Ordering::Release);
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// On demand: chunks decoded by ffmpeg when a view needs them.
-
-const CHUNK: i64 = 1 << 15;
-const MAX_CHUNKS: usize = 2048;
-const WORKERS: usize = 4;
-
-struct OdState {
-    chunks: HashMap<i64, (Arc<[f32]>, u64)>,
-    queue: Vec<i64>,
-    queued: HashSet<i64>,
-    inflight: HashSet<i64>,
-    tick: u64,
-    shutdown: bool,
-    eof: Option<i64>,
-    error: Option<String>,
-}
-
-struct OdShared {
-    state: Mutex<OdState>,
-    cond: Condvar,
-    version: AtomicU64,
-    ffmpeg: PathBuf,
-    path: PathBuf,
-    audio_index: usize,
-    rate: u32,
-    ctx: egui::Context,
-}
-
-pub struct OnDemandSource {
-    id: u64,
-    shared: Arc<OdShared>,
-    estimate: Option<i64>,
-}
-
-impl OnDemandSource {
-    pub fn new(tools: &Tools, path: &Path, stream: &AudioStream, ctx: &egui::Context) -> Arc<Self> {
-        let shared = Arc::new(OdShared {
-            state: Mutex::new(OdState {
-                chunks: HashMap::new(),
-                queue: Vec::new(),
-                queued: HashSet::new(),
-                inflight: HashSet::new(),
-                tick: 0,
-                shutdown: false,
-                eof: None,
-                error: None,
-            }),
-            cond: Condvar::new(),
-            version: AtomicU64::new(0),
-            ffmpeg: tools.ffmpeg.clone(),
-            path: path.to_path_buf(),
-            audio_index: stream.audio_index,
-            rate: stream.sample_rate.max(1),
-            ctx: ctx.clone(),
-        });
-        for i in 0..WORKERS {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name(format!("ondemand-{i}"))
-                .spawn(move || worker(&shared))
-                .expect("spawn decoder thread");
-        }
-        let estimate = stream.duration.map(|d| (d * stream.sample_rate as f64).round() as i64);
-        Arc::new(Self { id: next_id(), shared, estimate })
-    }
-
-    pub fn error(&self) -> Option<String> {
-        self.shared.state.lock().unwrap().error.clone()
-    }
-
-    /// Copies what is available; returns the chunks that are missing.
-    fn copy(&self, st: &mut OdState, start: i64, out: &mut [f32]) -> Vec<i64> {
-        out.fill(0.0);
-        let end = start + out.len() as i64;
-        let from = start.max(0);
-        let to = st.eof.map_or(end, |e| end.min(e));
-        let mut missing = Vec::new();
-        if from >= to {
-            return missing;
-        }
-        st.tick += 1;
-        let tick = st.tick;
-        for k in from / CHUNK..=(to - 1) / CHUNK {
-            match st.chunks.get_mut(&k) {
-                Some((data, used)) => {
-                    *used = tick;
-                    let c0 = k * CHUNK;
-                    let a = from.max(c0);
-                    let b = to.min(c0 + CHUNK);
-                    for idx in a..b {
-                        out[(idx - start) as usize] = data[(idx - c0) as usize];
-                    }
-                }
-                None => missing.push(k),
-            }
-        }
-        missing
-    }
-
-    fn request(&self, st: &mut OdState, missing: &[i64]) {
-        let mut added = false;
-        for &k in missing {
-            if !st.queued.contains(&k) && !st.inflight.contains(&k) {
-                st.queue.push(k);
-                st.queued.insert(k);
-                added = true;
-            }
-        }
-        if added {
-            self.shared.cond.notify_all();
-        }
-    }
-}
-
-impl Drop for OnDemandSource {
-    fn drop(&mut self) {
-        self.shared.state.lock().unwrap().shutdown = true;
-        self.shared.cond.notify_all();
-    }
-}
-
-impl SampleSource for OnDemandSource {
-    fn id(&self) -> u64 {
-        self.id
-    }
-    fn rate(&self) -> u32 {
-        self.shared.rate
-    }
-    fn len(&self) -> Option<i64> {
-        self.shared.state.lock().unwrap().eof.or(self.estimate)
-    }
-    fn read(&self, start: i64, out: &mut [f32], wait: bool) -> bool {
-        let mut st = self.shared.state.lock().unwrap();
-        loop {
-            let missing = self.copy(&mut st, start, out);
-            if missing.is_empty() {
-                return true;
-            }
-            self.request(&mut st, &missing);
-            if !wait || st.shutdown {
-                return false;
-            }
-            st = self.shared.cond.wait_timeout(st, Duration::from_millis(250)).unwrap().0;
-        }
-    }
-    fn version(&self) -> u64 {
-        self.shared.version.load(Ordering::Acquire)
-    }
-    fn cancel_queued(&self) {
-        let mut st = self.shared.state.lock().unwrap();
-        st.queue.clear();
-        st.queued.clear();
-    }
-    fn kind(&self) -> String {
-        format!("{} Hz on demand", self.shared.rate)
-    }
-}
-
-fn worker(shared: &OdShared) {
-    loop {
-        let k = {
-            let mut st = shared.state.lock().unwrap();
-            loop {
-                if st.shutdown {
-                    return;
-                }
-                if let Some(k) = st.queue.pop() {
-                    st.queued.remove(&k);
-                    st.inflight.insert(k);
-                    break k;
-                }
-                st = shared.cond.wait(st).unwrap();
-            }
-        };
-        let (data, got, err) = decode_chunk(shared, k);
-        let mut st = shared.state.lock().unwrap();
-        st.inflight.remove(&k);
-        if let Some(e) = err {
-            st.error = Some(e);
-        }
-        if got < CHUNK as usize {
-            let end = k * CHUNK + got as i64;
-            st.eof = Some(st.eof.map_or(end, |e: i64| e.min(end)));
-        }
-        st.tick += 1;
-        let tick = st.tick;
-        st.chunks.insert(k, (data.into(), tick));
-        if st.chunks.len() > MAX_CHUNKS {
-            let mut by_age: Vec<(u64, i64)> = st.chunks.iter().map(|(k, (_, t))| (*t, *k)).collect();
-            by_age.sort_unstable();
-            for (_, old) in by_age.into_iter().take(MAX_CHUNKS / 4) {
-                st.chunks.remove(&old);
-            }
-        }
-        drop(st);
-        shared.version.fetch_add(1, Ordering::Release);
-        shared.cond.notify_all();
-        shared.ctx.request_repaint();
-    }
-}
-
-fn decode_chunk(shared: &OdShared, k: i64) -> (Vec<f32>, usize, Option<String>) {
-    let rate = shared.rate as f64;
-    let start = (k * CHUNK) as f64 / rate;
-    let dur = (CHUNK + 4096) as f64 / rate;
-    let output = ffmpeg::command(&shared.ffmpeg)
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-drc_scale", "0", "-ss", &format!("{start:.6}"), "-i"])
-        .arg(&shared.path)
-        .args(["-map", &format!("0:a:{}", shared.audio_index), "-vn", "-sn", "-dn"])
-        .args(["-t", &format!("{dur:.6}"), "-ac", "1", "-ar", &shared.rate.to_string()])
-        .args(["-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-    let mut data = vec![0f32; CHUNK as usize];
-    match output {
-        Ok(out) => {
-            let got = (out.stdout.len() / 4).min(CHUNK as usize);
-            for (i, b) in out.stdout.chunks_exact(4).take(got).enumerate() {
-                data[i] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            }
-            let err = (!out.status.success()).then(|| {
-                String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("ffmpeg failed").to_owned()
-            });
-            (data, got, err)
-        }
-        Err(e) => (data, CHUNK as usize, Some(format!("cannot run ffmpeg: {e}"))),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn chunk_peak_uses_unsigned_abs() {
-        assert_eq!(chunk_peak(&[]), 0);
-        assert_eq!(chunk_peak(&[i16::MIN]), 32768);
-        assert_eq!(chunk_peak(&[-5, 3]), 5);
-        assert_eq!(chunk_peak(&[-5, 7, 3]), 7);
+    fn wav_bytes(rate: u32, samples: usize) -> Vec<u8> {
+        let mut v = wav_header(rate, (samples * 2) as u32).to_vec();
+        v.extend((0..samples * 2).map(|i| i as u8));
+        v
+    }
+
+    fn parse(v: &[u8], rate: u32) -> Option<(u64, u64)> {
+        parse_wav(&mut std::io::Cursor::new(v), rate, v.len() as u64)
     }
 
     #[test]
-    fn settings_text() {
-        assert_eq!(parse_settings("play_volume_db=-3\n").play_volume_db, -3.0);
-        assert_eq!(parse_settings("x=1\nplay_volume_db=99").play_volume_db, 12.0);
-        assert_eq!(parse_settings("play_volume_db=-99").play_volume_db, -24.0);
-        assert_eq!(parse_settings("play_volume_db=abc").play_volume_db, 0.0);
-        assert_eq!(parse_settings("play_volume_db=NaN").play_volume_db, 0.0);
-        assert_eq!(parse_settings("abc"), FileSettings::default());
-        assert_eq!(format_settings(&FileSettings { play_volume_db: -3.0 }), "play_volume_db=-3\n");
-        assert_eq!(parse_settings(&format_settings(&FileSettings { play_volume_db: 2.5 })).play_volume_db, 2.5);
+    fn wav_round_trip() {
+        let h = wav_header(44100, 10);
+        assert_eq!(&h[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(h[4..8].try_into().unwrap()), 46);
+        assert_eq!(u32::from_le_bytes(h[28..32].try_into().unwrap()), 88200);
+        assert_eq!(parse(&wav_bytes(44100, 5), 44100), Some((44, 10)));
+        assert_eq!(parse(&wav_header(44100, 0), 44100), Some((44, 0)));
     }
 
     #[test]
-    fn chunk_peak_file_text() {
-        assert_eq!(parse_peak_file("peak=28127\nlufs=-23.41\n"), (Some(28127), Some(-23.41)));
-        assert_eq!(parse_peak_file("peak=32768\n"), (Some(32768), None));
-        assert_eq!(parse_peak_file("lufs=-20.5\nother=1\npeak=5"), (Some(5), Some(-20.5)));
-        assert_eq!(parse_peak_file("peak=32769\n"), (None, None));
-        assert_eq!(parse_peak_file("lufs=abc"), (None, None));
-        assert_eq!(parse_peak_file("abc"), (None, None));
-        assert_eq!(format_peak_file(28127, Some(-23.4149)), "peak=28127\nlufs=-23.41\n");
-        assert_eq!(format_peak_file(7, None), "peak=7\n");
-        assert_eq!(peak_file(Path::new("/x/a-1.s16")), Path::new("/x/a-1.peak"));
+    fn wav_finds_data_after_other_chunks() {
+        let mut v = wav_header(48000, 4).to_vec();
+        let tail = v.split_off(36);
+        v.extend_from_slice(b"LIST\x03\0\0\0abc\0");
+        v.extend_from_slice(&tail);
+        v.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(parse(&v, 48000), Some((56, 4)));
+    }
+
+    #[test]
+    fn wav_rejects_wrong_format() {
+        let ok = wav_bytes(44100, 4);
+        assert!(parse(&ok, 48000).is_none());
+        let mut v = ok.clone();
+        v[22] = 2;
+        assert!(parse(&v, 44100).is_none());
+        let mut v = ok.clone();
+        v[34] = 8;
+        assert!(parse(&v, 44100).is_none());
+        let mut v = ok.clone();
+        v[20] = 3;
+        assert!(parse(&v, 44100).is_none());
+        let mut v = ok.clone();
+        v[0] = b'X';
+        assert!(parse(&v, 44100).is_none());
+        assert!(parse(&ok[..20], 44100).is_none());
+    }
+
+    #[test]
+    fn wav_rejects_truncated_data() {
+        let ok = wav_bytes(44100, 4);
+        assert!(parse(&ok[..ok.len() - 1], 44100).is_none());
+        let mut v = ok.clone();
+        v[40..44].copy_from_slice(&1000u32.to_le_bytes());
+        assert!(parse(&v, 44100).is_none());
     }
 }
