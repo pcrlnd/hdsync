@@ -1,3 +1,6 @@
+# hdsync 0.10.2 - 2026.12.10.:
+- note marks: anchored on A (the note of the chosen reference pitch, 440 or 432 Hz) instead of C: the A notes are always marked and named, and more notes are named wherever there is room (E, then the other white keys, then the sharps), so a crowded part of the axis no longer limits the rest; a small tick for every note when they are far enough apart
+
 # hdsync 0.10.1 - 2026.12.10.:
 - Linux/macOS install script: adds the program's folder to PATH in the shell's startup file (`~/.bashrc`, `~/.zshrc`, fish's `conf.d/hdsync.fish` or `~/.profile`, macOS: `~/.bash_profile` for bash), like deew's installer, instead of a symlink (Linux) or a launcher script (macOS) in `~/.local/bin`; the old symlink or launcher is removed; `--no-path` leaves PATH unchanged
 - Linux: downloaded tools (ffmpeg, ffprobe, sox) are saved in the `tools` folder next to hdsync (`~/.local/share/hdsync/tools`), so they are not on the PATH; the install script moves tools from the old place there; the Tools setup mode is now called "Download to the tools folder"

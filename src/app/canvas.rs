@@ -638,24 +638,17 @@ impl PitchApp {
             .collect();
         let label_h = painter.layout_no_wrap("C4".to_owned(), small.clone(), Color32::WHITE).size().y;
         let need = label_h + 2.0;
-        let levels: [&dyn Fn(i32) -> bool; 4] = [
-            &|_| true,
-            &|n| !NAMES[n.rem_euclid(12) as usize].contains('#'),
-            &|n| n.rem_euclid(12) == 0,
-            &|n| n.rem_euclid(12) == 0 && (n / 12) % 2 == 1,
-        ];
-        let fits = |pred: &dyn Fn(i32) -> bool| {
-            let mut ys: Vec<f32> = notes.iter().filter(|(n, _)| pred(*n)).map(|(_, y)| *y).collect();
-            ys.sort_by(|p, q| p.total_cmp(q));
-            ys.windows(2).all(|w| w[1] - w[0] >= need)
-        };
-        let level = levels.iter().find(|p| fits(**p)).unwrap_or(&levels[3]);
-        for (n, y) in notes.iter().filter(|(n, _)| level(*n)) {
-            let is_c = n.rem_euclid(12) == 0;
-            let len = if is_c { 8.0 } else { 5.0 };
-            painter.line_segment([Pos2::new(area.right() - len, *y), Pos2::new(area.right(), *y)], Stroke::new(1.0, tint(150)));
-            let name = format!("{}{}", NAMES[n.rem_euclid(12) as usize], n / 12 - 1);
-            painter.text(Pos2::new(sb_rect.right() + 4.0, *y), Align2::LEFT_CENTER, name, small.clone(), if is_c { text_color } else { weak });
+        let plan = plan_note_marks(&notes, need);
+        for ((n, y), (tick, label)) in notes.iter().zip(plan) {
+            let is_a = n.rem_euclid(12) == 9;
+            if tick {
+                let len = if is_a { 8.0 } else { 5.0 };
+                painter.line_segment([Pos2::new(area.right() - len, *y), Pos2::new(area.right(), *y)], Stroke::new(1.0, tint(150)));
+            }
+            if label {
+                let name = format!("{}{}", NAMES[n.rem_euclid(12) as usize], n / 12 - 1);
+                painter.text(Pos2::new(sb_rect.right() + 4.0, *y), Align2::LEFT_CENTER, name, small.clone(), if is_a { text_color } else { weak });
+            }
         }
     }
 
@@ -1145,5 +1138,115 @@ impl PitchApp {
             self.controls_widths = widths;
             ctx.request_repaint();
         }
+    }
+}
+
+/// Decides which notes get a tick and which a label. Input: (midi number, y) per visible note and the
+/// vertical space one label needs. Output: (tick, label) per input note, in the same order.
+/// A is always ticked; other notes are ticked when at least 3 px from the previous tick. Labels are
+/// placed greedily by priority (A, E, other white keys, sharps), each only if it keeps `need` from
+/// all labels placed so far.
+fn plan_note_marks(notes: &[(i32, f32)], need: f32) -> Vec<(bool, bool)> {
+    let is_a = |n: i32| n.rem_euclid(12) == 9;
+    let mut out = vec![(false, false); notes.len()];
+    // Ticks, walking in y order.
+    let mut order: Vec<usize> = (0..notes.len()).collect();
+    order.sort_by(|&i, &j| notes[i].1.total_cmp(&notes[j].1));
+    let mut last: Option<f32> = None;
+    for &i in &order {
+        let (n, y) = notes[i];
+        if is_a(n) || last.is_none_or(|l| (y - l).abs() >= 3.0) {
+            out[i].0 = true;
+            last = Some(y);
+        }
+    }
+    // Labels, by priority and then by distance from A4 (so A4 wins, then the A's around it).
+    let priority = |n: i32| match n.rem_euclid(12) {
+        9 => 1,
+        4 => 2,
+        0 | 2 | 5 | 7 | 11 => 3,
+        _ => 4,
+    };
+    let mut by_prio: Vec<usize> = (0..notes.len()).collect();
+    by_prio.sort_by_key(|&i| (priority(notes[i].0), (notes[i].0 - 69).abs(), notes[i].0));
+    let mut placed: Vec<f32> = Vec::new();
+    let mut labelled_a: Vec<i32> = Vec::new();
+    let visible_a = |m: i32| notes.iter().any(|(n, _)| *n == m);
+    for i in by_prio {
+        let (n, y) = notes[i];
+        if !is_a(n) {
+            // Only in octaves whose bounding A's are labelled (or not visible).
+            let below = n - (n - 9).rem_euclid(12);
+            let ok = |m: i32| !visible_a(m) || labelled_a.contains(&m);
+            if !(ok(below) && ok(below + 12)) {
+                continue;
+            }
+        }
+        if placed.iter().all(|p| (p - y).abs() >= need) {
+            placed.push(y);
+            out[i].1 = true;
+            if is_a(n) {
+                labelled_a.push(n);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_note_marks;
+
+    fn notes(px: f32) -> Vec<(i32, f32)> {
+        (21..=108).map(|n| (n, 1000.0 - (n - 21) as f32 * px)).collect()
+    }
+    fn label_ys(notes: &[(i32, f32)], plan: &[(bool, bool)]) -> Vec<f32> {
+        let mut v: Vec<f32> = notes.iter().zip(plan).filter(|(_, p)| p.1).map(|(n, _)| n.1).collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        v
+    }
+
+    #[test]
+    fn crowded_labels_only_some_a() {
+        let ns = notes(1.0);
+        let plan = plan_note_marks(&ns, 14.0);
+        let ys = label_ys(&ns, &plan);
+        assert!(ys.windows(2).all(|w| w[1] - w[0] >= 14.0));
+        let labelled: Vec<i32> = ns.iter().zip(&plan).filter(|(_, p)| p.1).map(|(n, _)| n.0).collect();
+        assert!(labelled.contains(&69));
+        assert!(labelled.iter().all(|n| n.rem_euclid(12) == 9));
+        assert!(labelled.len() < 8);
+    }
+
+    #[test]
+    fn linear_like_layout() {
+        let ns: Vec<(i32, f32)> = (21..=108)
+            .map(|n| (n, if n <= 69 { 5000.0 - (69 - n) as f32 } else { 5000.0 - (n - 69) as f32 * 40.0 }))
+            .collect();
+        let plan = plan_note_marks(&ns, 14.0);
+        let ys = label_ys(&ns, &plan);
+        assert!(ys.windows(2).all(|w| w[1] - w[0] >= 14.0));
+        let labelled: Vec<i32> = ns.iter().zip(&plan).filter(|(_, p)| p.1).map(|(n, _)| n.0).collect();
+        assert!(labelled.contains(&69));
+        assert!(labelled.iter().any(|n| *n > 81 && n.rem_euclid(12) != 9));
+        assert!(labelled.iter().all(|n| *n >= 69 || n.rem_euclid(12) == 9));
+    }
+
+    #[test]
+    fn roomy_labels_everything() {
+        let ns = notes(40.0);
+        let plan = plan_note_marks(&ns, 14.0);
+        assert!(plan.iter().all(|p| p.0 && p.1));
+    }
+
+    #[test]
+    fn medium_labels_a_and_others() {
+        let ns = notes(8.0);
+        let plan = plan_note_marks(&ns, 14.0);
+        let ys = label_ys(&ns, &plan);
+        assert!(ys.windows(2).all(|w| w[1] - w[0] >= 14.0));
+        let labelled: Vec<i32> = ns.iter().zip(&plan).filter(|(_, p)| p.1).map(|(n, _)| n.0).collect();
+        assert!(labelled.iter().filter(|n| n.rem_euclid(12) == 9).count() == 8);
+        assert!(labelled.iter().any(|n| n.rem_euclid(12) != 9));
     }
 }
