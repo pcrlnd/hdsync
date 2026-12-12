@@ -2,7 +2,7 @@
 //! downloaded to the tools folder), with the installed and latest versions and the downloads (in
 //! background threads).
 
-use super::windows::{title, title_frame};
+use super::windows::{title_frame, window_new};
 use super::PitchApp;
 use crate::ffmpeg;
 use crate::icons;
@@ -34,6 +34,14 @@ pub(super) struct ToolsWindow {
     running: Vec<RunningJob>,
 }
 
+impl ToolsWindow {
+    /// Debug screenshots: whether the version check is done.
+    #[cfg(debug_assertions)]
+    pub(super) fn check_finished(&self) -> bool {
+        matches!(self.check, CheckState::Ready(_))
+    }
+}
+
 fn spawn_check(ctx: &egui::Context) -> Option<CheckState> {
     let dir = tools::tools_dir()?;
     let (tx, rx) = crossbeam_channel::bounded(1);
@@ -54,14 +62,6 @@ fn status_cell(info: &ToolInfo) -> (&'static str, Option<Color32>) {
         Action::Newer => ("newer than the release", None),
         Action::Unavailable => ("no build for this system", None),
         Action::Failed => ("could not check", Some(icons::RED)),
-    }
-}
-
-fn button_label(action: Action) -> &'static str {
-    match action {
-        Action::Install | Action::Download => "Download",
-        Action::Update => "Update",
-        _ => "Download again",
     }
 }
 
@@ -172,11 +172,11 @@ impl PitchApp {
         self.cfg.tools_mode = mode;
         self.tools = ffmpeg::locate(mode, &self.cfg.ffmpeg_path, &self.cfg.sox_path);
         match self.tools.as_ref().and_then(|t| t.ffmpeg.parent()).map(|d| d.display().to_string()) {
-            Some(d) => self.info(format!("Using ffmpeg from {d}")),
-            None => match mode {
-                ToolsMode::Downloaded => self.error("ffmpeg and ffprobe are not downloaded yet: use Download below"),
-                ToolsMode::Manual if self.cfg.ffmpeg_path.trim().is_empty() => self.error("ffmpeg and ffprobe were not found: choose their folder below"),
-                _ => self.error("ffmpeg and ffprobe were not found"),
+            Some(d) if !self.tools_missing() => self.info(format!("Using ffmpeg from {d}")),
+            _ => match mode {
+                ToolsMode::Downloaded => self.error("The tools are not downloaded yet: use Download below"),
+                ToolsMode::Manual if self.cfg.ffmpeg_path.trim().is_empty() => self.error("Tools were not found: choose the folder of ffmpeg and ffprobe below"),
+                _ => self.error("Tools were not found"),
             },
         }
         self.save_config(ctx, true);
@@ -209,7 +209,7 @@ impl PitchApp {
         let Some(win) = &self.tools_window else { return };
         let mut open = true;
         let mut start: Vec<usize> = Vec::new();
-        let mut cancel: Option<usize> = None;
+        let mut cancel_all = false;
         let mut picked_mode: Option<ToolsMode> = None;
         let mut choose_folder = false;
         let mut choose_sox = false;
@@ -219,7 +219,7 @@ impl PitchApp {
         let sox_path = self.cfg.sox_path.trim().to_owned();
         let tools_dir = tools::tools_dir().map_or("-".to_owned(), |d| d.display().to_string());
         let in_use = self.tools.clone();
-        egui::Window::new(title(ctx, icons::prefixed(icons::FILE_INPUT, "Tools setup")))
+        window_new(ctx, icons::prefixed(icons::FILE_INPUT, "Tools setup"), true)
             .collapsible(false)
             .title_frame(title_frame(ctx))
             .resizable(false)
@@ -286,9 +286,8 @@ impl PitchApp {
                             });
                         }
                         CheckState::Ready(check) => {
-                            let running_job = |job: usize| win.running.iter().any(|r| r.job == job);
-                            egui::Grid::new("tools_grid").num_columns(5).spacing([16.0, 8.0]).striped(true).show(ui, |ui| {
-                                for h in ["Tool", "Installed", "Latest", "Status", ""] {
+                            egui::Grid::new("tools_grid").num_columns(4).spacing([16.0, 8.0]).striped(true).show(ui, |ui| {
+                                for h in ["Tool", "Installed", "Latest", "Status"] {
                                     ui.label(RichText::new(h).strong());
                                 }
                                 ui.end_row();
@@ -320,13 +319,6 @@ impl PitchApp {
                                         };
                                         ui.add(egui::Label::new(text).extend());
                                     }
-                                    if running_job(info.job) {
-                                        if ui.button("Cancel").clicked() {
-                                            cancel = Some(info.job);
-                                        }
-                                    } else if ui.add_enabled(check.job_available(info.job), egui::Button::new(button_label(info.action))).clicked() {
-                                        start.push(info.job);
-                                    }
                                     ui.end_row();
                                 }
                             });
@@ -341,11 +333,20 @@ impl PitchApp {
                                 }
                             });
                             ui.add_space(8.0);
-                            ui.label(RichText::new("ffmpeg and ffprobe are downloaded together (except on macOS).").small().weak());
-                            ui.add_space(8.0);
-                            let todo: Vec<usize> = (0..check.jobs.len()).filter(|&j| check.job_todo(j) && check.job_available(j) && !running_job(j)).collect();
-                            if ui.add_enabled(!todo.is_empty(), egui::Button::new("Download all that are missing or out of date")).clicked() {
-                                start.extend(todo);
+                            let running_job = |job: usize| win.running.iter().any(|r| r.job == job);
+                            let todo = (0..check.jobs.len()).any(|j| check.job_todo(j) && check.job_available(j));
+                            let any_available = (0..check.jobs.len()).any(|j| check.job_available(j));
+                            let missing = check.tools.iter().any(|t| t.action == Action::Install);
+                            if !win.running.is_empty() {
+                                if ui.button("Cancel").clicked() {
+                                    cancel_all = true;
+                                }
+                            } else if todo {
+                                if ui.button(if missing { "Download" } else { "Update" }).clicked() {
+                                    start.extend((0..check.jobs.len()).filter(|&j| check.job_todo(j) && check.job_available(j) && !running_job(j)));
+                                }
+                            } else if ui.add_enabled(any_available, egui::Button::new("Download again")).clicked() {
+                                start.extend((0..check.jobs.len()).filter(|&j| check.job_available(j) && !running_job(j)));
                             }
                         }
                     }
@@ -358,7 +359,7 @@ impl PitchApp {
                     let rows = [
                         ("ffmpeg", in_use.as_ref().map(|t| t.ffmpeg.display().to_string()), "not found"),
                         ("ffprobe", in_use.as_ref().map(|t| t.ffprobe.display().to_string()), "not found"),
-                        ("sox", in_use.as_ref().and_then(|t| t.sox.as_ref()).map(|p| p.display().to_string()), "not found (only the export's stretching needs it)"),
+                        ("sox", in_use.as_ref().and_then(|t| t.sox.as_ref()).map(|p| p.display().to_string()), "not found"),
                     ];
                     for (name, path, missing) in rows {
                         ui.label(name);
@@ -395,8 +396,8 @@ impl PitchApp {
         for job in start {
             self.start_tool_job(job);
         }
-        if let (Some(job), Some(win)) = (cancel, &self.tools_window) {
-            for r in win.running.iter().filter(|r| r.job == job) {
+        if let (true, Some(win)) = (cancel_all, &self.tools_window) {
+            for r in win.running.iter() {
                 r.cancel.store(true, Ordering::Relaxed);
             }
         }

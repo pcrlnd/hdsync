@@ -15,6 +15,7 @@ mod icons;
 #[cfg(target_os = "macos")]
 mod macos_open;
 mod markup;
+mod match_fx;
 mod playback;
 mod project;
 mod render;
@@ -34,6 +35,7 @@ fn main() -> eframe::Result {
     macos_open::install();
     source::migrate_legacy_cache();
     let args = cli::parse();
+    tools::migrate_legacy_tools();
     if args.get_tools {
         std::process::exit(tools::run_cli(args.force));
     }

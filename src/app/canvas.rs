@@ -194,9 +194,30 @@ const GB: f32 = 18.0;
 const GB_GAP: f32 = 2.0;
 const GB_TOP: f32 = 16.0;
 
-/// How many gutter button slots fit under the label in a pane `h` px high (a slot needs 4 px of room below).
+/// Extra gap between the flip button (slot 1) and the first preset / the "kHz" button (slot 2).
+const GB_SEP: f32 = 6.0;
+
+/// Top of gutter button slot `k` in a pane starting at `pane_top`.
+fn slot_top(pane_top: f32, k: usize) -> f32 {
+    pane_top + GB_TOP + k as f32 * (GB + GB_GAP) + if k >= 2 { GB_SEP } else { 0.0 }
+}
+
+/// How many gutter button slots (at most 6) fit under the label in a pane `h` px high (a slot needs 4 px of room below).
 fn gutter_slots(h: f32) -> usize {
-    if h < GB_TOP + GB + 4.0 { 0 } else { ((h - (GB_TOP + GB + 4.0)) / (GB + GB_GAP)).floor() as usize + 1 }
+    (1..=6).rev().find(|&n| h >= slot_top(0.0, n - 1) + GB + 4.0).unwrap_or(0)
+}
+
+/// Tick label candidates for the widest possible one (Hz labels at all presets and zooms, dB and wave labels).
+const WIDEST_TICKS: [&str; 6] = ["23.995k", "888", "-2.5", "-48", "-6", "20k"];
+
+/// Widths of the left gutter, measured in the fonts in use, independent of zoom, panes and values:
+/// (preset button width, gutter width). The gutter holds 4 px, the button, 6 px clearance, the widest tick
+/// label and 6 px of padding.
+fn gutter_metrics(painter: &egui::Painter) -> (f32, f32) {
+    let width = |t: &str| painter.layout_no_wrap(t.to_owned(), FontId::proportional(11.0), Color32::WHITE).size().x;
+    let btn = PRESETS.iter().map(|(l, _)| *l).chain(["kHz"]).map(width).fold(0.0, f32::max).ceil() + 10.0;
+    let tick = WIDEST_TICKS.iter().map(|t| width(t)).fold(0.0, f32::max);
+    (btn, (4.0 + btn + 6.0 + tick + 6.0).ceil())
 }
 
 /// The preset buttons of the spectrogram gutter: label and maximum frequency.
@@ -238,7 +259,7 @@ impl PitchApp {
         let visuals = ui.visuals().clone();
 
         let ppp = ctx.pixels_per_point();
-        let gutter = 50.0;
+        let (preset_w, gutter) = gutter_metrics(&painter);
         let ruler = 22.0;
         let min_pane = 80.0_f32;
         let min_rows = (min_pane * ppp).round() as usize;
@@ -473,7 +494,7 @@ impl PitchApp {
 
         // Frequency grid.
         if has_spec {
-            Self::paint_freq_axis(&painter, &view, area, full, spec_rect, Self::stack_bottom(spec_rect, spec_slots), &tint, &small, weak);
+            Self::paint_freq_axis(&painter, &view, area, full, spec_rect, Self::stack_bottom(spec_rect, spec_slots), 4.0 + preset_w, &tint, &small, weak);
         }
 
         // Note marks right of the frequency scrollbar.
@@ -510,8 +531,7 @@ impl PitchApp {
         // in the spectrogram the maximum frequency presets (none for the waveform).
         {
             let ico = |pane: Rect, slot: usize, w: f32| {
-                let top = pane.top() + GB_TOP + slot as f32 * (GB + GB_GAP);
-                Rect::from_min_size(Pos2::new(full.left() + 4.0, top), Vec2::new(w, GB))
+                Rect::from_min_size(Pos2::new(full.left() + 4.0, slot_top(pane.top(), slot)), Vec2::new(w, GB))
             };
             if has_spec {
                 let log = self.cfg.log_frequency;
@@ -528,15 +548,14 @@ impl PitchApp {
                 }
                 if spec_slots == 6 {
                     for (k, (label, x)) in PRESETS.into_iter().enumerate() {
-                        let w = (painter.layout_no_wrap(label.to_owned(), FontId::proportional(11.0), Color32::WHITE).size().x + 10.0).max(GB);
                         let active = self.cfg.max_frequency == x && self.cfg.freq_zoom == 0;
                         let tip = self.preset_tip(x);
-                        if Self::text_button(ui, &painter, &visuals, ico(spec_rect, 2 + k, w), &format!("preset_{x}"), label, active, &tip).clicked() {
+                        if Self::text_button(ui, &painter, &visuals, ico(spec_rect, 2 + k, preset_w), &format!("preset_{x}"), label, active, &tip).clicked() {
                             self.apply_preset(x);
                         }
                     }
                 } else if spec_slots == 3 {
-                    let rect = ico(spec_rect, 2, 34.0);
+                    let rect = ico(spec_rect, 2, preset_w);
                     let resp = Self::text_button(ui, &painter, &visuals, rect, "preset_menu", "kHz", false, "Show 0-4, 8, 16 or 24 kHz");
                     egui::Popup::menu(&resp).show(|ui| {
                         for (label, x) in PRESETS {
@@ -890,7 +909,7 @@ impl PitchApp {
         }
     }
 
-    fn paint_freq_axis(painter: &egui::Painter, view: &View, area: Rect, full: Rect, spec_rect: Rect, stack_bottom: f32, tint: &dyn Fn(u8) -> Color32, small: &FontId, weak: Color32) {
+    fn paint_freq_axis(painter: &egui::Painter, view: &View, area: Rect, full: Rect, spec_rect: Rect, stack_bottom: f32, btn_right: f32, tint: &dyn Fn(u8) -> Color32, small: &FontId, weak: Color32) {
         let spec_h = spec_rect.height() as f64;
         let (fa, fb) = (view.freq_at(0.0), view.freq_at(1.0));
         let (vis_lo, vis_hi) = (fa.min(fb), fa.max(fb));
@@ -917,7 +936,7 @@ impl PitchApp {
         for f in ticks {
             let y = spec_rect.top() + (view.freq_to_v(f) * spec_h) as f32;
             painter.line_segment([Pos2::new(area.left(), y), Pos2::new(area.right(), y)], Stroke::new(1.0, tint(22)));
-            Self::tick_label(painter, area, full, y, stack_bottom, format_freq(f), small, weak);
+            Self::tick_label(painter, area, full.left() + btn_right, y, stack_bottom, format_freq(f), small, weak);
         }
         painter.text(Pos2::new(full.left() + 4.0, spec_rect.top() + 2.0), Align2::LEFT_TOP, "Hz", small.clone(), weak);
     }
@@ -1027,7 +1046,7 @@ impl PitchApp {
     /// Bottom edge of the label + gutter button stack at the top of a pane with `n` button slots in use (the pane
     /// top when nothing is stacked).
     fn stack_bottom(pane: Rect, n: usize) -> f32 {
-        if n == 0 { pane.top() } else { pane.top() + GB_TOP + n as f32 * (GB + GB_GAP) - GB_GAP }
+        if n == 0 { pane.top() } else { slot_top(pane.top(), n - 1) + GB }
     }
 
     fn preset_tip(&self, x: u32) -> String {
@@ -1059,13 +1078,13 @@ impl PitchApp {
         resp
     }
 
-    /// Right-aligned scale tick label in the gutter; skipped when it would sit under the label/button stack
-    /// (which ends at `stack_bottom` and spans the gutter's left 36 px).
+    /// Right-aligned scale tick label in the gutter; skipped only when it would really overlap the label/button
+    /// stack (which ends at `stack_bottom` and reaches right to `btn_right`, an absolute x).
     #[allow(clippy::too_many_arguments)]
-    fn tick_label(painter: &egui::Painter, area: Rect, full: Rect, y: f32, stack_bottom: f32, text: String, small: &FontId, weak: Color32) {
+    fn tick_label(painter: &egui::Painter, area: Rect, btn_right: f32, y: f32, stack_bottom: f32, text: String, small: &FontId, weak: Color32) {
         let galley = painter.layout_no_wrap(text, small.clone(), weak);
         let left = area.left() - 6.0 - galley.size().x;
-        if left < full.left() + 36.0 && y - galley.size().y / 2.0 < stack_bottom + 1.0 {
+        if left < btn_right + 2.0 && y - galley.size().y / 2.0 < stack_bottom + 1.0 {
             return;
         }
         painter.galley(Pos2::new(area.left() - 6.0 - galley.size().x, y - galley.size().y / 2.0), galley, weak);
@@ -1104,7 +1123,7 @@ impl PitchApp {
         for y in [mid - 0.5 * half, mid + 0.5 * half] {
             painter.line_segment([Pos2::new(area.left(), y), Pos2::new(area.right(), y)], Stroke::new(1.0, tint(18)));
             if wave_rect.height() > 60.0 {
-                Self::tick_label(painter, area, full, y, stack_bottom, "-6".to_string(), small, weak);
+                Self::tick_label(painter, area, full.left() + 4.0 + GB, y, stack_bottom, "-6".to_string(), small, weak);
             }
         }
         painter.text(Pos2::new(full.left() + 4.0, wave_rect.top() + 2.0), Align2::LEFT_TOP, "wave", small.clone(), weak);
@@ -1141,7 +1160,7 @@ impl PitchApp {
                 painter.line_segment([Pos2::new(area.left(), y), Pos2::new(area.right(), y)], Stroke::new(1.0, tint(18)));
                 if env_rect.height() > 60.0 || always {
                     let label = if (db - db.round()).abs() < 0.05 { format!("{db:.0}") } else { format!("{db:.1}") };
-                    Self::tick_label(painter, area, full, y, stack_bottom, label, small, weak);
+                    Self::tick_label(painter, area, full.left() + 4.0 + GB, y, stack_bottom, label, small, weak);
                 }
             }
             painter.text(Pos2::new(full.left() + 4.0, env_rect.top() + 2.0), Align2::LEFT_TOP, "dB", small.clone(), weak);
@@ -1576,16 +1595,54 @@ impl PitchApp {
         let stay_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         let enabled = self.tracks[0].is_some();
         ui.add_enabled_ui(enabled, |ui| {
-            egui::containers::menu::MenuButton::new(rich(icons::SLIDERS, icons::GREEN, &state, ui))
+            let response = egui::containers::menu::MenuButton::new(rich(icons::SLIDERS, icons::GREEN, &state, ui))
                 .config(stay_open)
                 .ui(ui, |ui| {
                     ui.label(RichText::new("Original track (all fills)").strong());
+                    self.match_button(ui);
                     self.original_fx_ui(ui, true);
                 })
-                .0
+                .0;
+            #[cfg(debug_assertions)]
+            if self.debug.open_original && enabled {
+                // Kept open every frame: opened once, it closes again before the first screenshot.
+                egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&response));
+            }
+            response
                 .on_hover_text(tip)
                 .on_disabled_hover_text(format!("{tip}. Open the original track first"));
         });
+    }
+
+    /// The "Match to second track" button at the top of the Original popup (see `match_fx`). The popup stays open.
+    fn match_button(&mut self, ui: &mut egui::Ui) {
+        let blocker = self.match_blocker();
+        let text = if self.matching.is_some() { "Matching\u{2026}" } else { "Match to second track" };
+        let label = rich(icons::GAUGE, icons::GREEN, text, ui);
+        // Menu popups draw buttons without frame: restore the normal button look, centred, full width.
+        let response = ui
+            .scope(|ui| {
+                let normal = ui.ctx().global_style();
+                let style = ui.style_mut();
+                style.spacing.button_padding = normal.spacing.button_padding;
+                style.visuals.widgets.inactive = normal.visuals.widgets.inactive;
+                style.visuals.widgets.hovered = normal.visuals.widgets.hovered;
+                style.visuals.widgets.active = normal.visuals.widgets.active;
+                let button = egui::Button::new((egui::Atom::grow(), label, egui::Atom::grow())).frame(true);
+                ui.add_enabled(blocker.is_none(), button)
+            })
+            .inner;
+        ui.add_space(4.0);
+        let response = match blocker {
+            Some(why) => response.on_disabled_hover_text(why),
+            None => response.on_hover_text(
+                "Sets Gain, and the compressor's Threshold and Ratio if it helps, so the original's level behaves like the \
+                 second track's. Knee, Attack and Release are kept. A starting point to fine-tune by ear",
+            ),
+        };
+        if response.clicked() {
+            self.start_match();
+        }
     }
 
     fn controls_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, row_rect: Rect, row_h: f32, bar_gap: f32, layout: &[Vec<usize>]) {
@@ -1814,9 +1871,12 @@ mod tests {
         assert_eq!(gutter_slots(30.0), 0);
         assert_eq!(gutter_slots(38.0), 1);
         assert_eq!(gutter_slots(58.0), 2);
-        assert_eq!(gutter_slots(80.0), 3);
-        assert_eq!(gutter_slots(137.0), 5);
-        assert_eq!(gutter_slots(138.0), 6);
+        assert_eq!(gutter_slots(83.0), 2);
+        assert_eq!(gutter_slots(84.0), 3);
+        assert_eq!(gutter_slots(103.0), 3);
+        assert_eq!(gutter_slots(104.0), 4);
+        assert_eq!(gutter_slots(143.0), 5);
+        assert_eq!(gutter_slots(144.0), 6);
     }
 
     fn notes(px: f32) -> Vec<(i32, f32)> {

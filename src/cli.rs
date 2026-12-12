@@ -278,7 +278,7 @@ fn help() -> String {
             16,
             &[
                 "download ffmpeg, ffprobe and sox, only what is".to_string(),
-                "missing or out of date, then exit; Linux: the".to_string(),
+                "missing or out of date, then exit; into the".to_string(),
                 "tools folder next to hdsync; the macOS app:".to_string(),
                 "~/Library/Application Support/hdsync/tools".to_string(),
             ],

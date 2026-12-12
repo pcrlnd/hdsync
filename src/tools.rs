@@ -92,10 +92,9 @@ impl Platform {
     }
 }
 
-/// Where the downloaded tools are saved. Windows: the folder of the program (like config.toml).
-/// Linux: the `tools` folder in the folder of the program (which is on the PATH, so the tools
-/// must not be in it). macOS: the folder of the program, except inside an `.app` bundle, which
-/// must stay untouched (it is signed): then `~/Library/Application Support/hdsync/tools`.
+/// Where the downloaded tools are saved: the `tools` folder in the folder of the program (so they
+/// are never on the PATH next to it), except inside a macOS `.app` bundle, which must stay
+/// untouched (it is signed): then `~/Library/Application Support/hdsync/tools`.
 pub fn tools_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -106,8 +105,55 @@ fn tools_dir_for(os: Os, exe: &Path, home: Option<&Path>) -> Option<PathBuf> {
     if os == Os::MacOs && crate::update::bundle_from_exe(exe).is_some() {
         return Some(home?.join("Library/Application Support/hdsync/tools"));
     }
-    let dir = exe.parent()?;
-    Some(if os == Os::Linux { dir.join("tools") } else { dir.to_path_buf() })
+    Some(exe.parent()?.join("tools"))
+}
+
+/// Folders that hold other programs' files: never migrated from.
+const SYSTEM_DIRS: [&str; 4] = ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/bin"];
+
+/// Earlier versions on Windows (and macOS outside a bundle) saved the tools next to the program.
+/// Once, if the `tools` folder does not exist yet, moves the ffmpeg, ffprobe and sox files (the
+/// only files hdsync downloads; there is no marker to tell them from others) there. Whatever
+/// cannot be moved stays, the search still finds it next to the program.
+pub fn migrate_legacy_tools() {
+    if !matches!(Platform::current().os, Os::Windows | Os::MacOs) {
+        return;
+    }
+    let Some(dir) = tools_dir() else { return };
+    let Some(parent) = dir.parent() else { return };
+    // A manual setup pointing into the program's folder would break: then nothing is moved.
+    let text = std::fs::read_to_string(parent.join("config.toml")).unwrap_or_default();
+    if config_points_into(&text, parent) {
+        return;
+    }
+    migrate_from(parent, &dir);
+}
+
+/// True if `ffmpeg_path` or `sox_path` in the config text is `dir` or a file directly in it.
+fn config_points_into(text: &str, dir: &Path) -> bool {
+    let Ok(table) = text.parse::<toml::Table>() else { return false };
+    ["ffmpeg_path", "sox_path"].iter().any(|key| {
+        let value = table.get(*key).and_then(|v| v.as_str()).unwrap_or("").trim();
+        let p = Path::new(value);
+        !value.is_empty() && p != dir.join("tools") && (p == dir || p.parent() == Some(dir))
+    })
+}
+
+fn migrate_from(old: &Path, dir: &Path) {
+    if dir.exists() || SYSTEM_DIRS.iter().any(|d| old == Path::new(d)) {
+        return;
+    }
+    for name in NAMES {
+        let from = old.join(exe_name(name));
+        let is_file = std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file());
+        if !is_file {
+            continue;
+        }
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let _ = std::fs::rename(&from, dir.join(exe_name(name)));
+    }
 }
 
 fn exe_name(name: &str) -> String {
@@ -115,7 +161,8 @@ fn exe_name(name: &str) -> String {
 }
 
 /// Where hdsync looks for its tools before the PATH: the configured folder (or the folder of the
-/// configured file), the tools folder, the folder of the program.
+/// configured file), the tools folder, the folder of the program (where earlier versions saved
+/// the tools).
 pub fn search_dirs(configured: &str) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let configured = configured.trim();
@@ -1285,13 +1332,41 @@ mod tests {
         assert_eq!(tools_dir_for(Os::MacOs, bundle, Some(home)), Some(PathBuf::from("/Users/me/Library/Application Support/hdsync/tools")));
         assert_eq!(tools_dir_for(Os::MacOs, bundle, None), None);
         let plain = Path::new("/usr/local/bin/hdsync");
-        assert_eq!(tools_dir_for(Os::MacOs, plain, Some(home)), Some(PathBuf::from("/usr/local/bin")));
-        // Linux: the tools folder next to the program, never PATH itself
+        assert_eq!(tools_dir_for(Os::MacOs, plain, Some(home)), Some(PathBuf::from("/usr/local/bin/tools")));
         assert_eq!(tools_dir_for(Os::Linux, plain, Some(home)), Some(PathBuf::from("/usr/local/bin/tools")));
         // never into a bundle path on other systems either
         assert_eq!(tools_dir_for(Os::Linux, bundle, Some(home)), Some(PathBuf::from("/Applications/hdsync.app/Contents/MacOS/tools")));
         let win = Path::new("C:\\Users\\me\\hdsync\\hdsync.exe");
-        assert_eq!(tools_dir_for(Os::Windows, win, None), win.parent().map(Path::to_path_buf));
+        assert_eq!(tools_dir_for(Os::Windows, win, None), win.parent().map(|p| p.join("tools")));
+    }
+
+    #[test]
+    fn migration_is_skipped_for_manual_paths_in_the_folder() {
+        let dir = Path::new("/opt/hd");
+        assert!(config_points_into("ffmpeg_path = \"/opt/hd\"", dir));
+        assert!(config_points_into("sox_path = \"/opt/hd/sox\"", dir));
+        assert!(!config_points_into("ffmpeg_path = \"/opt/hd/tools\"\nsox_path = \"\"", dir));
+        assert!(!config_points_into("", dir));
+        assert!(!config_points_into("ffmpeg_path = \"/usr/bin\"", dir));
+    }
+
+    #[test]
+    fn migration_moves_only_the_tools() {
+        let base = std::env::temp_dir().join(format!("hdsync-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for f in [exe_name("ffmpeg"), exe_name("sox"), "config.toml".to_owned()] {
+            std::fs::write(base.join(f), "x").unwrap();
+        }
+        let dir = base.join("tools");
+        migrate_from(&base, &dir);
+        assert!(dir.join(exe_name("ffmpeg")).is_file() && dir.join(exe_name("sox")).is_file());
+        assert!(!base.join(exe_name("ffmpeg")).exists() && base.join("config.toml").is_file());
+        // the folder exists now: nothing more is moved
+        std::fs::write(base.join(exe_name("ffprobe")), "x").unwrap();
+        migrate_from(&base, &dir);
+        assert!(base.join(exe_name("ffprobe")).is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

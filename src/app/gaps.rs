@@ -160,7 +160,7 @@ impl PitchApp {
         } else {
             format!("Cut {}  (no gap now)", j + 1)
         };
-        let shown = egui::Window::new(super::windows::title(ctx, caption))
+        let shown = super::windows::window_new(ctx, caption, true)
             .id(egui::Id::NULL.with(("gap_popup", j)))
             .collapsible(false)
             .title_frame(super::windows::title_frame(ctx))

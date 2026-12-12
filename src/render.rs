@@ -51,16 +51,29 @@ pub struct View {
     pub u_hi: f64,
 }
 
+/// Source time of the second track shown at timeline time `t`, read with segment `offset`.
+pub fn second_time(mode: StretchMode, ratio: f64, t: f64, offset: f64) -> f64 {
+    match mode {
+        StretchMode::Untouched => t + offset,
+        _ => (t + offset) * ratio,
+    }
+}
+
+/// The inverse of [`second_time`]: the timeline time that shows source time `s` of the second track.
+pub fn timeline_time(mode: StretchMode, ratio: f64, s: f64, offset: f64) -> f64 {
+    match mode {
+        StretchMode::Untouched => s - offset,
+        _ => s / ratio - offset,
+    }
+}
+
 impl View {
     /// Source time of `track` shown at timeline time `t`, the second track read with `offset`.
     pub fn source_time(&self, track: usize, t: f64, offset: f64) -> f64 {
         if track == 0 {
             return t;
         }
-        match self.mode {
-            StretchMode::Untouched => t + offset,
-            _ => (t + offset) * self.ratio,
-        }
+        second_time(self.mode, self.ratio, t, offset)
     }
 
     /// How many source samples go into one FFT window, relative to its length.

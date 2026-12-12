@@ -123,6 +123,16 @@ impl Compressor {
         }
     }
 
+    /// For simulations (see `match_fx`): the gain reduction in dB (<= 0) the static curve gives at input level `l` dB.
+    pub fn reduction_db(&self, l: f64) -> f64 {
+        self.curve(l) - l
+    }
+
+    /// For simulations: the smoothing coefficients (attack, release).
+    pub fn coefficients(&self) -> (f64, f64) {
+        (self.attack, self.release)
+    }
+
     /// Takes one mono sample, returns the linear gain to apply at it (the static gain included).
     pub fn next(&mut self, x: f32) -> f32 {
         if !self.drc {

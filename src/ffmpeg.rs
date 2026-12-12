@@ -14,6 +14,13 @@ pub struct Tools {
     pub sox: Option<PathBuf>,
 }
 
+impl Tools {
+    /// Whether the whole set (ffmpeg, ffprobe and sox) is there.
+    pub fn complete(&self) -> bool {
+        self.sox.is_some()
+    }
+}
+
 fn exe_name(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() }
 }

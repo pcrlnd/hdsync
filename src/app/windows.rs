@@ -20,7 +20,7 @@ impl PitchApp {
         if let Some(picker) = &mut self.picker {
             let mut open = true;
             let mut chosen = None;
-            egui::Window::new(title(ctx, icons::prefixed(icons::AUDIO_WAVEFORM, "Choose an audio stream")))
+            window_new(ctx, icons::prefixed(icons::AUDIO_WAVEFORM, "Choose an audio stream"), true)
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(false)
@@ -84,7 +84,7 @@ impl PitchApp {
             let bar = style.spacing.scroll.bar_width + style.spacing.scroll.bar_inner_margin + style.spacing.scroll.bar_outer_margin;
             let want_w = (key_w + what_w + 18.0 + margin.x + bar + 8.0).ceil();
             let want_h = (content_h + margin.y + title_h + bar + 8.0).ceil().min((ctx.content_rect().height() * 0.85).floor());
-            egui::Window::new(title(ctx, icons::prefixed(icons::KEYBOARD, "Keyboard shortcuts")))
+            window_new(ctx, icons::prefixed(icons::KEYBOARD, "Keyboard shortcuts"), true)
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(true)
@@ -117,27 +117,24 @@ impl PitchApp {
 
         if self.show_about {
             let mut open = true;
-            egui::Window::new(title(ctx, "About"))
+            window_new(ctx, "About", true)
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .open(&mut open)
                 .show(ctx, |ui| {
+                    ui.set_max_width(360.0);
                     ui.vertical_centered(|ui| {
                         if let Some(logo) = &self.logo {
                             ui.add(egui::Image::new((logo.id(), Vec2::splat(96.0))));
                         }
                         ui.label(RichText::new(format!("hdsync {VERSION}")).size(20.0).strong());
-                        ui.label("Compare the pitch and speed of two audio tracks.");
+                        ui.add(egui::Label::new("Sync a dub to the original audio track: compare them on an overlaid spectrogram and waveform, find the speed change and delay, cut and realign, and export.").wrap());
                         ui.label(RichText::new("Based on the ideas of compare2 from hdaudio-tools.").weak());
                         let repo = env!("CARGO_PKG_REPOSITORY");
                         ui.hyperlink_to(repo.trim_start_matches("https://"), repo);
                         ui.add_space(6.0);
-                        let ff = self.tools.as_ref().map_or("not found".to_owned(), |t| t.ffmpeg.display().to_string());
-                        ui.label(RichText::new(format!("ffmpeg: {ff}")).weak());
-                        let cfg = crate::config::path().map_or("-".to_owned(), |p| p.display().to_string());
-                        ui.label(RichText::new(format!("config: {cfg}")).weak());
                         ui.label(RichText::new("Icons: Lucide (ISC license)").weak());
                     });
                 });
@@ -148,7 +145,7 @@ impl PitchApp {
             let mut open = true;
             let mut retry = false;
             let changelog = &self.changelog;
-            egui::Window::new(title(ctx, icons::prefixed(icons::SCROLL_TEXT, "Changelog")))
+            window_new(ctx, icons::prefixed(icons::SCROLL_TEXT, "Changelog"), true)
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(true)
@@ -189,7 +186,7 @@ impl PitchApp {
                 ChangelogState::Loaded(t) => changelog_since_current(t),
                 _ => String::new(),
             };
-            egui::Window::new(title(ctx, icons::prefixed(icons::SCROLL_TEXT, "Update available")))
+            window_new(ctx, icons::prefixed(icons::SCROLL_TEXT, "Update available"), true)
                 .collapsible(false)
                 .title_frame(title_frame(ctx))
                 .resizable(true)
@@ -305,6 +302,23 @@ pub(super) fn title_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::window(&style).inner_margin(egui::Margin::symmetric(x, 1))
 }
 
+/// A window with the shared title look and a title centred on the full window width.
+/// egui centres the title in the space left of the close button, so a spacer as wide as that
+/// button (same size as egui's `title_ui` allocates) is put before the title when `closable`
+/// (the window then also gets `.open(..)`), which balances it.
+pub(super) fn window_new(ctx: &egui::Context, text: impl Into<String>, closable: bool) -> egui::Window<'static> {
+    let style = ctx.global_style();
+    let heading = egui::TextStyle::Heading.resolve(&style);
+    let height = ctx.fonts_mut(|f| f.row_height(&heading));
+    let side = height.max(style.spacing.icon_width);
+    let mut atoms = egui::Atoms::default();
+    if closable {
+        atoms.push_right(egui::Atom::custom(egui::IdSalt::new("title_balance"), Vec2::splat(side)));
+    }
+    atoms.push_right(title(ctx, text));
+    egui::Window::new(atoms)
+}
+
 /// Title text of the windows: the heading size at 85%, so every window's title bar matches.
 pub(super) fn title(ctx: &egui::Context, text: impl Into<String>) -> RichText {
     let size = egui::TextStyle::Heading.resolve(&ctx.global_style()).size * 0.85;
@@ -330,7 +344,7 @@ impl PitchApp {
         let mut open = true;
         let (mut go, mut cancel) = (false, false);
         let s = &mut self.export_settings;
-        egui::Window::new(title(ctx, icons::prefixed(icons::FILE_INPUT, "Export")))
+        window_new(ctx, icons::prefixed(icons::FILE_INPUT, "Export"), true)
             .collapsible(false)
             .title_frame(title_frame(ctx))
             .resizable(false)
@@ -454,7 +468,7 @@ impl PitchApp {
         let (Some(orig), Some(dub)) = (self.tracks[0].as_ref(), self.tracks[1].as_ref()) else { return };
         let (from, to, n) = (stream_channels(&orig.stream), stream_channels(&dub.stream), dub.stream.channels);
         let mut chosen = None;
-        egui::Window::new(title(ctx, icons::prefixed(icons::AUDIO_WAVEFORM, "Downmix the original")))
+        window_new(ctx, icons::prefixed(icons::AUDIO_WAVEFORM, "Downmix the original"), false)
             .collapsible(false)
             .title_frame(title_frame(ctx))
             .resizable(false)

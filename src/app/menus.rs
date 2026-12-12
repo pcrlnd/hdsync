@@ -232,10 +232,6 @@ impl PitchApp {
                     }
                     ui.close();
                 }
-                if ui.button(rich(icons::FILE_INPUT, icons::LIME, "Tools setup…", ui)).clicked() {
-                    self.open_tools_window(&ctx);
-                    ui.close();
-                }
                 if ui.button(rich(icons::INFO, icons::SKY, "About hdsync", ui)).clicked() {
                     self.show_about = true;
                     ui.close();
@@ -258,54 +254,50 @@ impl PitchApp {
         let [stretch_w, edit_w, status_w] = self.toolbar_widths;
         let avail = ui.available_width();
         let gap = ui.spacing().item_spacing.x * 2.0 + 6.0;
-        let h = ui.spacing().interact_size.y;
+        // Every line is one row of this fixed height (as tall as an fps editor: 2 px inner margin + 1 px
+        // stroke on each side), so all items centre on the same line.
+        let row_h = ui.spacing().interact_size.y + 6.0;
         let mut widths = [0.0_f32; 3];
-        let measure_status = |ui: &mut egui::Ui, this: &mut Self| {
-            this.status(ui);
-            ui.min_rect().width()
-        };
         if stretch_w + gap + edit_w + 16.0 + status_w <= avail {
             // One line: stretch, edit, status on the right.
-            ui.horizontal(|ui| {
-                widths[0] = ui.horizontal(|ui| self.stretch_controls(ui)).response.rect.width();
-                ui.separator();
-                widths[1] = ui.horizontal(|ui| self.edit_controls(ui)).response.rect.width();
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    widths[2] = measure_status(ui, self);
-                });
-            });
+            let rect = toolbar_row(ui, row_h);
+            let mut left = toolbar_ui(ui, rect, "tb_line1", Layout::left_to_right(Align::Center));
+            widths[0] = Self::measured(&mut left, self, Self::stretch_controls);
+            left.separator();
+            widths[1] = Self::measured(&mut left, self, Self::edit_controls);
+            let mut right = toolbar_ui(ui, rect, "tb_status", Layout::right_to_left(Align::Center));
+            widths[2] = Self::measured(&mut right, self, Self::status);
         } else if stretch_w + gap + edit_w <= avail {
             // Stretch and edit on line 1, status on line 2.
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    widths[0] = ui.horizontal(|ui| self.stretch_controls(ui)).response.rect.width();
-                    ui.separator();
-                    widths[1] = ui.horizontal(|ui| self.edit_controls(ui)).response.rect.width();
-                });
-                ui.allocate_ui_with_layout(Vec2::new(status_w, h), Layout::right_to_left(Align::Center), |ui| {
-                    widths[2] = measure_status(ui, self);
-                });
-            });
-        } else if stretch_w + 16.0 + status_w <= avail {
-            // Line 1: stretch and status on the right; line 2: edit.
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    widths[0] = ui.horizontal(|ui| self.stretch_controls(ui)).response.rect.width();
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        widths[2] = measure_status(ui, self);
-                    });
-                });
-                widths[1] = ui.horizontal(|ui| self.edit_controls(ui)).response.rect.width();
-            });
+            let rect = toolbar_row(ui, row_h);
+            let mut left = toolbar_ui(ui, rect, "tb_line1", Layout::left_to_right(Align::Center));
+            widths[0] = Self::measured(&mut left, self, Self::stretch_controls);
+            left.separator();
+            widths[1] = Self::measured(&mut left, self, Self::edit_controls);
+            let rect = toolbar_row(ui, row_h);
+            let mut right = toolbar_ui(ui, rect, "tb_status", Layout::right_to_left(Align::Center));
+            widths[2] = Self::measured(&mut right, self, Self::status);
+        } else if edit_w + 16.0 + status_w <= avail {
+            // Line 1: stretch; line 2: edit on the left, status on the right.
+            let rect = toolbar_row(ui, row_h);
+            let mut left = toolbar_ui(ui, rect, "tb_line1", Layout::left_to_right(Align::Center));
+            widths[0] = Self::measured(&mut left, self, Self::stretch_controls);
+            let rect = toolbar_row(ui, row_h);
+            let mut left = toolbar_ui(ui, rect, "tb_line2", Layout::left_to_right(Align::Center));
+            widths[1] = Self::measured(&mut left, self, Self::edit_controls);
+            let mut right = toolbar_ui(ui, rect, "tb_status", Layout::right_to_left(Align::Center));
+            widths[2] = Self::measured(&mut right, self, Self::status);
         } else {
-            // Stretch, edit, then status, each on its own line.
-            ui.vertical(|ui| {
-                widths[0] = ui.horizontal(|ui| self.stretch_controls(ui)).response.rect.width();
-                widths[1] = ui.horizontal(|ui| self.edit_controls(ui)).response.rect.width();
-                ui.allocate_ui_with_layout(Vec2::new(status_w, h), Layout::right_to_left(Align::Center), |ui| {
-                    widths[2] = measure_status(ui, self);
-                });
-            });
+            // Stretch, edit, then status (right-aligned), each on its own line.
+            let rect = toolbar_row(ui, row_h);
+            let mut left = toolbar_ui(ui, rect, "tb_line1", Layout::left_to_right(Align::Center));
+            widths[0] = Self::measured(&mut left, self, Self::stretch_controls);
+            let rect = toolbar_row(ui, row_h);
+            let mut left = toolbar_ui(ui, rect, "tb_line2", Layout::left_to_right(Align::Center));
+            widths[1] = Self::measured(&mut left, self, Self::edit_controls);
+            let rect = toolbar_row(ui, row_h);
+            let mut right = toolbar_ui(ui, rect, "tb_status", Layout::right_to_left(Align::Center));
+            widths[2] = Self::measured(&mut right, self, Self::status);
         }
         if (0..3).any(|i| (widths[i] - self.toolbar_widths[i]).abs() > 0.5) {
             self.toolbar_widths = widths;
@@ -313,9 +305,20 @@ impl PitchApp {
         }
     }
 
+    /// Draws a group of controls in `ui` and returns its width (without trailing spacing).
+    fn measured(ui: &mut egui::Ui, this: &mut Self, f: fn(&mut Self, &mut egui::Ui)) -> f32 {
+        let layout = *ui.layout();
+        let start = if layout.prefer_right_to_left() {
+            ui.cursor().max.x
+        } else {
+            ui.cursor().min.x
+        };
+        f(this, ui);
+        let r = ui.min_rect();
+        if layout.prefer_right_to_left() { (start - r.left()).max(0.0) } else { (r.right() - start).max(0.0) }
+    }
+
     fn stretch_controls(&mut self, ui: &mut egui::Ui) {
-        // As tall as an fps editor (frame: 2 px inner margin + 1 px stroke on each side), so every item centres on one line.
-        ui.set_min_height(ui.spacing().interact_size.y + 6.0);
         let (glyph, color) = match self.cfg.stretch_mode {
             StretchMode::Resample => (icons::GAUGE, icons::PINK),
             StretchMode::TimeStretch => (icons::TIMER, icons::SKY),
@@ -368,7 +371,6 @@ impl PitchApp {
     }
 
     fn edit_controls(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_height(ui.spacing().interact_size.y + 6.0);
         let n = self.edit.cuts.len();
         let text = match n {
             0 => "Export".to_owned(),
@@ -499,10 +501,9 @@ impl PitchApp {
                         });
                         ui.add_space(10.0);
                         ui.add(egui::Label::new(RichText::new("or drop files onto the window: the first one becomes the original").weak()).wrap());
-                        if self.tools.is_none() {
+                        if self.tools_missing() {
                             ui.add_space(16.0);
-                            ui.label(RichText::new(icons::prefixed(icons::TRIANGLE_ALERT, "ffmpeg and ffprobe were not found")).color(icons::ORANGE));
-                            ui.label(RichText::new("Download them, put them next to hdsync, add them to PATH, or choose them in Tools > Tools setup…").small().weak());
+                            ui.label(RichText::new(icons::prefixed(icons::TRIANGLE_ALERT, "Tools were not found")).color(icons::ORANGE));
                             ui.add_space(6.0);
                             if ui.button(rich(icons::FILE_INPUT, icons::LIME, "Tools setup", ui)).clicked() {
                                 self.open_tools_window(ctx);
@@ -547,10 +548,6 @@ impl PitchApp {
             if cancel {
                 self.cancel_export();
             }
-            if open_tools {
-                let ctx = ui.ctx().clone();
-                self.open_tools_window(&ctx);
-            }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| match &self.message {
                 Some((text, is_error, _)) => {
                     let (glyph, color) = if *is_error { (icons::TRIANGLE_ALERT, icons::ORANGE) } else { (icons::INFO, icons::SKY) };
@@ -566,6 +563,10 @@ impl PitchApp {
                     ui.label(RichText::new("F1: keyboard shortcuts").weak());
                 }
             });
+            if open_tools {
+                let ctx = ui.ctx().clone();
+                self.open_tools_window(&ctx);
+            }
         });
         if self.message.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -616,4 +617,14 @@ fn fps_editor(ui: &mut egui::Ui, id: &str, caption: &str, text: &mut String, hin
         });
     });
     changed
+}
+
+/// Allocates a full-width toolbar row of fixed height.
+fn toolbar_row(ui: &mut egui::Ui, row_h: f32) -> egui::Rect {
+    ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover()).0
+}
+
+/// A ui filling `rect`, whose items centre on the rect's middle.
+fn toolbar_ui(ui: &mut egui::Ui, rect: egui::Rect, salt: &str, layout: Layout) -> egui::Ui {
+    ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(rect).layout(layout))
 }

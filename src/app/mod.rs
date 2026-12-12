@@ -12,6 +12,7 @@ use crate::source::{self, PcmSource, Progress, SampleSource};
 use crate::spectrum::ColumnCache;
 use crate::update;
 use crate::fps;
+use crate::match_fx;
 use crossbeam_channel::Receiver;
 use eframe::egui::{self, Key, Rect, TextureHandle, TextureOptions};
 use std::path::{Path, PathBuf};
@@ -130,6 +131,10 @@ struct DebugState {
     started: Instant,
     shot_path: Option<PathBuf>,
     requested: bool,
+    /// Open the Original popup (HDSYNC_DEBUG_OPEN=original or original_match).
+    open_original: bool,
+    /// Run "Match to second track" once the tracks are decoded (HDSYNC_DEBUG_OPEN=original_match).
+    run_match: bool,
 }
 
 pub struct PitchApp {
@@ -165,6 +170,8 @@ pub struct PitchApp {
     last_complete: bool,
     last_submit: Instant,
     searching: Option<Receiver<Result<search::SearchResult, String>>>,
+    /// "Match to second track" running (see `start_match`).
+    matching: Option<MatchJob>,
     message: Option<(String, bool, Instant)>,
     picker: Option<StreamPicker>,
     /// How the original is brought to the second track's channels (per project; None: not chosen yet).
@@ -230,6 +237,14 @@ pub struct PitchApp {
     pending_open: Vec<(usize, PathBuf)>,
 }
 
+/// A running "Match to second track": the result, how to stop it and the sources it measures.
+struct MatchJob {
+    rx: Receiver<Result<match_fx::Matched, String>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Ids of the original's and the second track's source; the result is dropped when either changed.
+    ids: [u64; 2],
+}
+
 enum ChangelogState {
     Idle,
     Loading(Receiver<Result<String, String>>),
@@ -281,6 +296,8 @@ impl PitchApp {
                 started: Instant::now(),
                 shot_path: std::env::var_os("HDSYNC_DEBUG_SCREENSHOT").map(PathBuf::from),
                 requested: false,
+                open_original: false,
+                run_match: false,
             },
             ctx: cc.egui_ctx.clone(),
             saved_cfg: cfg.clone(),
@@ -305,6 +322,7 @@ impl PitchApp {
             last_complete: true,
             last_submit: Instant::now(),
             searching: None,
+            matching: None,
             message: None,
             picker: None,
             fill_downmix: None,
@@ -359,17 +377,30 @@ impl PitchApp {
                     app.open_path(slot, PathBuf::from(path));
                 }
             }
+            match std::env::var("HDSYNC_DEBUG_OPEN").as_deref() {
+                Ok("tools") => app.open_tools_window(&cc.egui_ctx),
+                Ok("about") => app.show_about = true,
+                Ok("shortcuts") => app.show_shortcuts = true,
+                Ok("original") => app.debug.open_original = true,
+                Ok("original_match") => (app.debug.open_original, app.debug.run_match) = (true, true),
+                _ => {}
+            }
             if let Some(pos) = std::env::var("HDSYNC_DEBUG_POS").ok().and_then(|v| v.parse::<f64>().ok()) {
                 app.pos = pos;
             }
         }
-        if app.tools.is_none() {
-            app.error_download("ffmpeg and ffprobe were not found. Download them with Tools > Tools setup…, or put them next to hdsync or in your PATH, or choose their folder in Tools > Tools setup…");
+        if app.tools_missing() {
+            crate::console::log("Tools were not found");
         }
         if let Some(list) = project_file {
             app.open_project(&list);
         }
         app
+    }
+
+    /// Whether the set of tools is not complete (nothing found, or sox is missing).
+    fn tools_missing(&self) -> bool {
+        self.tools.as_ref().is_none_or(|t| !t.complete())
     }
 
     /// Debug builds only: save a screenshot once everything is drawn, then quit.
@@ -382,7 +413,14 @@ impl PitchApp {
         let loaded = self.tracks.iter().flatten().all(|t| t.progress.as_ref().is_none_or(|p| p.is_finished()));
         let any = self.tracks.iter().any(Option::is_some);
         let drawn = !any || (self.shown_generation == self.generation && self.generation > 0 && self.last_complete);
-        if self.debug.started.elapsed() < Duration::from_millis(1500) || !loaded || !drawn {
+        let tools_ready = !self.show_tools
+            || self.debug.started.elapsed() > Duration::from_secs(20)
+            || self.tools_window.as_ref().is_none_or(|w| w.check_finished());
+        if self.debug.run_match && loaded && drawn && self.match_blocker().is_none() {
+            self.debug.run_match = false;
+            self.start_match();
+        }
+        if self.debug.started.elapsed() < Duration::from_millis(1500) || !loaded || !drawn || !tools_ready || self.debug.run_match || self.matching.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
@@ -1327,6 +1365,70 @@ impl PitchApp {
         }
     }
 
+    /// Why "Match to second track" cannot run now (None: it can).
+    pub(super) fn match_blocker(&self) -> Option<&'static str> {
+        let (Some(orig), Some(second)) = (self.tracks[0].as_ref(), self.tracks[1].as_ref()) else {
+            return Some("Open both tracks first");
+        };
+        if orig.awaiting_downmix {
+            return Some("The original waits for the downmix choice");
+        }
+        if [orig, second].iter().any(|t| t.progress.as_ref().is_some_and(|p| !p.is_finished())) {
+            return Some("Wait until both tracks are decoded");
+        }
+        if self.matching.is_some() {
+            return Some("Matching is running");
+        }
+        None
+    }
+
+    /// Starts measuring both tracks on a background thread (see `match_fx`); `poll_match` applies the result.
+    pub(super) fn start_match(&mut self) {
+        if self.match_blocker().is_some() {
+            return;
+        }
+        let (Some(orig), Some(second)) = (self.tracks[0].as_ref(), self.tracks[1].as_ref()) else { return };
+        let (orig, second) = (orig.source.clone(), second.source.clone());
+        let ids = [orig.id(), second.id()];
+        let (edit, mode, ratio) = (self.edit_snapshot(), self.cfg.stretch_mode, self.ratio);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (flag, ctx) = (cancel.clone(), self.ctx_handle());
+        std::thread::spawn(move || {
+            let _ = tx.send(match_fx::match_fx(orig.as_ref(), second.as_ref(), &edit, mode, ratio, &flag));
+            ctx.request_repaint();
+        });
+        self.matching = Some(MatchJob { rx, cancel, ids });
+    }
+
+    fn poll_match(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.matching else { return };
+        let current = [0, 1].map(|i| self.tracks[i].as_ref().filter(|t| !t.awaiting_downmix).map(|t| t.source.id()));
+        if current != [Some(job.ids[0]), Some(job.ids[1])] {
+            // A track was replaced, swapped, closed or a project opened: the result would not fit.
+            job.cancel.store(true, Ordering::Relaxed);
+            self.matching = None;
+            return;
+        }
+        match job.rx.try_recv() {
+            Ok(result) => {
+                self.matching = None;
+                match result {
+                    Ok(m) => {
+                        // One undo step, whatever was changed meanwhile.
+                        self.record_new(EditKind::OriginalFx);
+                        self.edit.original_fx = m.fx;
+                        self.info(match_fx::describe(&m));
+                    }
+                    Err(e) if e == match_fx::CANCELLED => {}
+                    Err(e) => self.error(e),
+                }
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => self.matching = None,
+        }
+    }
+
     fn poll_changelog(&mut self) {
         if let ChangelogState::Loading(rx) = &self.changelog {
             match rx.try_recv() {
@@ -1452,6 +1554,7 @@ impl eframe::App for PitchApp {
         self.apply_theme(&ctx);
         self.apply_view(&ctx);
         self.poll_search();
+        self.poll_match(&ctx);
         self.poll_export();
         self.poll_play();
         self.poll_changelog();
