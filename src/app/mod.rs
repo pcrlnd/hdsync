@@ -1189,7 +1189,7 @@ impl PitchApp {
     // ---------------------------------------------------------------- project files
 
     pub(super) fn open_project_dialog(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Open project").add_filter("Project", &[project::PROJECT_EXT, project::LEGACY_PROJECT_EXT]).add_filter("All files", &["*"]);
+        let mut dialog = rfd::FileDialog::new().set_title("Open project").add_filter("Project", &[project::PROJECT_EXT]).add_filter("All files", &["*"]);
         if !self.cfg.last_dir.is_empty() && Path::new(&self.cfg.last_dir).is_dir() {
             dialog = dialog.set_directory(&self.cfg.last_dir);
         }

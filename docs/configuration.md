@@ -31,7 +31,7 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `export_true_peak` | Peak normalization measures the true peak (else the sample peak) | `true` |
 | `export_lufs` | Export loudness target in LUFS (-40 to -5) | `-23.0` |
 | `export_tp_ceiling` | True-peak ceiling of the loudness normalization in dBTP (-10 to 0) | `-1.0` |
-| `color_scheme` | Comparison colours: `hdaudio-tools`, `hdaudio-tools-improved`, `hdsync` or `custom` (`pitchcompare`, the old name of `hdsync`, is still accepted) | `hdaudio-tools` |
+| `color_scheme` | Comparison colours: `hdaudio-tools`, `hdaudio-tools-improved`, `hdsync` or `custom` | `hdaudio-tools` |
 | `custom_original` | Track 1 colour of the `custom` scheme, as `"#rrggbb"` | `"#ff0000"` |
 | `custom_overlap` | Colour of the `custom` scheme where both tracks match | `"#f2cc00"` |
 | `custom_second` | Track 2 colour of the `custom` scheme | `"#00ff00"` |

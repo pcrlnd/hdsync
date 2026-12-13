@@ -161,16 +161,6 @@ pub fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("hdsync")
 }
 
-/// Before 0.9.0 (when the program was called pitchcompare) the cache lived in `<temp>/pitchcompare`.
-/// Moves it to the new place, so the per-file volumes and the decoded audio carry over. Errors are ignored.
-pub fn migrate_legacy_cache() {
-    let new = cache_dir();
-    let old = std::env::temp_dir().join("pitchcompare");
-    if !new.exists() && old.is_dir() {
-        let _ = std::fs::rename(old, new);
-    }
-}
-
 /// Hasher seeded with what identifies the audio stream of a file (path, size, modified time, stream index).
 fn file_hasher(path: &Path, stream: &AudioStream) -> std::collections::hash_map::DefaultHasher {
     let mut h = std::collections::hash_map::DefaultHasher::new();

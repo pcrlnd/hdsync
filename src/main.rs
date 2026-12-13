@@ -33,7 +33,6 @@ use eframe::egui;
 fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     macos_open::install();
-    source::migrate_legacy_cache();
     let args = cli::parse();
     tools::migrate_legacy_tools();
     if args.get_tools {

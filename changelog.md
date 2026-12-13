@@ -1,3 +1,7 @@
+# hdsync 0.15.0 - 2026.12.13.:
+- everything kept for the program's old name, pitchcompare, is gone: `.pitchcompare` projects no longer open, the old cache folder is not taken over, and `pitchcompare` is no longer accepted as a `color_scheme` (`.hdsync` projects of every version still open)
+- releases only contain the three hdsync files; pitchcompare 0.8.0 and older can no longer update themselves, install hdsync instead
+
 # hdsync 0.14.0 - 2026.12.13.:
 - Linux: the window size is remembered on Wayland too
 - installer (Linux, macOS): when the program's folder is only on the running session's PATH and not in the shell's startup file, it is added there, so hdsync is still found after the next login

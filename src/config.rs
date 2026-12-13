@@ -157,7 +157,6 @@ pub enum ColorScheme {
     #[serde(rename = "hdaudio-tools-improved")]
     HdaudioToolsImproved,
     /// Track 1 orange, track 2 blue, neutral (white on dark, black on light) where they match.
-    #[serde(alias = "pitchcompare")] // the name before 0.9.0
     Hdsync,
     /// The user's own colours: `custom_original`, `custom_overlap` and `custom_second`.
     #[serde(rename = "custom")]
@@ -639,12 +638,6 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn old_color_scheme_name_still_loads() {
-        let c: Config = toml::from_str("color_scheme = \"pitchcompare\"\n").unwrap();
-        assert_eq!(c.color_scheme, ColorScheme::Hdsync);
-    }
 
     #[test]
     fn rgb_round_trip_and_invalid() {

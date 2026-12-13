@@ -135,30 +135,10 @@ jobs:
       - name: Package
         run: |
           ditto -c -k --keepParent dist/hdsync.app hdsync-macos-universal.zip
-      # Legacy asset, only so that pitchcompare <= 0.8.0 can update itself (their updater downloads
-      # pitchcompare-macos-universal.zip and expects pitchcompare.app/Contents/MacOS/pitchcompare in it).
-      # It is the same app under the old names (and the old bundle identifier). Can be dropped later.
-      - name: Package the legacy bundle (pitchcompare names)
-        run: |
-          OLD=legacy/pitchcompare.app
-          mkdir -p legacy
-          cp -R dist/hdsync.app "$OLD"
-          rm -rf "$OLD/Contents/_CodeSignature"
-          mv "$OLD/Contents/MacOS/hdsync" "$OLD/Contents/MacOS/pitchcompare"
-          plutil -replace CFBundleExecutable -string pitchcompare "$OLD/Contents/Info.plist"
-          plutil -replace CFBundleName -string pitchcompare "$OLD/Contents/Info.plist"
-          plutil -replace CFBundleDisplayName -string pitchcompare "$OLD/Contents/Info.plist"
-          plutil -replace CFBundleIdentifier -string io.github.pcrlnd.pitchcompare "$OLD/Contents/Info.plist"
-          codesign --force --deep --sign - --timestamp=none "$OLD"
-          codesign --verify --deep --strict --verbose=2 "$OLD"
-          test -d "$OLD/Contents/_CodeSignature" || { echo "::error::the legacy app has no _CodeSignature"; exit 1; }
-          ditto -c -k --keepParent "$OLD" pitchcompare-macos-universal.zip
       - uses: actions/upload-artifact@v7
         with:
           name: hdsync-macos-universal
-          path: |
-            hdsync-macos-universal.zip
-            pitchcompare-macos-universal.zip
+          path: hdsync-macos-universal.zip
 
   release:
     needs: [linux, windows, macos]
@@ -186,17 +166,6 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      # Legacy assets, only so that pitchcompare <= 0.8.0 can update itself: their updater downloads
-      # pitchcompare.exe and pitchcompare-linux-x86_64.tar.gz (which must contain a file named pitchcompare).
-      # They are the same binaries as the hdsync ones. The macOS legacy zip is made in the macos job
-      # (it needs re-signing). All of these can be dropped later.
-      - name: Legacy assets (pitchcompare names)
-        run: |
-          cp artifacts/hdsync.exe artifacts/pitchcompare.exe
-          mkdir legacy-linux
-          tar -xzf artifacts/hdsync-linux-x86_64.tar.gz -C legacy-linux
-          mv legacy-linux/hdsync legacy-linux/pitchcompare
-          tar -C legacy-linux -czf artifacts/pitchcompare-linux-x86_64.tar.gz pitchcompare
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.notes.outputs.version }}
@@ -208,6 +177,3 @@ jobs:
             artifacts/hdsync.exe
             artifacts/hdsync-linux-x86_64.tar.gz
             artifacts/hdsync-macos-universal.zip
-            artifacts/pitchcompare.exe
-            artifacts/pitchcompare-linux-x86_64.tar.gz
-            artifacts/pitchcompare-macos-universal.zip

@@ -26,11 +26,11 @@
         {
           "glass" : false,
           "image-name-specializations" : [
-            { "value" : "pitchcompare-light.svg" },
-            { "appearance" : "dark", "value" : "pitchcompare-dark.svg" },
-            { "appearance" : "tinted", "value" : "pitchcompare.svg" }
+            { "value" : "hdsync-light.svg" },
+            { "appearance" : "dark", "value" : "hdsync-dark.svg" },
+            { "appearance" : "tinted", "value" : "hdsync.svg" }
           ],
-          "name" : "pitchcompare"
+          "name" : "hdsync"
         }
       ],
       "shadow" : { "kind" : "none", "opacity" : 0.5 },
