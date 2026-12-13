@@ -3,35 +3,16 @@
 #   irm https://pcro.land/hdsync-install.ps1 | iex
 #
 # Downloads the latest hdsync release from GitHub (and verifies its SHA-256
-# when GitHub lists one) and installs it. ffmpeg, ffprobe and sox are only
-# downloaded (with "hdsync --get-tools") when you give -Tools. Run it again to
-# update an existing install.
+# when GitHub lists one) and installs it. ffmpeg, ffprobe and sox are not
+# installed: download them later in the app (Tools > Tools setup) or with
+# "hdsync --get-tools". Run it again to update an existing install.
 # While it works it shows "Installing hdsync X..." with cycling dots (only on a
-# real console; redirected output gets the line once). The output of the tools
-# download is only shown when it fails.
+# real console; redirected output gets the line once).
 #
 # Installs into %LOCALAPPDATA%\Programs\hdsync, adds that folder to the user
 # PATH (the machine PATH is never touched), creates a Start menu and a desktop shortcut
 # and associates .hdsync project files with hdsync (per user, in HKCU\Software\Classes).
 # config.toml and the tools already there are never removed.
-#
-# Options. With "irm | iex" use the environment variables (set them first,
-# e.g.  $env:HDSYNC_TOOLS = 1 ); run as a file, use the parameters:
-#   -Tools        HDSYNC_TOOLS=1          also download ffmpeg, ffprobe and sox (hdsync --get-tools)
-#   -NoPath       HDSYNC_NO_PATH=1        do not change the user PATH
-#   -NoShortcut   HDSYNC_NO_SHORTCUT=1    do not create the Start menu and desktop shortcuts
-#   -Dir DIR      HDSYNC_INSTALL_DIR=DIR  install into DIR (for testing)
-# (-NoTools / HDSYNC_NO_TOOLS=1 are still accepted: skipping the tools is now the default.)
-#
-# Example:  .\hdsync-install.ps1 -NoPath -NoShortcut -Dir C:\temp\hdsync
-
-param(
-    [switch]$Tools,
-    [switch]$NoTools,
-    [switch]$NoPath,
-    [switch]$NoShortcut,
-    [string]$Dir
-)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # the progress bar makes downloads very slow in 5.1
@@ -41,12 +22,6 @@ $Repo = 'pcrlnd/hdsync'
 $Api = "https://api.github.com/repos/$Repo/releases/latest"
 $Asset = 'hdsync.exe'
 $Download = "https://github.com/$Repo/releases/latest/download/$Asset"
-
-function Test-EnvFlag([string]$Name) {
-    $v = [Environment]::GetEnvironmentVariable($Name)
-    if (-not $v) { return $false }
-    return @('1', 'true', 'yes', 'y', 'on') -contains $v.Trim().ToLowerInvariant()
-}
 
 function Format-PathEntry([string]$Entry) {
     # expand %VARS%, trim spaces, quotes and trailing backslashes
@@ -128,9 +103,6 @@ function Send-AssocChange {
     }
     [HdsyncShell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
 }
-
-# Used only to load the functions above for testing.
-if (Test-EnvFlag 'HDSYNC_TEST_LIB') { return }
 
 # hdsync logo rendered to ANSI, base64 of the UTF-8 bytes; generated, regenerate if
 # the logo changes. Printed only with color and only on the ANSI path.
@@ -264,20 +236,8 @@ function Write-Logo {
 function Invoke-Install {
     Write-Logo
 
-    # ---- options ------------------------------------------------------------
-    # tools are opt-in; -NoTools / HDSYNC_NO_TOOLS still win over -Tools / HDSYNC_TOOLS
-    $wantTools = $Tools.IsPresent -or (Test-EnvFlag 'HDSYNC_TOOLS')
-    $skipTools = (-not $wantTools) -or $NoTools.IsPresent -or (Test-EnvFlag 'HDSYNC_NO_TOOLS')
-    $skipPath = $NoPath.IsPresent -or (Test-EnvFlag 'HDSYNC_NO_PATH')
-    $skipShortcut = $NoShortcut.IsPresent -or (Test-EnvFlag 'HDSYNC_NO_SHORTCUT')
-
-    $installDir = $Dir
-    if (-not $installDir) { $installDir = [Environment]::GetEnvironmentVariable('HDSYNC_INSTALL_DIR') }
-    if (-not $installDir) {
-        if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set.' }
-        $installDir = Join-Path $env:LOCALAPPDATA 'Programs\hdsync'
-    }
-    $installDir = [IO.Path]::GetFullPath($installDir)
+    if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set.' }
+    $installDir = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\hdsync'))
 
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'hdsync needs a 64-bit Windows.' }
 
@@ -343,42 +303,39 @@ function Invoke-Install {
     Step-Spin
 
     # ---- PATH ---------------------------------------------------------------
-    $pathSegs = @()
-    if ($skipPath) {
-        $pathSegs = @(, @('PATH left unchanged.', 'plain'))
+    if (Add-DirToRegistryPath 'HKCU:\Environment' $installDir) {
+        Send-EnvironmentChange
+        $pathSegs = @(@('Added ', 'plain'), @($installDir, 'bold-yellow'), @(' to the user PATH. Open a new terminal to use it.', 'plain'))
     } else {
-        if (Add-DirToRegistryPath 'HKCU:\Environment' $installDir) {
-            Send-EnvironmentChange
-            $pathSegs = @(@('Added ', 'plain'), @($installDir, 'bold-yellow'), @(' to the user PATH. Open a new terminal to use it.', 'plain'))
-        } else {
-            $pathSegs = @(@($installDir, 'bold-yellow'), @(' is already on the user PATH.', 'plain'))
-        }
-        $newSession = Get-PathWithDir $env:Path $installDir
-        if ($null -ne $newSession) { $env:Path = $newSession }
+        $pathSegs = @(@($installDir, 'bold-yellow'), @(' is already on the user PATH.', 'plain'))
     }
+    $newSession = Get-PathWithDir $env:Path $installDir
+    if ($null -ne $newSession) { $env:Path = $newSession }
     Step-Spin
 
     # ---- Start menu and desktop shortcuts (failures are ignored) -------------
     $shortcuts = @()
-    if (-not $skipShortcut) {
-        try {
-            $programs = [Environment]::GetFolderPath('Programs')
-            if ($programs) {
-                if (-not (Test-Path -LiteralPath $programs)) { New-Item -ItemType Directory -Path $programs -Force | Out-Null }
-                $lnk = Join-Path $programs 'hdsync.lnk'
-                New-HdsyncShortcut $lnk $dest $installDir
-                $shortcuts += $lnk
-            }
-        } catch { }
-        try {
-            $desktopDir = [Environment]::GetFolderPath('Desktop')
-            if ($desktopDir -and (Test-Path -LiteralPath $desktopDir)) {
-                $lnk = Join-Path $desktopDir 'hdsync.lnk'
-                New-HdsyncShortcut $lnk $dest $installDir
-                $shortcuts += $lnk
-            }
-        } catch { }
-    }
+    $hasMenuLnk = $false
+    $hasDesktopLnk = $false
+    try {
+        $programs = [Environment]::GetFolderPath('Programs')
+        if ($programs) {
+            if (-not (Test-Path -LiteralPath $programs)) { New-Item -ItemType Directory -Path $programs -Force | Out-Null }
+            $lnk = Join-Path $programs 'hdsync.lnk'
+            New-HdsyncShortcut $lnk $dest $installDir
+            $shortcuts += $lnk
+            $hasMenuLnk = $true
+        }
+    } catch { }
+    try {
+        $desktopDir = [Environment]::GetFolderPath('Desktop')
+        if ($desktopDir -and (Test-Path -LiteralPath $desktopDir)) {
+            $lnk = Join-Path $desktopDir 'hdsync.lnk'
+            New-HdsyncShortcut $lnk $dest $installDir
+            $shortcuts += $lnk
+            $hasDesktopLnk = $true
+        }
+    } catch { }
     Step-Spin
 
     # ---- .hdsync file association (per user; failures are warnings) -----------
@@ -394,42 +351,10 @@ function Invoke-Install {
     }
     Step-Spin
 
-    # ---- tools (output is only shown when it fails) --------------------------
-    $toolsFailed = $false
-    $toolsLines = @()
-    if (-not $skipTools) {
-        $outFile = [IO.Path]::GetTempFileName()
-        $errFile = [IO.Path]::GetTempFileName()
-        try {
-            $p = Start-Process -FilePath $dest -ArgumentList '--get-tools' -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
-            $null = $p.Handle   # keeps the exit code readable in Windows PowerShell 5.1
-            while (-not $p.HasExited) { Step-Spin; Start-Sleep -Milliseconds 100 }
-            $p.WaitForExit()
-            if ($p.ExitCode -ne 0) { $toolsFailed = $true }
-        } catch {
-            $toolsFailed = $true
-            $toolsLines += $_.Exception.Message
-        }
-        if ($toolsFailed) {
-            foreach ($f in @($outFile, $errFile)) {
-                try {
-                    foreach ($line in @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)) {
-                        $t = ([string]$line).TrimEnd()
-                        if ($t -ne '') { $toolsLines += $t }
-                    }
-                } catch { }
-            }
-        }
-        Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
-    }
     Stop-Spin
 
     # ---- warnings -----------------------------------------------------------
     foreach ($w in $warnings) { Write-Warn $w }
-    if ($toolsFailed) {
-        Write-Warn 'some tools could not be downloaded; run hdsync --get-tools again later (or use Tools > Tools setup in the app).'
-        foreach ($l in $toolsLines) { Write-Segments @(, @("    $l", 'gray')) }
-    }
 
     # ---- summary ------------------------------------------------------------
     Write-Segments @(@('  Installed: ', 'gray'), @($dest, 'bold-yellow'))
@@ -440,7 +365,12 @@ function Invoke-Install {
     }
     Write-Segments (@(, @('  PATH:      ', 'gray')) + $pathSegs)
     Write-Host ''
-    Write-Host 'Start it from the Start menu or the desktop, or from a terminal: hdsync [original] [second track]'
+    Write-Host 'Next steps:'
+    if ($hasMenuLnk -and $hasDesktopLnk) { $where = 'from the Start menu or the desktop, or from a terminal' }
+    elseif ($hasMenuLnk) { $where = 'from the Start menu, or from a terminal' }
+    elseif ($hasDesktopLnk) { $where = 'from the desktop, or from a terminal' }
+    else { $where = 'from a terminal' }
+    Write-Segments @(@("  Start it ${where}: ", 'plain'), @('hdsync', 'bold-cyan'), @(' [original] [second track]', 'plain'))
 }
 
 $isFile = [bool]$PSCommandPath

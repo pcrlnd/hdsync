@@ -14,15 +14,13 @@ Linux / macOS:
 curl -fsSL https://pcro.land/hdsync-install | sh
 ```
 
-The scripts download the latest release from GitHub (checking its SHA-256) and install it. With `--tools` (`-Tools` on Windows, or `$env:HDSYNC_TOOLS = 1` before `irm | iex`) they also run `hdsync --get-tools` to download ffmpeg, ffprobe and sox; otherwise download them later with `hdsync --get-tools` or in the app (Tools > Tools setup). Run the command again to update. They never use sudo.
+The scripts download the latest release from GitHub (checking its SHA-256) and install it. They do not download ffmpeg, ffprobe and sox: do that later with `hdsync --get-tools` or in the app (Tools > Tools setup). Run the command again to update. They never use sudo.
 
 - Windows: `%LOCALAPPDATA%\Programs\hdsync\hdsync.exe`; the folder is added to the user PATH (not the machine PATH) and a Start menu and a desktop shortcut are created.
 - Linux (x86-64): `~/.local/share/hdsync/hdsync`, with config.toml next to it and the downloaded tools in `~/.local/share/hdsync/tools` (so they never shadow your system's ffmpeg or sox); that folder is added to your PATH in `~/.bashrc`, `~/.zshrc`, fish's `conf.d/hdsync.fish` or `~/.profile`, like deew, plus an application menu entry, `~/.local/share/applications/hdsync.desktop`. An older install in `~/.local/bin` (regular file or symlink) is migrated (its config.toml is moved).
 - macOS: `/Applications/hdsync.app`, or `~/Applications/hdsync.app` if `/Applications` is not writable; the quarantine flag is removed. The app's `Contents/MacOS` folder is added to your PATH (in `~/.bash_profile`, `~/.zshrc`, fish's `conf.d/hdsync.fish` or `~/.profile`) so `hdsync` starts it from a terminal; an old launcher script in `~/.local/bin` is removed.
 
 The installers also associate `.hdsync` project files with hdsync, so double-clicking a project opens it: on Windows per user in the registry (`HKCU\Software\Classes`, without overriding a choice you made in Explorer), on Linux with a MIME type (`~/.local/share/mime/packages/hdsync.xml`) and the `MimeType` of the desktop entry, and on macOS the app declares the file type and is registered with Launch Services.
-
-Options: `--tools` (`-Tools` on Windows, or `$env:HDSYNC_TOOLS = 1` before `irm | iex`) also downloads the tools; `--no-path` (`-NoPath` on Windows) does not touch PATH; `-NoShortcut` skips the shortcuts on Windows. Piping into sh: `curl -fsSL https://pcro.land/hdsync-install | sh -s -- --tools`.
 
 To install by hand, see [Download](#download).
 
