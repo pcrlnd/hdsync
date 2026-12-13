@@ -1,3 +1,8 @@
+# hdsync 0.14.0 - 2026.12.13.:
+- Linux: the window size is remembered on Wayland too
+- installer (Linux, macOS): when the program's folder is only on the running session's PATH and not in the shell's startup file, it is added there, so hdsync is still found after the next login
+- installer: the summary shows the created shortcuts (Linux: the menu entry `hdsync.desktop`; Windows: the Start menu and desktop shortcuts); after adding to PATH the Linux and macOS installer only says to open a new terminal
+
 # hdsync 0.13.0 - 2026.12.12.:
 - scrolling: the picture is drawn 10% wider than the view on both sides, so a small scroll shows finished columns at once instead of an empty strip, and scrolling by a fraction of a pixel reuses the computed columns instead of calculating all of them again
 - documentation: the project file description moved to `docs/project_file.md`; saved projects link to the new place, older projects still open (0.12.0 and older cannot open projects saved by this version)

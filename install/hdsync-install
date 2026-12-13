@@ -16,6 +16,8 @@
 #   --tools        also download ffmpeg, ffprobe and sox (hdsync --get-tools)
 #   --no-path      do not add the program's folder to PATH in the shell's startup
 #                  file (~/.bashrc, ~/.zshrc, fish conf.d/hdsync.fish or ~/.profile)
+#                  Without it, the folder is added unless it is already named in a
+#                  startup file the shell reads (being on the session's PATH is not enough).
 #   -h, --help     show this help
 # (--no-tools is still accepted: skipping the tools is now the default.)
 #
@@ -300,6 +302,7 @@ LOCAL_BIN="$HOME/.local/bin"
 SUMMARY_LOC=''
 HDSYNC=''
 PATH_DIR=''
+SHORTCUT_FILE=''
 
 # put_bin SRC DEST: copy and replace atomically (works while the old one runs)
 put_bin() {
@@ -362,7 +365,7 @@ if [ "$PLATFORM" = linux ]; then
             printf 'MimeType=application/x-hdsync-project;\n'
             printf 'StartupWMClass=hdsync\n'
             [ -z "$ICON_LINE" ] || printf '%s\n' "$ICON_LINE"
-        } >"$APPS_DIR/hdsync.desktop" || add_warn "could not write $APPS_DIR/hdsync.desktop"
+        } >"$APPS_DIR/hdsync.desktop" && SHORTCUT_FILE="$APPS_DIR/hdsync.desktop" || add_warn "could not write $APPS_DIR/hdsync.desktop"
         command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
     fi
     spin_tick
@@ -434,10 +437,73 @@ MARK_END='# <<< hdsync <<<'
 # quote a folder for a POSIX shell: 'a'\''b'
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
-add_to_path() {
-    case ":$PATH:" in
-        *":$PATH_DIR:"*) PATH_NOTE="$C_BY$PATH_DIR$C_0 is already on ${C_BY}PATH$C_0."; return 0 ;;
+# succeeds if file $1 has a line (first non-blank character not '#') that names
+# the folder $PATH_DIR, written as is or with $HOME/, ${HOME}/ or ~/ for the home
+# folder. Fixed-string matching; the folder must not be just the start of a
+# longer name (/x/hdsync-old, /x/hdsync/bin) -- a trailing '/' alone is fine.
+path_in_file() {
+    [ -f "$1" ] || return 1
+    pf_rel=''
+    case "$PATH_DIR" in "$HOME"/*) pf_rel=${PATH_DIR#"$HOME"/} ;; esac
+    HDS_DIR="$PATH_DIR" HDS_REL="$pf_rel" awk '
+        function namech(c) { return c != "" && index("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.", c) > 0 }
+        function has(line, d,   n, p, off, rest, c, c2) {
+            n = length(d); off = 0; rest = line
+            while ((p = index(rest, d)) > 0) {
+                c = substr(line, off + p + n, 1)
+                c2 = substr(line, off + p + n + 1, 1)
+                if (!namech(c) && (c != "/" || (c2 != "/" && !namech(c2)))) return 1
+                off += p; rest = substr(line, off + 1)
+            }
+            return 0
+        }
+        BEGIN { d = ENVIRON["HDS_DIR"]; r = ENVIRON["HDS_REL"] }
+        { l = $0; sub(/^[ \t]+/, "", l) }
+        l == "" || substr(l, 1, 1) == "#" { next }
+        has(l, d) || (r != "" && (has(l, "$HOME/" r) || has(l, "${HOME}/" r) || has(l, "~/" r))) { found = 1; exit }
+        END { exit found ? 0 : 1 }' "$1" 2>/dev/null
+}
+
+# succeeds if any of the given files names the folder (see path_in_file)
+path_in_files() {
+    for pf_f in "$@"; do
+        if path_in_file "$pf_f"; then return 0; fi
+    done
+    return 1
+}
+
+# succeeds if $PATH_DIR is already set up for new shells: named in a startup
+# file the shell reads, or outside $HOME (system-wide setups, e.g.
+# /usr/local/bin, come from system files; the macOS app bundle in
+# /Applications is the exception, hdsync itself has to add that one)
+path_is_permanent() {
+    pp_sys=0
+    case "$PATH_DIR" in
+        /Applications/hdsync.app/*) pp_sys=1 ;;
+        "$HOME"/*) ;;
+        *) return 0 ;;
     esac
+    case "$shname" in
+        zsh)
+            path_in_files "$rc" "$HOME/.zshenv" "$HOME/.zprofile" "$HOME/.zlogin" && return 0
+            pp_zd=${ZDOTDIR:-}
+            if [ -n "$pp_zd" ] && [ "$pp_zd" != "$HOME" ]; then
+                path_in_files "$pp_zd/.zshenv" "$pp_zd/.zprofile" "$pp_zd/.zlogin" "$pp_zd/.zshrc" && return 0
+            fi ;;
+        bash)
+            path_in_files "$rc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile" "$HOME"/.bashrc.d/* && return 0 ;;
+        fish)
+            path_in_files "$rc" "$HOME/.config/fish/config.fish" "$HOME"/.config/fish/conf.d/*.fish && return 0 ;;
+        *)
+            path_in_files "$rc" && return 0 ;;
+    esac
+    if [ "$pp_sys" = 1 ]; then
+        path_in_files /etc/paths /etc/paths.d/* && return 0
+    fi
+    return 1
+}
+
+add_to_path() {
     shname=$(basename "${SHELL:-sh}")
     rc_fish=0
     case "$shname" in
@@ -445,6 +511,17 @@ add_to_path() {
         bash) if [ "$PLATFORM" = macos ]; then rc="$HOME/.bash_profile"; else rc="$HOME/.bashrc"; fi ;;
         fish) rc="$HOME/.config/fish/conf.d/hdsync.fish"; rc_fish=1 ;;
         *)    rc="$HOME/.profile" ;;
+    esac
+    on_path=0
+    case ":$PATH:" in
+        *":$PATH_DIR:"*)
+            on_path=1
+            # the running session has it, but that may be left over from a
+            # startup file entry that is gone: only trust a permanent setup
+            if path_is_permanent; then
+                PATH_NOTE="$C_BY$PATH_DIR$C_0 is already on ${C_BY}PATH$C_0."
+                return 0
+            fi ;;
     esac
     qdir=$(sq "$PATH_DIR")
     if [ -f "$rc" ] && grep -qF "$MARK_BEGIN" "$rc"; then
@@ -468,10 +545,8 @@ add_to_path() {
         printf '%s\n' "$MARK_END"
     } >>"$rc"
     PATH_NOTE="Added $C_BY$PATH_DIR$C_0 to ${C_BY}PATH$C_0 in $C_BY$rc$C_0."
-    if [ "$rc_fish" = 1 ]; then
-        PATH_NOTE="$PATH_NOTE Open a new terminal, or run: set -gx PATH $qdir \$PATH"
-    else
-        PATH_NOTE="$PATH_NOTE Open a new terminal, or run: export PATH=$qdir:\"\$PATH\""
+    if [ "$on_path" = 0 ]; then
+        PATH_NOTE="$PATH_NOTE Open a new terminal."
     fi
 }
 
@@ -517,6 +592,9 @@ fi
 # ---- summary ---------------------------------------------------------------
 
 printf '  %sInstalled: %s%s%s%s\n' "$C_D" "$C_0" "$C_BY" "$SUMMARY_LOC" "$C_0"
+if [ -n "$SHORTCUT_FILE" ]; then
+    printf '  %sShortcut:  %s%s%s%s\n' "$C_D" "$C_0" "$C_BY" "$SHORTCUT_FILE" "$C_0"
+fi
 printf '  %sPATH:      %s%s\n' "$C_D" "$C_0" "$PATH_NOTE"
 say ""
 if [ "$PLATFORM" = linux ]; then

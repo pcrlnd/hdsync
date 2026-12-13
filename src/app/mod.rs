@@ -1526,7 +1526,9 @@ impl PitchApp {
     }
 
     fn save_config(&mut self, ctx: &egui::Context, force: bool) {
-        if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+        // Not `inner_rect`: it is None on Wayland, which never reports window positions.
+        let size = ctx.input(|i| if i.viewport().minimized == Some(true) { None } else { i.raw.screen_rect });
+        if let Some(rect) = size {
             // Points shrink with the zoom factor; store the size at 100% so it is the same physical size after a restart.
             let zoom = ctx.zoom_factor();
             self.cfg.window_width = (rect.width() * zoom).round();

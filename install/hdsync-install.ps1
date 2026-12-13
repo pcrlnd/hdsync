@@ -359,18 +359,23 @@ function Invoke-Install {
     Step-Spin
 
     # ---- Start menu and desktop shortcuts (failures are ignored) -------------
+    $shortcuts = @()
     if (-not $skipShortcut) {
         try {
             $programs = [Environment]::GetFolderPath('Programs')
             if ($programs) {
                 if (-not (Test-Path -LiteralPath $programs)) { New-Item -ItemType Directory -Path $programs -Force | Out-Null }
-                New-HdsyncShortcut (Join-Path $programs 'hdsync.lnk') $dest $installDir
+                $lnk = Join-Path $programs 'hdsync.lnk'
+                New-HdsyncShortcut $lnk $dest $installDir
+                $shortcuts += $lnk
             }
         } catch { }
         try {
             $desktopDir = [Environment]::GetFolderPath('Desktop')
             if ($desktopDir -and (Test-Path -LiteralPath $desktopDir)) {
-                New-HdsyncShortcut (Join-Path $desktopDir 'hdsync.lnk') $dest $installDir
+                $lnk = Join-Path $desktopDir 'hdsync.lnk'
+                New-HdsyncShortcut $lnk $dest $installDir
+                $shortcuts += $lnk
             }
         } catch { }
     }
@@ -428,6 +433,11 @@ function Invoke-Install {
 
     # ---- summary ------------------------------------------------------------
     Write-Segments @(@('  Installed: ', 'gray'), @($dest, 'bold-yellow'))
+    $shortcutLabel = '  Shortcut:  '
+    foreach ($lnk in $shortcuts) {
+        Write-Segments @(@($shortcutLabel, 'gray'), @($lnk, 'bold-yellow'))
+        $shortcutLabel = ' ' * 13
+    }
     Write-Segments (@(, @('  PATH:      ', 'gray')) + $pathSegs)
     Write-Host ''
     Write-Host 'Start it from the Start menu or the desktop, or from a terminal: hdsync [original] [second track]'
