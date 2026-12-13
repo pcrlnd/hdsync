@@ -5,13 +5,13 @@
 Windows (PowerShell):
 
 ```powershell
-irm https://pcro.land/hdsync-install.ps1 | iex
+irm https://pcro.land/hdsync.ps1 | iex
 ```
 
 Linux / macOS:
 
 ```sh
-curl -fsSL https://pcro.land/hdsync-install | sh
+curl -fsSL https://pcro.land/hdsync | sh
 ```
 
 The scripts download the latest release from GitHub (checking its SHA-256) and install it. They do not download ffmpeg, ffprobe and sox: do that later with `hdsync --get-tools` or in the app (Tools > Tools setup). Run the command again to update. They never use sudo.

@@ -1,6 +1,6 @@
 # hdsync installer for Windows (Windows PowerShell 5.1 and PowerShell 7).
 #
-#   irm https://pcro.land/hdsync-install.ps1 | iex
+#   irm https://pcro.land/hdsync.ps1 | iex
 #
 # Downloads the latest hdsync release from GitHub (and verifies its SHA-256
 # when GitHub lists one) and installs it. ffmpeg, ffprobe and sox are not

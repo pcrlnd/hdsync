@@ -11,13 +11,13 @@ Sync a dub to the original audio track: compare them on an overlaid spectrogram 
 Windows (PowerShell):
 
 ```powershell
-irm https://pcro.land/hdsync-install.ps1 | iex
+irm https://pcro.land/hdsync.ps1 | iex
 ```
 
 Linux / macOS:
 
 ```sh
-curl -fsSL https://pcro.land/hdsync-install | sh
+curl -fsSL https://pcro.land/hdsync | sh
 ```
 
 Options, install locations and manual downloads: [docs/install.md](docs/install.md).

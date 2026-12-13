@@ -1,7 +1,7 @@
 #!/bin/sh
 # hdsync installer for Linux (x86-64) and macOS.
 #
-#   curl -fsSL https://pcro.land/hdsync-install | sh
+#   curl -fsSL https://pcro.land/hdsync | sh
 #
 # Downloads the latest hdsync release from GitHub (and verifies its SHA-256
 # when GitHub lists one) and installs it. ffmpeg, ffprobe and sox are not
@@ -155,7 +155,7 @@ case "$OS" in
         PLATFORM=macos
         ASSET=hdsync-macos-universal.zip
         ;;
-    *) die "unsupported system '$OS' (this script supports Linux and macOS; on Windows use hdsync-install.ps1)" ;;
+    *) die "unsupported system '$OS' (this script supports Linux and macOS; on Windows: irm https://pcro.land/hdsync.ps1 | iex)" ;;
 esac
 
 # ---- tools -----------------------------------------------------------------
