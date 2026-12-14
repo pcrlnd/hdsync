@@ -691,6 +691,13 @@ fn spawn(name: &'static str, cmd: &mut std::process::Command) -> Result<Proc, St
     cmd.spawn().map(|c| Proc::new(name, c)).map_err(|e| format!("cannot run {name}: {e}"))
 }
 
+/// The length of the output in frames, for the progress: the output ends where the last segment ends, at the
+/// tail or the end of the track (`source_len`, seconds of the stretched second track), at the segment's offset.
+fn expected_frames(edit: &Edit, source_len: f64, rate: u32) -> u64 {
+    let end = edit.tail.map_or(source_len, |t| t.min(source_len));
+    (end * rate as f64 - (edit.offsets.last().copied().unwrap_or(0.0) * rate as f64).round()).max(0.0) as u64
+}
+
 /// Starts the export on a thread. The result is the length of the written file in seconds.
 pub fn start(tools: &Tools, job: Job, ctx: eframe::egui::Context) -> Result<Running, String> {
     let rate = job.stream.sample_rate;
@@ -716,7 +723,7 @@ pub fn start(tools: &Tools, job: Job, ctx: eframe::egui::Context) -> Result<Runn
     let speed = if stretch.is_some() { job.factor } else { 1.0 };
     let estimate = job
         .duration
-        .map(|d| (d / speed * rate as f64 - (job.edit.offsets.last().copied().unwrap_or(0.0) * rate as f64).round()).max(0.0) as u64)
+        .map(|d| expected_frames(&job.edit, d / speed, rate))
         .unwrap_or(0);
     let progress = Arc::new(Progress::default());
     let (tx, rx) = crossbeam_channel::bounded(1);
@@ -1111,14 +1118,14 @@ mod tests {
             println!("skipped: ffmpeg not found");
             return;
         };
-        let edit = Edit { cuts: vec![4.0], offsets: vec![-0.1, 0.25], gaps: vec![GapFill::default()], original_fx: Default::default() };
+        let edit = Edit { cuts: vec![4.0], resume: vec![4.0], head: None, tail: None, offsets: vec![-0.1, 0.25], gaps: vec![GapFill::default()], original_fx: Default::default() };
         let job = Job { input: input.clone(), stream: stream.clone(), mode: StretchMode::Untouched, factor: 1.0, edit, output: dir.join("untouched.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default() };
         let seconds = export(&tools, job);
         assert_eq!((seconds * 48000.0).round() as i64, 480_000 - 12_000);
 
         if tools.sox.is_some() {
             let factor = (24000.0 / 1001.0) / 25.0;
-            let edit = Edit { cuts: vec![5.0], offsets: vec![0.5, 0.2], gaps: vec![GapFill::default()], original_fx: Default::default() };
+            let edit = Edit { cuts: vec![5.0], resume: vec![5.0], head: None, tail: None, offsets: vec![0.5, 0.2], gaps: vec![GapFill::default()], original_fx: Default::default() };
             let job = Job { input, stream, mode: StretchMode::Resample, factor, edit, output: dir.join("resample.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default() };
             let seconds = export(&tools, job);
             assert!((seconds - (10.0 / factor - 0.2)).abs() < 0.002, "{seconds}");
@@ -1226,7 +1233,7 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
             stream: stream.clone(),
             mode: StretchMode::Untouched,
             factor: 1.0,
-            edit: Edit { cuts: vec![], offsets: vec![0.0], gaps: vec![], original_fx: Default::default() },
+            edit: Edit { cuts: vec![], resume: vec![], head: None, tail: None, offsets: vec![0.0], gaps: vec![], original_fx: Default::default() },
             output: dir.join(name),
             duration: Some(10.0),
             original: None,
@@ -1343,13 +1350,13 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
 
     #[test]
     fn project_text_parses_back() {
-        let edit = Edit { cuts: vec![2.0], offsets: vec![0.25, -0.1], gaps: vec![GapFill { mode: GapMode::Repeat, fade: 0.01, crossfade: 0.3 }], original_fx: Default::default() };
+        let edit = Edit { cuts: vec![2.0], resume: vec![2.0], head: None, tail: None, offsets: vec![0.25, -0.1], gaps: vec![GapFill { mode: GapMode::Repeat, fade: 0.01, crossfade: 0.3, repeat_crossfade: 0.02, repeats: 1 }], original_fx: Default::default() };
         let stream = AudioStream { audio_index: 1, codec: "flac".into(), channels: 2, sample_rate: 48000, layout: String::new(), profile: String::new(), language: String::new(), title: String::new(), duration: None };
         let orig = AudioStream { audio_index: 2, ..stream.clone() };
         let job = Job { input: std::env::temp_dir().join("b.mkv"), stream, mode: StretchMode::Resample, factor: 25.0 / 24.0, edit: edit.clone(), output: "o.wav".into(), duration: None, original: Some((std::env::temp_dir().join("a.mkv"), orig)), fill_downmix: None, original_mix: None, settings: Settings::default() };
         let p = crate::project::parse(&project_text(&job, &meta())).unwrap();
         assert_eq!(p.edit.cuts, edit.cuts);
-        assert_eq!(p.edit.gaps, vec![GapFill { mode: GapMode::Repeat, ..GapFill::default() }]);
+        assert_eq!(p.edit.gaps, vec![GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.02, ..GapFill::default() }]);
         assert!(p.edit.offsets.iter().zip(&edit.offsets).all(|(a, b)| (a - b).abs() < 1e-12));
         assert_eq!((p.second.1, p.original.as_ref().map(|o| o.1)), (1, Some(2)));
         assert_eq!((p.stretch_mode, p.fps_in.as_str(), p.fps_out.as_str(), p.pos), (StretchMode::Resample, "25", "24000/1001", 12.5));
@@ -1363,7 +1370,7 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
 
     #[test]
     fn project_text_has_only_the_project_data() {
-        let edit = Edit { cuts: vec![2.0], offsets: vec![0.0, -0.5], gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.02, ..GapFill::default() }], original_fx: Default::default() };
+        let edit = Edit { cuts: vec![2.0], resume: vec![2.0], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.02, ..GapFill::default() }], original_fx: Default::default() };
         let stream = AudioStream { audio_index: 0, codec: "flac".into(), channels: 2, sample_rate: 48000, layout: String::new(), profile: String::new(), language: String::new(), title: String::new(), duration: None };
         let job = Job { input: "a.mkv".into(), stream, mode: StretchMode::Untouched, factor: 1.0, edit, output: "o.wav".into(), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default() };
         let text = project_text(&job, &meta());
@@ -1399,7 +1406,7 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
             stream: stream.clone(),
             mode: StretchMode::Untouched,
             factor: 1.0,
-            edit: Edit { cuts: vec![4.0], offsets: vec![0.0, -1.0], gaps: vec![fill], original_fx: Default::default() },
+            edit: Edit { cuts: vec![4.0], resume: vec![4.0], head: None, tail: None, offsets: vec![0.0, -1.0], gaps: vec![fill], original_fx: Default::default() },
             output: dir.join(name),
             duration: Some(10.0),
             original,
@@ -1437,5 +1444,30 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
         assert_eq!(dolby_pan("", 2), None);
         assert_eq!(dolby_pan("5.1", 8), None);
         assert_eq!(dolby_pan("5.1", 3), None);
+    }
+
+    #[test]
+    fn expected_length_follows_the_tail_and_the_shifted_segments() {
+        let plain = Edit::new(0.0);
+        assert_eq!(expected_frames(&plain, 10.0, 1000), 10_000);
+        let mut e = Edit::new(0.0);
+        e.split(2.0, 0.01, GapFill::default()).unwrap();
+        e.split(4.0, 0.01, GapFill::default()).unwrap();
+        // Deleting the middle segment with shift: 2 s shorter; without: the same length.
+        let mut closed = e.clone();
+        closed.delete_segment(1, true, 10.0).unwrap();
+        assert_eq!(expected_frames(&closed, 10.0, 1000), 8_000);
+        let mut open = e.clone();
+        open.delete_segment(1, false, 10.0).unwrap();
+        assert_eq!(expected_frames(&open, 10.0, 1000), 10_000);
+        // The last one: the output ends at the tail (4 s), but not after the end of the track.
+        let mut last = e.clone();
+        last.delete_segment(2, true, 10.0).unwrap();
+        assert_eq!(expected_frames(&last, 10.0, 1000), 4_000);
+        assert_eq!(expected_frames(&last, 3.0, 1000), 3_000);
+        // The first one with shift: 2 s shorter.
+        let mut first = e.clone();
+        first.delete_segment(0, true, 10.0).unwrap();
+        assert_eq!(expected_frames(&first, 10.0, 1000), 8_000);
     }
 }

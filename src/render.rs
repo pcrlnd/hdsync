@@ -49,6 +49,9 @@ pub struct View {
     /// Visible part of the frequency axis in normalised axis space (0 = low end, 1 = fmax).
     pub u_lo: f64,
     pub u_hi: f64,
+    /// Which tracks the picture shows: a hidden track is drawn as if it were not loaded (spectrogram, level meter
+    /// and waveform). The original's fills of gaps belong to the second track and follow it.
+    pub shown: [bool; 2],
 }
 
 /// Source time of the second track shown at timeline time `t`, read with segment `offset`.
@@ -395,7 +398,7 @@ fn column_parts<'a>(
     }
     let mut gains = Vec::new();
     view.edit.gains(t, &mut gains);
-    let mut parts: Vec<PartReq> = gains.into_iter().map(|(k, g)| part(g, view.edit.offsets[k])).collect();
+    let mut parts: Vec<PartReq> = gains.into_iter().map(|(v, g)| part(g, view.edit.voice_offset(v))).collect();
     let fill = fill_gain(view, env, t);
     if let (Some(orig), true) = (original, fill > 0.0) {
         let rate0 = orig.rate();
@@ -425,7 +428,7 @@ fn preload(cache: &ColumnCache, req: &Request, abort: &(dyn Fn() -> bool + Sync)
     // Nearest to the picture first, so an abandoned preload still covers the first scrolled pixels.
     let positions: Vec<i64> = (0..extra).flat_map(|i| [-1 - i, cols as i64 + i]).collect();
     for track in 0..2 {
-        let Some(src) = req.tracks[track].as_ref() else { continue };
+        let Some(src) = req.tracks[track].as_ref().filter(|_| view.shown[track]) else { continue };
         for batch in positions.chunks(64) {
             if abort() {
                 return;
@@ -497,8 +500,8 @@ fn wave_column(
     } else {
         let mut gains = Vec::new();
         view.edit.gains(t, &mut gains);
-        for (k, g) in gains {
-            let off = view.edit.offsets[k];
+        for (v, g) in gains {
+            let off = view.edit.voice_offset(v);
             add(g, src, sum, view.source_time(track, t - half, off) * rate, view.source_time(track, t + half, off) * rate);
         }
         let fill = fill_gain(view, env, t);
@@ -541,14 +544,19 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
             continue;
         };
         src.cancel_queued();
-        // Only the waveform is shown: no spectra are needed.
+        // Only the waveform is shown, or this track is hidden: no spectra are needed.
         if top_rows == 0 {
             slots[track] = (0..cols).map(|_| Vec::new()).collect();
             continue;
         }
         let rate = src.rate();
         let n = spectrum::fft_size(rate, view.window_ms);
+        // The row map of a hidden original is still needed: the second track's fills read the original's bins with it.
         maps[track] = row_map(view, req.spec_rows, n, rate);
+        if !view.shown[track] {
+            slots[track] = (0..cols).map(|_| Vec::new()).collect();
+            continue;
+        }
         slots[track] = (0..cols)
             .into_par_iter()
             .map(|c| {
@@ -582,7 +590,7 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
         let orig = req.tracks[0].as_deref().zip(sums[0].as_deref());
         for track in 0..2 {
             wave[track] = match (req.tracks[track].as_deref(), sums[track].as_deref()) {
-                (Some(src), Some(sum)) => (0..cols)
+                (Some(src), Some(sum)) if view.shown[track] => (0..cols)
                     .into_par_iter()
                     .map(|c| wave_column(view, track, view.column_time(c, cols), (src, sum), orig, env_ref))
                     .collect(),
@@ -636,7 +644,7 @@ fn render(cache: &ColumnCache, req: &Request) -> Output {
         slots[0]
             .iter()
             .enumerate()
-            .map(|(c, s)| env_level(s, original_gain(view, env_ref, view.column_time(c, cols))))
+            .map(|(c, s)| if view.shown[0] { env_level(s, original_gain(view, env_ref, view.column_time(c, cols))) } else { 0.0 })
             .collect(),
         slots[1].iter().map(|s| env_level(s, 1.0)).collect(),
     ];
@@ -850,6 +858,7 @@ mod tests {
             pane_order: [0, 1, 2],
             u_lo: 0.0,
             u_hi: 1.0,
+            shown: [true, true],
         }
     }
 
@@ -860,6 +869,77 @@ mod tests {
     fn column(out: &Output, c: usize) -> Vec<Color32> {
         let w = out.image.resolution()[0];
         (0..out.image.resolution()[1]).map(|y| out.image.pixels()[y * w + c]).collect()
+    }
+
+    #[test]
+    fn columns_in_a_repeat_gap_read_the_copy() {
+        use crate::cut::{GapFill, GapMode};
+        let tracks = mem_tracks();
+        let mut view = mem_view(1.0);
+        let fill = GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.1, ..GapFill::default() };
+        // Gap from 1.0 s to 1.5 s; the copy is read with offset -0.6 s.
+        view.edit = Edit { cuts: vec![1.0], resume: vec![1.0], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default() };
+        let src = tracks[1].as_ref().unwrap();
+        let parts = column_parts(&view, 1, 1.25, src.as_ref(), None, None);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].gain, 1.0);
+        assert!((parts[0].center - 0.65 * 16000.0).abs() < 1e-6, "{}", parts[0].center);
+        // In the crossfade out of the copy both the copy and the right segment are read.
+        assert_eq!(column_parts(&view, 1, 1.55, src.as_ref(), None, None).len(), 2);
+    }
+
+    fn hidden_req(pos: f64, cols: usize, tracks: &Tracks, shown: [bool; 2]) -> Request {
+        let mut req = mem_req(pos, cols, tracks);
+        req.view.shown = shown;
+        req
+    }
+
+    #[test]
+    fn hidden_track_renders_like_a_missing_one() {
+        let tracks = mem_tracks();
+        let cache = ColumnCache::default();
+        for (hidden, only) in [(0usize, 1usize), (1, 0)] {
+            let mut shown = [true, true];
+            shown[hidden] = false;
+            let mut lone: Tracks = [None, None];
+            lone[only] = tracks[only].clone();
+            let a = render(&cache, &hidden_req(8.0, 100, &tracks, shown));
+            let b = render(&ColumnCache::default(), &mem_req(8.0, 100, &lone));
+            assert_eq!(a.image.pixels(), b.image.pixels(), "hidden {hidden}");
+            assert!(a.complete);
+            // Showing it again changes the picture.
+            let c = render(&cache, &mem_req(8.0, 100, &tracks));
+            assert_ne!(a.image.pixels(), c.image.pixels());
+        }
+    }
+
+    #[test]
+    fn hidden_original_keeps_the_fill_of_a_gap() {
+        use crate::cut::{GapFill, GapMode};
+        let tracks = mem_tracks();
+        let fill = GapFill { mode: GapMode::Original, crossfade: 0.2, ..GapFill::default() };
+        let edit = Edit { cuts: vec![8.0], resume: vec![8.0], head: None, tail: None, offsets: vec![0.0, -1.0], gaps: vec![fill], original_fx: Default::default() };
+        let render_with = |tracks: &Tracks, shown: [bool; 2]| {
+            let mut req = hidden_req(8.5, 100, tracks, shown);
+            req.view.edit = edit.clone();
+            render(&ColumnCache::default(), &req)
+        };
+        // The centre column is inside the gap: only the original's fill is audible there.
+        let only_second = render_with(&[None, tracks[1].clone()], [true, true]);
+        let hidden = render_with(&tracks, [false, true]);
+        let shown = render_with(&tracks, [true, true]);
+        let spec = |o: &Output| column(o, 50)[..40].to_vec();
+        assert_ne!(spec(&hidden), spec(&only_second), "the fill is still drawn");
+        // The original's own part is not drawn: with it the picture differs.
+        assert_ne!(spec(&hidden), spec(&shown));
+        // Away from the gap there is no fill: the hidden original draws nothing, like the second track alone.
+        let away = |tracks: &Tracks, shown: [bool; 2]| {
+            let mut req = hidden_req(4.0, 100, tracks, shown);
+            req.view.edit = edit.clone();
+            render(&ColumnCache::default(), &req).image.pixels().to_vec()
+        };
+        assert_eq!(away(&tracks, [false, true]), away(&[None, tracks[1].clone()], [true, true]));
+        assert_ne!(away(&tracks, [false, true]), away(&tracks, [true, true]));
     }
 
     #[test]
@@ -960,6 +1040,7 @@ mod tests {
             pane_order: [0, 1, 2],
             u_lo: 0.0,
             u_hi: 1.0,
+            shown: [true, true],
         };
         let req = Request { generation: 1, cols: 1600, spec_rows: 700, env_rows: 90, wave_rows: 0, view, tracks };
         let cold_start = Instant::now();
@@ -1012,6 +1093,7 @@ mod tests {
                 pane_order: [0, 1, 2],
                 u_lo: 0.0,
                 u_hi: 1.0,
+                shown: [true, true],
             };
             let req = Request { generation: 1, cols, spec_rows, env_rows: 0, wave_rows: 0, view, tracks: tracks.clone() };
             let out = render(&cache, &req);

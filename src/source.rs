@@ -161,14 +161,30 @@ pub fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("hdsync")
 }
 
+/// What identifies a file for the cache name: canonical path, length and modified time. Taken once when the
+/// file is opened (on a background thread: it touches the disk) and kept with the track.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FileId {
+    canonical: PathBuf,
+    len: Option<u64>,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileId {
+    pub fn of(path: &Path) -> Self {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let meta = std::fs::metadata(path).ok();
+        Self { canonical, len: meta.as_ref().map(|m| m.len()), modified: meta.and_then(|m| m.modified().ok()) }
+    }
+}
+
 /// Hasher seeded with what identifies the audio stream of a file (path, size, modified time, stream index).
-fn file_hasher(path: &Path, stream: &AudioStream) -> std::collections::hash_map::DefaultHasher {
+fn file_hasher(id: &FileId, stream: &AudioStream) -> std::collections::hash_map::DefaultHasher {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canonical.hash(&mut h);
-    if let Ok(meta) = std::fs::metadata(path) {
-        meta.len().hash(&mut h);
-        if let Ok(modified) = meta.modified() {
+    id.canonical.hash(&mut h);
+    if let Some(len) = id.len {
+        len.hash(&mut h);
+        if let Some(modified) = id.modified {
             modified.hash(&mut h);
         }
     }
@@ -204,8 +220,8 @@ impl MatchTo {
     }
 }
 
-fn cache_file(path: &Path, stream: &AudioStream, rate: u32, matched: Option<&MatchTo>) -> PathBuf {
-    let mut h = file_hasher(path, stream);
+fn cache_file(path: &Path, id: &FileId, stream: &AudioStream, rate: u32, matched: Option<&MatchTo>) -> PathBuf {
+    let mut h = file_hasher(id, stream);
     match matched {
         None => (rate, "s16le-mono-v1").hash(&mut h),
         Some(m) => (rate, "matched-v1", m).hash(&mut h),
@@ -292,8 +308,8 @@ fn le_to_i16(bytes: &[u8], out: &mut Vec<i16>) {
     out.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
 }
 
-/// Starts decoding (or loading the cached mixdown of) `path` in the background.
-/// With `matched`, the file is first brought to those channels like the export does (see `decode_upfront`).
+/// Like `start_upfront_id`, taking the file's identity from the disk now.
+#[cfg(test)]
 pub fn start_upfront(
     tools: &Tools,
     path: &Path,
@@ -301,8 +317,22 @@ pub fn start_upfront(
     matched: Option<MatchTo>,
     ctx: &egui::Context,
 ) -> Arc<PcmSource> {
+    start_upfront_id(tools, path, &FileId::of(path), stream, matched, ctx)
+}
+
+/// Starts decoding (or loading the cached mixdown of) `path` in the background; `id` is the file's identity
+/// taken earlier (see `FileId`), so nothing but the small cache file is touched here.
+/// With `matched`, the file is first brought to those channels like the export does (see `decode_upfront`).
+pub fn start_upfront_id(
+    tools: &Tools,
+    path: &Path,
+    id: &FileId,
+    stream: &AudioStream,
+    matched: Option<MatchTo>,
+    ctx: &egui::Context,
+) -> Arc<PcmSource> {
     let rate = if stream.sample_rate == 0 { 48_000 } else { stream.sample_rate };
-    let cache = cache_file(path, stream, rate, matched.as_ref());
+    let cache = cache_file(path, id, stream, rate, matched.as_ref());
     let cached = cache_info(&cache, rate);
     let cached_len = cached.map(|(_, n)| n);
     let total = cached_len.or_else(|| stream.duration.map(|d| (d * rate as f64).round() as u64));

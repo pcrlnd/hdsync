@@ -126,6 +126,7 @@ mod tests {
             pane_order: [0, 1, 2],
             u_lo: 0.0,
             u_hi: 1.0,
+            shown: [true, true],
         };
         let mut rows: Vec<(String, f64, f64)> = Vec::new();
         for mode in [StretchMode::Resample, StretchMode::TimeStretch, StretchMode::Untouched] {

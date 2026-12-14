@@ -26,10 +26,11 @@ Options, install locations and manual downloads: [docs/install.md](docs/install.
 
 - compares a dub to the original audio with overlaid spectrogram, levels and waveform
 - fixes speed differences (PAL, NTSC, 24 or any custom frame rate) with resampling or pitch-preserving time-stretch
-- sets the delay by hand or searches for it, and plays both tracks together or original left / dub right to check
-- cuts the dub so each part can be moved separately, with different ways to fill the gaps:
+- sets the delay by hand or searches for it, and plays both tracks together or original left / dub right to check, for 5 s or (Space) until stopped, with edits heard while it plays
+- shows the picture of files with video in mpv (started by hdsync and kept in sync with the sound, also following what you do in mpv) or in a built-in window, moving in sync with the sound while playing (V)
+- cuts the dub so each part can be moved or deleted separately, with different ways to fill the gaps:
   - silence with configurable fade-in/fade-out
-  - repeating the dub from before the gap, with crossfade
+  - repeating the dub from before the gap, with configurable crossfade and number of repeats
   - the original audio with configurable crossfades; its gain and DRC can be matched to the dub with one click
 - exports to WAV, FLAC, AC-3, E-AC-3, AAC or Opus, with optional peak or LUFS normalization
 - saves the work as a project file to continue later

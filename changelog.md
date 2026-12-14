@@ -1,3 +1,15 @@
+# hdsync 0.16.0 - 2026.12.14.:
+- gaps filled with Repeat: the audio before the gap is now copied into it with a crossfade at both ends, like the fill from the original (before, the next segment was started earlier, with one crossfade at the start of the gap); the crossfade can be set per gap and for new gaps (0 to 2000 ms, default 10 ms; it was fixed at 5 ms). Projects made by older versions keep their 5 ms, but their Repeat gaps use the new method too
+- gaps filled with Repeat: the number of repeats can be set (default 1): the copied audio gets shorter and plays that many times, crossfaded each time (110 ms gap, 10 ms crossfade, 2 repeats: the last 70 ms twice); it is limited so that the crossfades do not overlap, and raising the crossfade lowers it when needed
+- gaps filled with silence: the default fade-out and fade-in is 10 ms instead of 5 ms; a saved setting that is still the old default changes to 10 ms too
+- each track can be hidden in the spectrogram, level meter and waveform with the eye on its label; H or the View menu does the same (H: the original); gaps filled from the original stay visible, and playback and export do not change
+- segments can be deleted: Del removes the segment under the mouse and leaves a gap, Shift+Del also moves the segments after it earlier by its length; both are in the Edit menu too. Removing a cut moved from Del to Ctrl+Del. Projects with deleted segments do not open in 0.15.0 and older
+- video preview (View menu or V) when the original has video: it opens in mpv, muted, with the sound from hdsync; both timelines stay together: jumping, pausing and playing in mpv does the same in hdsync, and moving the position line moves mpv. No files are needed in mpv's folder; mpv is found in PATH or can be set in Tools setup
+- built-in video player for when mpv is not installed (or chosen in Tools setup): a separate window that keeps the shape of the video, in sync with the sound; the last picture stays when playback stops. Decodes on the graphics card, or on the processor if that fails or is chosen. It also shows the second track's video if only that has one
+- files and projects are opened in the background, so the window no longer freezes while a slow disk is read
+- Space plays from the position line until it is stopped (or the end is reached); the position line follows, and changes to cuts and delays are heard while it plays
+- Windows: a larger sound buffer (80 ms) and a higher priority for the sound, so playback has no gaps while the picture is being redrawn
+
 # hdsync 0.15.0 - 2026.12.13.:
 - everything kept for the program's old name, pitchcompare, is gone: `.pitchcompare` projects no longer open, the old cache folder is not taken over, and `pitchcompare` is no longer accepted as a `color_scheme` (`.hdsync` projects of every version still open)
 - releases only contain the three hdsync files; pitchcompare 0.8.0 and older can no longer update themselves, install hdsync instead

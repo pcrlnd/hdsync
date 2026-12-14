@@ -3,15 +3,23 @@
 //! second track delayed and stretched as shown), Shift+P only the original.
 
 use crate::config::StretchMode;
-use crate::cut::Edit;
+use crate::cut::{Edit, Voice};
 use crate::drc::GainCurve;
 use crate::source::SampleSource;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use crossbeam_channel::{Receiver, Sender};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Default playback length in seconds.
 pub const DEFAULT_SECONDS: f64 = 5.0;
+
+/// Time-stretch of a repeat copy: how much of the second track before and after the copy's audible part is
+/// stretched along (the first half window of a stretch is not at full level, so it must stay unheard).
+pub(crate) const STRETCH_PRE: f64 = 0.05;
+pub(crate) const STRETCH_POST: f64 = 0.02;
 
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,6 +29,7 @@ pub enum Which {
     Second,
 }
 
+#[derive(Clone)]
 pub struct Request {
     pub tracks: [Option<Arc<dyn SampleSource>>; 2],
     /// Position on the original, seconds.
@@ -28,7 +37,7 @@ pub struct Request {
     pub seconds: f64,
     pub out_rate: u32,
     pub which: Which,
-    /// The segments of the second track: segment `k` is read at `(t + offsets[k]) * ratio` (`t + offsets[k]` when untouched).
+    /// The segments of the second track (and the copies of repeat gaps): segment `k` is read at `(t + offsets[k]) * ratio` (`t + offsets[k]` when untouched).
     pub edit: Edit,
     pub ratio: f64,
     pub mode: StretchMode,
@@ -55,13 +64,32 @@ pub fn render(req: &Request) -> Vec<[f32; 2]> {
         mono[0] = if fill_heard { orig.clone() } else { orig.take() };
     }
     if let Some(src) = req.tracks[1].as_ref().filter(|_| want(1)) {
-        // Every segment that is audible somewhere in this stretch, with its gain at each sample.
+        // Every voice (segment or repeat copy) that is audible somewhere in this stretch, with its gain at each
+        // sample; each is computed only over the part of the buffer where it can be heard.
         let mut sum = vec![0f32; n];
-        for k in req.edit.segments_in(req.start, req.start + req.seconds) {
-            let buf = render_second(req, src.as_ref(), req.edit.offsets[k], n);
-            for (i, (o, v)) in sum.iter_mut().zip(&buf).enumerate() {
-                let g = req.edit.gain(k, req.start + i as f64 / req.out_rate as f64);
-                *o += v * g as f32;
+        let rate = req.out_rate as f64;
+        for voice in req.edit.voices_in(req.start, req.start + req.seconds) {
+            let (lo, hi) = req.edit.voice_range(voice);
+            // The time-stretch of a copy runs over its own part of the buffer, with room before and after for
+            // the stretch to settle (the other voices need no more than a few samples for the resampler).
+            let (pre, post) = match (req.mode, voice) {
+                (StretchMode::TimeStretch, Voice::Repeat { .. }) => (STRETCH_PRE, STRETCH_POST),
+                _ => (0.0, 0.0),
+            };
+            let from = (((lo - req.start - pre) * rate).floor() - 2.0).clamp(0.0, n as f64) as usize;
+            let to = (((hi - req.start + post) * rate).ceil() + 3.0).clamp(0.0, n as f64) as usize;
+            if from >= to {
+                continue;
+            }
+            // The time-stretch of the segments stays over the whole buffer, as it always was.
+            let partial = req.mode != StretchMode::TimeStretch || matches!(voice, Voice::Repeat { .. });
+            let part = if partial { from..to } else { 0..n };
+            let whole = part == (0..n);
+            let buf = render_second(req, src.as_ref(), req.edit.voice_offset(voice), part.clone(), whole);
+            // Where the voice has no gain it is not heard, so only its audible part is added.
+            for i in from..to {
+                let g = req.edit.voice_gain(voice, req.start + i as f64 / rate);
+                sum[i] += buf[i - part.start] * g as f32;
             }
         }
         if let (Some(orig), Some(mix)) = (orig.as_ref().filter(|_| fill_heard), req.tracks[0].as_ref()) {
@@ -103,16 +131,19 @@ pub fn render(req: &Request) -> Vec<[f32; 2]> {
         .collect()
 }
 
-/// The second track read with one offset, as `n` mono samples at `out_rate`.
-fn render_second(req: &Request, src: &dyn SampleSource, offset: f64, n: usize) -> Vec<f32> {
+/// The second track read with one offset, as the mono samples `part` of the buffer at `out_rate`. Time-stretch
+/// stretches the part on its own unless `whole` (the part is the whole buffer).
+pub(crate) fn render_second(req: &Request, src: &dyn SampleSource, offset: f64, part: std::ops::Range<usize>, whole: bool) -> Vec<f32> {
     let t0 = req.start + offset;
     match req.mode {
-        StretchMode::Untouched => read_resampled(src, t0, 1.0, n, req.out_rate),
-        StretchMode::Resample => read_resampled(src, t0 * req.ratio, req.ratio, n, req.out_rate),
+        StretchMode::Untouched => read_resampled_part(src, t0, 1.0, part, req.out_rate),
+        StretchMode::Resample => read_resampled_part(src, t0 * req.ratio, req.ratio, part, req.out_rate),
         StretchMode::TimeStretch => {
             // Read at the source's rate, stretch to the output length, then resample.
+            let (t0, seconds) = if whole { (t0, req.seconds) } else { (t0 + part.start as f64 / req.out_rate as f64, part.len() as f64 / req.out_rate as f64) };
+            let n = part.len();
             let rate = src.rate();
-            let len_out = (req.seconds * rate as f64).round() as usize + 8;
+            let len_out = (seconds * rate as f64).round() as usize + 8;
             let len_in = (len_out as f64 * req.ratio).round() as usize;
             let first = (t0 * req.ratio * rate as f64).floor() as i64;
             let mut raw = vec![0f32; len_in.max(1)];
@@ -126,28 +157,41 @@ fn render_second(req: &Request, src: &dyn SampleSource, offset: f64, n: usize) -
 
 /// `n` samples at `out_rate`, starting at `t0` seconds of `src` and advancing `speed` seconds of it per second.
 fn read_resampled(src: &dyn SampleSource, t0: f64, speed: f64, n: usize, out_rate: u32) -> Vec<f32> {
+    read_resampled_part(src, t0, speed, 0..n, out_rate)
+}
+
+/// The samples `part` of what `read_resampled` returns for `t0` and `speed` (the same values, reading only the
+/// source frames they need).
+pub(crate) fn read_resampled_part(src: &dyn SampleSource, t0: f64, speed: f64, part: std::ops::Range<usize>, out_rate: u32) -> Vec<f32> {
     let rate = src.rate() as f64;
     let pos = t0 * rate;
     let first = pos.floor() as i64 - 2;
     let step = speed * rate / out_rate as f64;
-    let len = (n as f64 * step).ceil() as usize + 6;
-    let mut raw = vec![0f32; len];
-    src.read(first, &mut raw, true);
-    resample(&raw, pos - first as f64, step, n)
+    let x0 = pos - first as f64;
+    // The frames the interpolation reads: from 2 before the first sample's position to 3 after the last one's.
+    let shift = ((x0 + part.start as f64 * step).floor() as i64 - 2).max(0);
+    let last = (x0 + part.end.max(1).saturating_sub(1) as f64 * step).floor() as i64;
+    let mut raw = vec![0f32; (last - shift + 4).max(1) as usize];
+    src.read(first + shift, &mut raw, true);
+    resample_part(&raw, x0, step, part, shift)
 }
 
 /// Catmull-Rom interpolation of `raw` at `x0 + i * step` for `i` in `0..n`.
 fn resample(raw: &[f32], x0: f64, step: f64, n: usize) -> Vec<f32> {
+    resample_part(raw, x0, step, 0..n, 0)
+}
+
+/// Like `resample` for the samples `part` only, with `raw` starting `shift` frames into the signal.
+pub(crate) fn resample_part(raw: &[f32], x0: f64, step: f64, part: std::ops::Range<usize>, shift: i64) -> Vec<f32> {
     let at = |i: i64| -> f32 { if i >= 0 && (i as usize) < raw.len() { raw[i as usize] } else { 0.0 } };
-    (0..n)
-        .map(|i| {
-            let x = x0 + i as f64 * step;
-            let k = x.floor() as i64;
-            let t = (x - k as f64) as f32;
-            let (p0, p1, p2, p3) = (at(k - 1), at(k), at(k + 1), at(k + 2));
-            p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
-        })
-        .collect()
+    part.map(|i| {
+        let x = x0 + i as f64 * step - shift as f64;
+        let k = x.floor() as i64;
+        let t = (x - k as f64) as f32;
+        let (p0, p1, p2, p3) = (at(k - 1), at(k), at(k + 1), at(k + 2));
+        p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
+    })
+    .collect()
 }
 
 /// Time-stretch without pitch change (WSOLA): `input` becomes `out_len` samples long.
@@ -205,47 +249,431 @@ pub fn wsola(input: &[f32], out_len: usize, rate: u32) -> Vec<f32> {
     out
 }
 
+/// A piece of the sound for the audio callback: `frames` are the frames `start..` of the stream (the frames
+/// since the last `play` or `begin_stream`, counted in `u64`, so hours do not overflow anything).
+pub struct Chunk {
+    pub start: u64,
+    pub frames: Vec<[f32; 2]>,
+}
+
+impl Chunk {
+    pub fn end(&self) -> u64 {
+        self.start + self.frames.len() as u64
+    }
+}
+
+/// What the player's owner tells the audio callback (through a bounded channel the callback only reads with
+/// `try_recv`, so it never blocks and the channel never allocates).
+enum Cmd {
+    /// A new stream: forget everything queued.
+    Reset { sid: u64 },
+    Push { sid: u64, chunk: Arc<Chunk> },
+    /// Drops what is queued from stream frame `from` on (the pushes after it replace it).
+    Cut { sid: u64, from: u64 },
+    /// No more chunks come: the stream ends when the queue is empty.
+    Finish { sid: u64 },
+}
+
+const CMD_CAPACITY: usize = 256;
+const QUEUE_CAPACITY: usize = 64;
+
+/// What the owner of the player sees: which stream is current, whether it can still get chunks and how much was
+/// queued in all. Behind a mutex that only the owner and the threads feeding it take, never the audio callback.
+#[derive(Clone, Copy, Default)]
+struct State {
+    sid: u64,
+    open: bool,
+    total: u64,
+}
+
 struct Shared {
-    frames: Mutex<Option<Arc<Vec<[f32; 2]>>>>,
-    pos: AtomicUsize,
+    state: Mutex<State>,
+    /// Frames of the stream the audio callback has taken so far, and the stream it counted them for.
+    played: AtomicU64,
+    cb_gen: AtomicU64,
     /// Master volume as the bits of a linear `f32` gain; read by the audio callback, so changes act at once.
     volume: AtomicU32,
+    /// What the last callback saw, for [`Player::heard_position`].
+    timing: Mutex<Timing>,
+    base: Instant,
+    /// Callbacks that found the queue of an open stream empty after it had started (debug builds only).
+    underruns: AtomicU64,
+    /// Debug builds: the longest callback and the longest time between two callbacks, nanoseconds.
+    #[cfg(debug_assertions)]
+    max_cb_ns: AtomicU64,
+    #[cfg(debug_assertions)]
+    max_gap_ns: AtomicU64,
+    /// Debug builds: upward steps of the output anchor of more than 2 ms (the device did not consume for a while),
+    /// their number and sum (nanoseconds).
+    #[cfg(debug_assertions)]
+    dropouts: AtomicU64,
+    #[cfg(debug_assertions)]
+    dropout_ns: AtomicU64,
 }
 
-/// The audio output: one stream on the default device, kept open once used.
-pub struct Player {
-    _stream: cpal::Stream,
-    rate: u32,
-    shared: Arc<Shared>,
-}
-
-impl Player {
-    pub fn open() -> Result<Self, String> {
-        let host = cpal::default_host();
-        let device = host.default_output_device().ok_or("no audio output device")?;
-        let config = device.default_output_config().map_err(|e| format!("audio output: {e}"))?;
-        let rate = config.sample_rate();
-        let shared = Arc::new(Shared { frames: Mutex::new(None), pos: AtomicUsize::new(0), volume: AtomicU32::new(1.0f32.to_bits()) });
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => build::<f32>(&device, config.into(), shared.clone()),
-            cpal::SampleFormat::I16 => build::<i16>(&device, config.into(), shared.clone()),
-            cpal::SampleFormat::I32 => build::<i32>(&device, config.into(), shared.clone()),
-            cpal::SampleFormat::U16 => build::<u16>(&device, config.into(), shared.clone()),
-            cpal::SampleFormat::F64 => build::<f64>(&device, config.into(), shared.clone()),
-            f => return Err(format!("unsupported audio output format {f}")),
-        }?;
-        stream.play().map_err(|e| format!("audio output: {e}"))?;
-        Ok(Self { _stream: stream, rate, shared })
+impl Shared {
+    /// Frames played of stream `sid`.
+    fn played_of(&self, sid: u64) -> u64 {
+        if self.cb_gen.load(Ordering::Acquire) == sid { self.played.load(Ordering::Relaxed) } else { 0 }
     }
 
+    /// The current stream and the frames played of it, while it is playing (or can still get data).
+    fn active(&self) -> Option<(State, u64)> {
+        let s = *self.state.lock().unwrap();
+        if s.sid == 0 {
+            return None;
+        }
+        let played = self.played_of(s.sid);
+        (s.open || played < s.total).then_some((s, played))
+    }
+
+    /// Seconds of the stream being heard now (see `heard_seconds`).
+    fn heard(&self, rate: u32) -> Option<f64> {
+        let (s, _) = self.active()?;
+        let t = *self.timing.lock().unwrap();
+        if t.generation != s.sid {
+            return Some(0.0);
+        }
+        let now = self.base.elapsed().as_nanos() as u64;
+        Some(heard_seconds(t.start_pos, t.called_ns, t.latency_ns, now, rate, t.end_pos))
+    }
+}
+
+/// What an audio callback saw: which stream, the stream frame its buffer started at and where the real sound in
+/// it ended (frames of silence after an underrun do not count), when it was called and how long after the call
+/// the first sample of its buffer is heard (the output latency), in nanoseconds since `Shared::base`.
+#[derive(Clone, Copy, Default)]
+struct Timing {
+    generation: u64,
+    start_pos: u64,
+    end_pos: u64,
+    called_ns: u64,
+    latency_ns: u64,
+}
+
+/// Seconds heard at `now_ns`, given a callback at `called_ns` that started its buffer at stream frame
+/// `start_pos` and whose first sample is heard `latency_ns` after it: the position the ears are at, interpolated
+/// between callbacks and never past `cap` (the end of the sound the callback had, so a stream that ran dry stands
+/// still).
+fn heard_seconds(start_pos: u64, called_ns: u64, latency_ns: u64, now_ns: u64, rate: u32, cap: u64) -> f64 {
+    let since = now_ns as f64 - called_ns as f64 - latency_ns as f64;
+    let samples = start_pos as f64 + since * 1e-9 * rate as f64;
+    samples.clamp(0.0, cap as f64) / rate as f64
+}
+
+/// The audio callback's side: the queue it plays from. Owns everything it touches, takes no lock that can wait
+/// and frees nothing big (consumed chunks go back through `free_tx`).
+pub(crate) struct Core {
+    rx: Receiver<Cmd>,
+    free_tx: Sender<Arc<Chunk>>,
+    shared: Arc<Shared>,
+    queue: VecDeque<Entry>,
+    sid: u64,
+    /// Next stream frame to play.
+    pos: u64,
+    finished: bool,
+    #[cfg(debug_assertions)]
+    rate: u32,
+    #[cfg(debug_assertions)]
+    anchor: Anchor,
+}
+
+/// Debug builds: follows `called + latency - start_pos / rate` (seconds), which is constant while the device
+/// consumes what it is given at its rate; a step up is a time it did not.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct Anchor {
+    sid: u64,
+    last: Option<f64>,
+}
+
+#[cfg(debug_assertions)]
+impl Anchor {
+    /// Steps of the anchor above this are dropouts (seconds).
+    const STEP: f64 = 0.002;
+
+    /// A callback of stream `sid` that played real sound; `anchor` as above. The upward step, when it is one.
+    fn note(&mut self, sid: u64, anchor: f64) -> Option<f64> {
+        let last = if self.sid == sid { self.last } else { None };
+        self.sid = sid;
+        self.last = Some(anchor);
+        last.map(|l| anchor - l).filter(|d| *d > Self::STEP)
+    }
+
+    /// A callback without sound (an underrun or nothing playing): the next one starts anew.
+    fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
+struct Entry {
+    chunk: Arc<Chunk>,
+    /// Where the chunk is played to (a `Cut` can end it early).
+    end: u64,
+}
+
+impl Core {
+    #[cfg(test)]
+    pub(crate) fn pos(&self) -> u64 {
+        self.pos
+    }
+
+    fn retire(&self, c: Arc<Chunk>) {
+        // A full return channel drops it here (rare).
+        let _ = self.free_tx.try_send(c);
+    }
+
+    fn drain_commands(&mut self) {
+        while let Ok(cmd) = self.rx.try_recv() {
+            match cmd {
+                Cmd::Reset { sid } => {
+                    while let Some(e) = self.queue.pop_front() {
+                        self.retire(e.chunk);
+                    }
+                    self.sid = sid;
+                    self.pos = 0;
+                    self.finished = false;
+                }
+                Cmd::Push { sid, chunk } if sid == self.sid => {
+                    // Not before the end of what is queued; a queue full of chunks drops the new one.
+                    if self.queue.len() < QUEUE_CAPACITY {
+                        self.queue.push_back(Entry { end: chunk.end(), chunk });
+                    } else {
+                        self.retire(chunk);
+                    }
+                }
+                Cmd::Cut { sid, from } if sid == self.sid => {
+                    while self.queue.back().is_some_and(|e| e.chunk.start >= from) {
+                        if let Some(e) = self.queue.pop_back() {
+                            self.retire(e.chunk);
+                        }
+                    }
+                    if let Some(e) = self.queue.back_mut() {
+                        e.end = e.end.min(from);
+                    }
+                    self.finished = false;
+                }
+                Cmd::Finish { sid } if sid == self.sid => self.finished = true,
+                Cmd::Push { chunk, .. } => self.retire(chunk),
+                Cmd::Cut { .. } | Cmd::Finish { .. } => {}
+            }
+        }
+    }
+
+    /// Plays the next `n` frames: `put(i, frame)` is called for every one of them (silence when there is no
+    /// sound). `called_ns` and `latency_ns` as in [`Timing`].
+    pub(crate) fn process(&mut self, n: usize, called_ns: u64, latency_ns: u64, mut put: impl FnMut(usize, [f32; 2])) {
+        self.drain_commands();
+        let mut start_pos = self.pos;
+        let mut written = 0;
+        while written < n {
+            let Some(e) = self.queue.front() else { break };
+            if self.pos >= e.end {
+                if let Some(e) = self.queue.pop_front() {
+                    self.retire(e.chunk);
+                }
+                continue;
+            }
+            if self.pos < e.chunk.start {
+                // Frames that were never sent: go on where the data is.
+                self.pos = e.chunk.start;
+                if written == 0 {
+                    start_pos = self.pos;
+                }
+            }
+            let off = (self.pos - e.chunk.start) as usize;
+            let run = ((e.end - self.pos) as usize).min(n - written);
+            for (j, f) in e.chunk.frames[off..off + run].iter().enumerate() {
+                put(written + j, *f);
+            }
+            self.pos += run as u64;
+            written += run;
+        }
+        for i in written..n {
+            put(i, [0.0, 0.0]);
+        }
+        if written < n && !self.finished && start_pos > 0 && self.sid != 0 {
+            let open = self.shared.state.lock().map(|s| s.open && s.sid == self.sid).unwrap_or(false);
+            if open && cfg!(debug_assertions) {
+                self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[cfg(debug_assertions)]
+        if written == n && self.sid != 0 {
+            let anchor = called_ns as f64 * 1e-9 + latency_ns as f64 * 1e-9 - start_pos as f64 / self.rate as f64;
+            if let Some(step) = self.anchor.note(self.sid, anchor) {
+                self.shared.dropouts.fetch_add(1, Ordering::Relaxed);
+                self.shared.dropout_ns.fetch_add((step * 1e9) as u64, Ordering::Relaxed);
+            }
+        } else {
+            self.anchor.reset();
+        }
+        self.shared.played.store(self.pos, Ordering::Relaxed);
+        self.shared.cb_gen.store(self.sid, Ordering::Release);
+        if let Ok(mut t) = self.shared.timing.try_lock() {
+            *t = Timing { generation: self.sid, start_pos, end_pos: self.pos, called_ns, latency_ns };
+        }
+    }
+}
+
+/// The control side of the output (the audio device is behind it in [`Player`]; tests drive a [`Core`] directly).
+pub struct Control {
+    shared: Arc<Shared>,
+    tx: Sender<Cmd>,
+    free_rx: Receiver<Arc<Chunk>>,
+    rate: u32,
+}
+
+/// Makes the two sides of an output at `rate`.
+pub(crate) fn engine(rate: u32) -> (Control, Core) {
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State::default()),
+        played: AtomicU64::new(0),
+        cb_gen: AtomicU64::new(0),
+        volume: AtomicU32::new(1.0f32.to_bits()),
+        timing: Mutex::new(Timing::default()),
+        base: Instant::now(),
+        underruns: AtomicU64::new(0),
+        #[cfg(debug_assertions)]
+        max_cb_ns: AtomicU64::new(0),
+        #[cfg(debug_assertions)]
+        max_gap_ns: AtomicU64::new(0),
+        #[cfg(debug_assertions)]
+        dropouts: AtomicU64::new(0),
+        #[cfg(debug_assertions)]
+        dropout_ns: AtomicU64::new(0),
+    });
+    let (tx, rx) = crossbeam_channel::bounded(CMD_CAPACITY);
+    let (free_tx, free_rx) = crossbeam_channel::bounded(CMD_CAPACITY);
+    let core = Core { rx, free_tx, shared: shared.clone(), queue: VecDeque::with_capacity(QUEUE_CAPACITY), sid: 0, pos: 0, finished: false, #[cfg(debug_assertions)] rate, #[cfg(debug_assertions)] anchor: Anchor::default() };
+    (Control { shared, tx, free_rx, rate }, core)
+}
+
+/// Where the sound goes while a stream is open: chunks of it, from any thread.
+#[derive(Clone)]
+pub struct Feed {
+    shared: Arc<Shared>,
+    tx: Sender<Cmd>,
+    free_rx: Receiver<Arc<Chunk>>,
+    sid: u64,
+    rate: u32,
+}
+
+impl Feed {
+    /// Still the current stream (nothing else was played or stopped since).
+    pub fn current(&self) -> bool {
+        self.shared.state.lock().unwrap().sid == self.sid
+    }
+
+    /// Queues `chunk`, which must start where the queued sound ends. False when the stream is no longer current.
+    pub fn push(&self, chunk: Arc<Chunk>) -> bool {
+        {
+            let mut s = self.shared.state.lock().unwrap();
+            if s.sid != self.sid {
+                return false;
+            }
+            s.total = chunk.end();
+        }
+        let _ = self.tx.send_timeout(Cmd::Push { sid: self.sid, chunk }, Duration::from_millis(200));
+        self.reap();
+        true
+    }
+
+    /// Drops the queued sound from stream frame `from` on (what is already played stays), so that the next push
+    /// starts at `from`; reopens a finished stream.
+    pub fn cut(&self, from: u64) -> bool {
+        {
+            let mut s = self.shared.state.lock().unwrap();
+            if s.sid != self.sid {
+                return false;
+            }
+            s.total = s.total.min(from);
+            s.open = true;
+        }
+        let _ = self.tx.send_timeout(Cmd::Cut { sid: self.sid, from }, Duration::from_millis(200));
+        true
+    }
+
+    /// No more chunks: the stream ends when what is queued has played.
+    pub fn finish(&self) {
+        {
+            let mut s = self.shared.state.lock().unwrap();
+            if s.sid != self.sid {
+                return;
+            }
+            s.open = false;
+        }
+        let _ = self.tx.send_timeout(Cmd::Finish { sid: self.sid }, Duration::from_millis(200));
+    }
+
+    /// The end (stream frame) of what was queued.
+    pub fn total(&self) -> u64 {
+        self.shared.state.lock().unwrap().total
+    }
+
+    /// Frames the audio callback has taken so far.
+    pub fn played(&self) -> u64 {
+        self.shared.played_of(self.sid)
+    }
+
+    /// Frames being heard now (behind `played` by the output latency); 0 before the first callback.
+    pub fn heard_frames(&self) -> f64 {
+        if !self.current() {
+            return 0.0;
+        }
+        self.shared.heard(self.rate).map_or(0.0, |s| s * self.rate as f64)
+    }
+
+    /// The stream is over (stopped, replaced, or finished and played out).
+    pub fn done(&self) -> bool {
+        let s = *self.shared.state.lock().unwrap();
+        s.sid != self.sid || (!s.open && self.shared.played_of(self.sid) >= s.total)
+    }
+
+    /// Frees what the audio callback is done with.
+    pub fn reap(&self) {
+        while self.free_rx.try_recv().is_ok() {}
+    }
+}
+
+impl Control {
     pub fn rate(&self) -> u32 {
         self.rate
     }
 
+    fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send_timeout(cmd, Duration::from_millis(200));
+    }
+
+    /// Frees what the audio callback is done with (the callback itself frees nothing big).
+    pub fn reap(&self) {
+        while self.free_rx.try_recv().is_ok() {}
+    }
+
+    fn new_stream(&self, open: bool, total: u64) -> u64 {
+        self.reap();
+        let mut s = self.shared.state.lock().unwrap();
+        s.sid += 1;
+        s.open = open;
+        s.total = total;
+        s.sid
+    }
+
+    /// Plays `frames` from the start, replacing what plays.
     pub fn play(&self, frames: Vec<[f32; 2]>) {
-        let mut slot = self.shared.frames.lock().unwrap();
-        self.shared.pos.store(0, Ordering::Relaxed);
-        *slot = Some(Arc::new(frames));
+        let chunk = Arc::new(Chunk { start: 0, frames });
+        let sid = self.new_stream(false, chunk.end());
+        self.send(Cmd::Reset { sid });
+        self.send(Cmd::Push { sid, chunk });
+        self.send(Cmd::Finish { sid });
+    }
+
+    /// Starts an open stream (replacing what plays): the sound comes as chunks through the returned feed, until
+    /// it calls `finish` or the stream is stopped.
+    pub fn begin_stream(&self) -> Feed {
+        let sid = self.new_stream(true, 0);
+        self.send(Cmd::Reset { sid });
+        Feed { shared: self.shared.clone(), tx: self.tx.clone(), free_rx: self.free_rx.clone(), sid, rate: self.rate }
     }
 
     /// Sets the master volume in dB (at most 0), effective at once, also while playing.
@@ -260,37 +688,175 @@ impl Player {
     }
 
     pub fn stop(&self) {
-        *self.shared.frames.lock().unwrap() = None;
+        let sid = self.new_stream(false, 0);
+        self.send(Cmd::Reset { sid });
     }
 
     /// Seconds played so far, while playing.
     pub fn position(&self) -> Option<f64> {
-        let slot = self.shared.frames.lock().unwrap();
-        let len = slot.as_ref()?.len();
-        let pos = self.shared.pos.load(Ordering::Relaxed);
-        (pos < len).then(|| pos as f64 / self.rate as f64)
+        self.reap();
+        self.shared.active().map(|(_, played)| played as f64 / self.rate as f64)
+    }
+
+    /// Seconds of the current `play` that are being heard now: [`Self::position`] minus what is still queued
+    /// in the output (the latency the audio callback reports), advanced by the clock since that callback.
+    /// Until the first callback after `play` it is 0. It stands still while the stream waits for sound (an
+    /// underrun). `None` when nothing plays.
+    pub fn heard_position(&self) -> Option<f64> {
+        self.shared.heard(self.rate)
+    }
+
+    /// How long after an audio callback the first sample of its buffer is heard, as the latest callback reported
+    /// it (zero before the first).
+    pub fn latency(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.shared.timing.lock().unwrap().latency_ns)
+    }
+
+    /// Seconds since the output was made (debug builds: to date messages).
+    #[cfg(debug_assertions)]
+    pub fn clock(&self) -> f64 {
+        self.shared.base.elapsed().as_secs_f64()
+    }
+
+    /// Debug builds: (longest callback, longest gap between callbacks) in milliseconds, since the last call.
+    #[cfg(debug_assertions)]
+    pub fn callback_times(&self) -> (f64, f64) {
+        let cb = self.shared.max_cb_ns.swap(0, Ordering::Relaxed);
+        let gap = self.shared.max_gap_ns.swap(0, Ordering::Relaxed);
+        (cb as f64 / 1e6, gap as f64 / 1e6)
+    }
+
+    /// Debug builds: (number, total milliseconds) of the device's dropouts (see `Anchor`), since the last call.
+    #[cfg(debug_assertions)]
+    pub fn device_dropouts(&self) -> (u64, f64) {
+        let n = self.shared.dropouts.swap(0, Ordering::Relaxed);
+        let ns = self.shared.dropout_ns.swap(0, Ordering::Relaxed);
+        (n, ns as f64 / 1e6)
+    }
+
+    /// Callbacks that ran dry while an open stream played (counted in debug builds only).
+    #[cfg(debug_assertions)]
+    pub fn underruns(&self) -> u64 {
+        self.shared.underruns.load(Ordering::Relaxed)
     }
 }
 
-fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, shared: Arc<Shared>) -> Result<cpal::Stream, String>
+/// The audio output: one stream on the default device, kept open once used.
+pub struct Player {
+    _stream: cpal::Stream,
+    control: Control,
+}
+
+impl std::ops::Deref for Player {
+    type Target = Control;
+    fn deref(&self) -> &Control {
+        &self.control
+    }
+}
+
+/// The output buffer asked for (seconds): the device runs dry when the main thread keeps the audio callback waiting
+/// for longer than the buffer holds (the default of shared mode WASAPI is about 20 ms).
+const BUFFER_SECONDS: f64 = 0.08;
+
+/// The buffer size (frames) to ask for, given what the device reports. A range with room is respected; a single
+/// size or none is what cpal makes up for software stacks (shared mode WASAPI takes any size), so the wish is used.
+fn buffer_frames(rate: u32, reported: &cpal::SupportedBufferSize) -> u32 {
+    let wish = (BUFFER_SECONDS * rate as f64).round() as u32;
+    match reported {
+        cpal::SupportedBufferSize::Range { min, max } if min < max => wish.clamp(*min, *max),
+        _ => wish,
+    }
+}
+
+impl Player {
+    pub fn open() -> Result<Self, String> {
+        let host = cpal::default_host();
+        let device = host.default_output_device().ok_or("no audio output device")?;
+        let config = device.default_output_config().map_err(|e| format!("audio output: {e}"))?;
+        // On Windows a larger buffer first; the default when that cannot be opened.
+        let sizes: &[Option<u32>] = if cfg!(windows) { &[Some(buffer_frames(config.sample_rate(), config.buffer_size())), None] } else { &[None] };
+        let mut last = String::new();
+        for size in sizes {
+            match Self::open_with(&device, &config, *size) {
+                Ok(p) => return Ok(p),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn open_with(device: &cpal::Device, config: &cpal::SupportedStreamConfig, size: Option<u32>) -> Result<Self, String> {
+        let rate = config.sample_rate();
+        let (control, core) = engine(rate);
+        let format = config.sample_format();
+        let mut config: cpal::StreamConfig = config.clone().into();
+        if let Some(frames) = size {
+            config.buffer_size = cpal::BufferSize::Fixed(frames);
+        }
+        let stream = match format {
+            cpal::SampleFormat::F32 => build::<f32>(device, config, core),
+            cpal::SampleFormat::I16 => build::<i16>(device, config, core),
+            cpal::SampleFormat::I32 => build::<i32>(device, config, core),
+            cpal::SampleFormat::U16 => build::<u16>(device, config, core),
+            cpal::SampleFormat::F64 => build::<f64>(device, config, core),
+            f => return Err(format!("unsupported audio output format {f}")),
+        }?;
+        stream.play().map_err(|e| format!("audio output: {e}"))?;
+        Ok(Self { _stream: stream, control })
+    }
+}
+
+/// The audio callback's thread runs at the highest priority (Windows), so that a busy main thread does not keep
+/// it waiting.
+#[cfg(windows)]
+fn raise_thread_priority() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut core::ffi::c_void;
+        fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    // SAFETY: both are plain calls on the current thread's pseudo handle; a failure changes nothing.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+}
+
+fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, mut core: Core) -> Result<cpal::Stream, String>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = config.channels as usize;
+    let shared = core.shared.clone();
+    let base = shared.base;
+    #[cfg(debug_assertions)]
+    let mut last_ns = 0u64;
+    #[cfg(windows)]
+    let mut raised = false;
     device
         .build_output_stream(
             config,
-            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                let frames = shared.frames.try_lock().ok().and_then(|f| f.clone());
-                let mut pos = shared.pos.load(Ordering::Relaxed);
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                #[cfg(windows)]
+                if !raised {
+                    raised = true;
+                    raise_thread_priority();
+                }
+                let called_ns = shared.base.elapsed().as_nanos() as u64;
+                let ts = info.timestamp();
+                let latency_ns = ts.playback.duration_since(ts.callback).as_nanos() as u64;
                 let vol = f32::from_bits(shared.volume.load(Ordering::Relaxed));
-                for out in data.chunks_mut(channels.max(1)) {
-                    let f = frames.as_ref().and_then(|v| v.get(pos)).copied();
-                    if f.is_some() {
-                        pos += 1;
+                let ch = channels.max(1);
+                #[cfg(debug_assertions)]
+                {
+                    let gap = called_ns.saturating_sub(last_ns);
+                    if last_ns != 0 {
+                        shared.max_gap_ns.fetch_max(gap, Ordering::Relaxed);
                     }
-                    let [l, r] = f.unwrap_or([0.0, 0.0]);
-                    for (c, s) in out.iter_mut().enumerate() {
+                    last_ns = called_ns;
+                }
+                core.process(data.len() / ch, called_ns, latency_ns, |i, [l, r]| {
+                    for (c, s) in data[i * ch..(i + 1) * ch].iter_mut().enumerate() {
                         let v = match (channels, c) {
                             (1, _) => 0.5 * (l + r),
                             (_, 0) => l,
@@ -299,12 +865,11 @@ where
                         };
                         *s = T::from_sample(v * vol);
                     }
-                }
-                if frames.is_some() {
-                    shared.pos.store(pos, Ordering::Relaxed);
-                }
+                });
+                #[cfg(debug_assertions)]
+                shared.max_cb_ns.fetch_max((shared.base.elapsed().as_nanos() as u64).saturating_sub(called_ns), Ordering::Relaxed);
             },
-            |e| eprintln!("audio output: {e}"),
+            move |e| eprintln!("audio output: {e} (at {:.3} s)", base.elapsed().as_secs_f64()),
             None,
         )
         .map_err(|e| format!("audio output: {e}"))
@@ -313,6 +878,36 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_buffer_asked_for_is_80_ms_within_what_the_device_allows() {
+        use cpal::SupportedBufferSize as B;
+        assert_eq!(buffer_frames(48000, &B::Unknown), 3840);
+        // Shared mode WASAPI reports its period as a range of one size: not a limit.
+        assert_eq!(buffer_frames(48000, &B::Range { min: 480, max: 480 }), 3840);
+        assert_eq!(buffer_frames(48000, &B::Range { min: 64, max: 2048 }), 2048);
+        assert_eq!(buffer_frames(48000, &B::Range { min: 4096, max: 8192 }), 4096);
+        assert_eq!(buffer_frames(44100, &B::Range { min: 64, max: 65536 }), 3528);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dropouts_are_upward_steps_of_the_anchor_above_2_ms() {
+        let mut a = Anchor::default();
+        assert_eq!(a.note(1, 10.0), None);
+        // Constant, a little jitter, a step down: nothing.
+        assert_eq!(a.note(1, 10.0005), None);
+        assert_eq!(a.note(1, 10.0), None);
+        assert_eq!(a.note(1, 9.990), None);
+        // Up by 1.5 ms: nothing; by 15.5 ms: a dropout.
+        assert_eq!(a.note(1, 9.9915), None);
+        let step = a.note(1, 10.007).unwrap();
+        assert!((step - 0.0155).abs() < 1e-9);
+        // A new stream or a callback without sound starts anew.
+        assert_eq!(a.note(2, 20.0), None);
+        a.reset();
+        assert_eq!(a.note(2, 21.0), None);
+    }
     use crate::cut::{GapFill, GapMode};
 
     struct Sine {
@@ -364,6 +959,169 @@ mod tests {
     }
 
     #[test]
+    fn heard_position_is_behind_the_queued_one_by_the_latency() {
+        // Callback at 1.000 s with 100 ms latency, buffer starts at sample 48000 (1 s of a 48 kHz stream).
+        let (rate, len) = (48_000, 480_000);
+        let at = |now_ms: u64| heard_seconds(48_000, 1_000_000_000, 100_000_000, now_ms * 1_000_000, rate, len);
+        // At the callback itself the ears are 100 ms behind the start of the buffer.
+        assert!((at(1000) - 0.9).abs() < 1e-9);
+        // The first sample of the buffer is heard 100 ms later; then it advances with the clock.
+        assert!((at(1100) - 1.0).abs() < 1e-9);
+        assert!((at(1123) - 1.023).abs() < 1e-9);
+        // Interpolated between callbacks, continuous with the next one (10 ms later: 480 samples more queued).
+        let next = heard_seconds(48_000 + 480, 1_010_000_000, 100_000_000, 1_123_000_000, rate, len);
+        assert!((next - at(1123)).abs() < 1e-9);
+        // Never before the start or after the end.
+        assert_eq!(heard_seconds(0, 1_000_000_000, 100_000_000, 1_000_000_000, rate, len), 0.0);
+        assert_eq!(heard_seconds(len, 0, 0, 5_000_000_000, rate, len), 10.0);
+        // No latency known: the queued position.
+        assert!((heard_seconds(48_000, 1_000_000_000, 0, 1_000_000_000, rate, len) - 1.0).abs() < 1e-9);
+    }
+
+    fn ramp(from: u64, n: usize) -> Vec<[f32; 2]> {
+        (0..n).map(|i| [(from + i as u64) as f32, -((from + i as u64) as f32)]).collect()
+    }
+
+    /// Runs the callback side for `n` frames and returns what it played (silence as `None`).
+    fn pull(core: &mut Core, n: usize) -> Vec<Option<f32>> {
+        let mut out = vec![None; n];
+        let before = core.pos;
+        let mut real = Vec::new();
+        core.process(n, 0, 0, |i, f| real.push((i, f)));
+        let played = if core.pos >= before { (core.pos - before) as usize } else { core.pos as usize };
+        for (i, f) in real.into_iter().take(played) {
+            out[i] = Some(f[0]);
+        }
+        out
+    }
+
+    #[test]
+    fn a_played_vec_plays_to_its_end_and_then_nothing_plays() {
+        let (ctl, mut core) = engine(1000);
+        assert!(ctl.position().is_none());
+        ctl.play(ramp(0, 100));
+        assert!(ctl.position().is_some());
+        let a = pull(&mut core, 60);
+        assert_eq!(a[0], Some(0.0));
+        assert_eq!(a[59], Some(59.0));
+        assert!((ctl.position().unwrap() - 0.06).abs() < 1e-9);
+        let b = pull(&mut core, 60);
+        assert_eq!(b[39], Some(99.0));
+        assert_eq!(b[40], None);
+        assert!(ctl.position().is_none());
+        assert!(ctl.heard_position().is_none());
+    }
+
+    #[test]
+    fn chunks_play_gapless_and_a_dry_queue_stands_still() {
+        let (ctl, mut core) = engine(1000);
+        let feed = ctl.begin_stream();
+        assert!(ctl.position().is_some(), "an open stream plays (waits for sound)");
+        assert!(feed.push(Arc::new(Chunk { start: 0, frames: ramp(0, 40) })));
+        assert!(feed.push(Arc::new(Chunk { start: 40, frames: ramp(40, 40) })));
+        let a = pull(&mut core, 100);
+        assert_eq!(a[39], Some(39.0));
+        assert_eq!(a[40], Some(40.0));
+        assert_eq!(a[79], Some(79.0));
+        assert_eq!(a[80], None);
+        // Dry: the position stands still, however long it takes, and the stream is still open.
+        let p = ctl.position().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        pull(&mut core, 50);
+        assert_eq!(ctl.position().unwrap(), p);
+        assert!((ctl.heard_position().unwrap() - 0.08).abs() < 1e-9, "{:?}", ctl.heard_position());
+        // It goes on from the same frame when the next chunk comes.
+        assert!(feed.push(Arc::new(Chunk { start: 80, frames: ramp(80, 20) })));
+        let b = pull(&mut core, 30);
+        assert_eq!(b[0], Some(80.0));
+        assert_eq!(b[19], Some(99.0));
+        assert_eq!(b[20], None);
+        feed.finish();
+        pull(&mut core, 10);
+        assert!(ctl.position().is_none());
+        #[cfg(debug_assertions)]
+        assert!(ctl.underruns() >= 2);
+    }
+
+    #[test]
+    fn a_cut_replaces_what_is_queued_after_it() {
+        let (ctl, mut core) = engine(1000);
+        let feed = ctl.begin_stream();
+        for k in 0..4 {
+            feed.push(Arc::new(Chunk { start: k * 50, frames: ramp(k * 50, 50) }));
+        }
+        let a = pull(&mut core, 30);
+        assert_eq!(a[29], Some(29.0));
+        // Replace from frame 80 (inside the second chunk): new frames count from 1000.
+        assert!(feed.cut(80));
+        assert_eq!(feed.total(), 80);
+        feed.push(Arc::new(Chunk { start: 80, frames: ramp(1000, 40) }));
+        let b = pull(&mut core, 80);
+        assert_eq!(b[49], Some(79.0));
+        assert_eq!(b[50], Some(1000.0));
+        assert_eq!(b[79], Some(1029.0));
+        // A cut that comes after the callback went past it: the new sound is played from where it is.
+        // (It is at frame 110 now: the chunk from 100 is played from its eleventh frame.)
+        feed.cut(100);
+        feed.push(Arc::new(Chunk { start: 100, frames: ramp(2000, 30) }));
+        let c = pull(&mut core, 10);
+        assert_eq!(c[0], Some(2010.0));
+        assert_eq!(c[9], Some(2019.0));
+        let d = pull(&mut core, 20);
+        assert_eq!(d[9], Some(2029.0));
+        assert_eq!(d[10], None);
+    }
+
+    #[test]
+    fn stopping_frees_everything_and_stale_chunks_are_ignored() {
+        let (ctl, mut core) = engine(1000);
+        let feed = ctl.begin_stream();
+        let chunks: Vec<_> = (0..5).map(|k| Arc::new(Chunk { start: k * 50, frames: ramp(k * 50, 50) })).collect();
+        for c in &chunks {
+            feed.push(c.clone());
+        }
+        pull(&mut core, 70);
+        ctl.stop();
+        assert!(ctl.position().is_none());
+        assert!(!feed.push(chunks[0].clone()), "a stopped stream takes nothing");
+        let a = pull(&mut core, 20);
+        assert!(a.iter().all(Option::is_none));
+        ctl.reap();
+        // Only the test's own references are left (the callback's queue is empty, its returns are reaped).
+        for (k, c) in chunks.iter().enumerate() {
+            assert_eq!(Arc::strong_count(c), 1, "chunk {k}");
+        }
+        // A new stream after the stop starts at 0 again.
+        let feed2 = ctl.begin_stream();
+        feed2.push(Arc::new(Chunk { start: 0, frames: ramp(7000, 10) }));
+        assert_eq!(pull(&mut core, 5)[0], Some(7000.0));
+    }
+
+    #[test]
+    fn position_stays_exact_over_hours() {
+        // 48 kHz: 3 h is 518 million frames, more than i32; 30 h is more than u32.
+        let rate = 48_000u64;
+        let (ctl, mut core) = engine(rate as u32);
+        let feed = ctl.begin_stream();
+        pull(&mut core, 1);
+        for hours in [3u64, 30] {
+            let start = hours * 3600 * rate;
+            // (As if it had played that long: nothing is queued for so many frames.)
+            core.pos = start;
+            assert!(feed.push(Arc::new(Chunk { start, frames: ramp(0, 4800) })));
+            pull(&mut core, 2400);
+            let want = hours as f64 * 3600.0 + 0.05;
+            assert!((ctl.position().unwrap() - want).abs() < 1e-6, "{hours} h: {:?}", ctl.position());
+            let heard = ctl.heard_position().unwrap();
+            assert!(heard <= want + 1e-6 && heard > hours as f64 * 3600.0 - 1.0, "{heard}");
+            assert_eq!(feed.played(), start + 2400);
+            // Over the whole way the seconds keep their millisecond (an f32 would lose it past a few minutes).
+            let ms = (ctl.position().unwrap() * 1000.0).round() as u64;
+            assert_eq!(ms, hours * 3600 * 1000 + 50);
+        }
+    }
+
+    #[test]
     fn resample_changes_pitch_and_time_stretch_keeps_it() {
         let left = |f: &[[f32; 2]]| f.iter().map(|x| x[0]).collect::<Vec<_>>();
         let right = |f: &[[f32; 2]]| f.iter().map(|x| x[1]).collect::<Vec<_>>();
@@ -403,7 +1161,7 @@ mod tests {
         let mut req = request(StretchMode::Untouched, Which::Second);
         req.tracks[1] = Some(Arc::new(Silent));
         let fill = GapFill { mode: GapMode::Original, crossfade: 0.1, ..GapFill::default() };
-        req.edit = Edit { cuts: vec![1.5], offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default() };
+        req.edit = Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default() };
         let out = render(&req);
         let rms = |a: usize, b: usize| (out[a..b].iter().map(|s| s[1] * s[1]).sum::<f32>() / (b - a) as f32).sqrt();
         assert!(rms(0, 18_000) < 1e-6, "before the fill");
@@ -411,11 +1169,153 @@ mod tests {
         assert!(rms(54_000, 90_000) < 1e-6, "after the fill");
     }
 
+    fn wave(i: i64) -> f32 {
+        if i >= 0 { 0.5 * (i as f64 * 0.37).sin() as f32 } else { 0.0 }
+    }
+
+    struct Wave;
+    impl SampleSource for Wave {
+        fn id(&self) -> u64 {
+            3
+        }
+        fn rate(&self) -> u32 {
+            1000
+        }
+        fn len(&self) -> Option<i64> {
+            Some(60_000)
+        }
+        fn read(&self, start: i64, out: &mut [f32], _wait: bool) -> bool {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = wave(start + i as i64);
+            }
+            true
+        }
+        fn version(&self) -> u64 {
+            0
+        }
+    }
+
+    /// Plays `edit` untouched at 1000 Hz and exports it; both must be the same (except the player's 5 ms fades at the
+    /// ends). Returns the exported frames.
+    fn played_equals_exported(edit: &Edit) -> Vec<f32> {
+        let src: Arc<dyn SampleSource> = Arc::new(Wave);
+        let req = Request {
+            tracks: [None, Some(src)],
+            start: 0.0,
+            seconds: 0.4,
+            out_rate: 1000,
+            which: Which::Second,
+            edit: edit.clone(),
+            ratio: 1.0,
+            mode: StretchMode::Untouched,
+            split: true,
+        };
+        let played = render(&req);
+        let bytes: Vec<u8> = (0..1000).flat_map(|i| wave(i).to_le_bytes()).collect();
+        let mut out = Vec::new();
+        crate::cut::render(edit, 1000, 1, &bytes[..], None, None, &mut out, &crate::cut::Progress::default()).unwrap();
+        let exported: Vec<f32> = out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        assert_eq!(played.len(), 400);
+        // The first and last 5 ms are faded by the player.
+        for i in 10..390 {
+            // Past the end of the export (a tail) the player is silent.
+            let want = exported.get(i).copied().unwrap_or(0.0);
+            assert!((played[i][1] - want).abs() < 1e-4, "frame {i}: {} vs {}", played[i][1], want);
+        }
+        exported
+    }
+
+    #[test]
+    fn repeat_gap_plays_the_same_samples_as_the_export() {
+        let fill = GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.02, ..GapFill::default() };
+        let edit = Edit { cuts: vec![0.100], resume: vec![0.100], head: None, tail: None, offsets: vec![0.0, -0.060], gaps: vec![fill], original_fx: Default::default() };
+        let exported = played_equals_exported(&edit);
+        assert!((110..150).any(|i| exported[i].abs() > 0.1));
+    }
+
+    #[test]
+    fn deleted_segments_play_the_same_samples_as_the_export() {
+        let base = || Edit::new(0.0);
+        let three = || {
+            let mut e = base();
+            for t in [0.1, 0.2] {
+                let fill = GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.01, ..GapFill::default() };
+                e.split(t, 0.01, fill).unwrap();
+            }
+            e
+        };
+        for (what, k, ripple) in [("middle", 1, false), ("middle, closed", 1, true), ("first", 0, false), ("first, closed", 0, true), ("last", 2, false)] {
+            let mut edit = three();
+            edit.delete_segment(k, ripple, 1.0).unwrap();
+            let exported = played_equals_exported(&edit);
+            assert!(exported.iter().any(|s| s.abs() > 0.1), "{what}");
+            if k == 2 {
+                assert_eq!(exported.len(), 200, "{what}: the output ends at the tail");
+            }
+        }
+        // A deletion between two other cuts, with a gap before it.
+        let mut edit = three();
+        edit.offsets[1] = -0.03;
+        edit.delete_segment(1, true, 1.0).unwrap();
+        played_equals_exported(&edit);
+    }
+
+    #[test]
+    fn three_repeats_play_the_same_samples_as_the_export() {
+        // Gap 100 .. 170 ms, 20 ms crossfades: L = (110 + 2 * 20) / 3 = 50 ms, three copies (whole frames, so the
+        // player, which interpolates, and the export read the same samples).
+        let fill = GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.02, repeats: 3, ..GapFill::default() };
+        let edit = Edit { cuts: vec![0.100], resume: vec![0.100], head: None, tail: None, offsets: vec![0.0, -0.070], gaps: vec![fill], original_fx: Default::default() };
+        assert_eq!(edit.joins()[0].repeat.unwrap().count, 3);
+        let exported = played_equals_exported(&edit);
+        assert!((110..160).any(|i| exported[i].abs() > 0.1));
+    }
+
+    #[test]
+    fn partial_reads_give_the_same_samples_as_the_whole() {
+        let src = Wave;
+        for (t0, speed) in [(0.0, 1.0), (0.1234, 1.0), (-0.05, 0.96), (3.3333, 1.04)] {
+            let whole = read_resampled(&src, t0, speed, 700, 1000);
+            for part in [0..700, 0..1, 10..11, 123..456, 699..700, 300..700] {
+                let got = read_resampled_part(&src, t0, speed, part.clone(), 1000);
+                assert_eq!(got, whole[part.clone()], "t0 {t0} speed {speed} part {part:?}");
+            }
+        }
+        // At another rate than the source's.
+        let whole = read_resampled(&src, 0.77, 0.96, 900, 48_000);
+        assert_eq!(read_resampled_part(&src, 0.77, 0.96, 400..800, 48_000), whole[400..800]);
+    }
+
+    #[test]
+    fn time_stretched_copies_sound_like_the_audio_they_copy() {
+        // A 440 Hz sine, gap 1.5 .. 2.0 s, 4 repeats with 20 ms crossfades.
+        let fill = GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.02, repeats: 4, ..GapFill::default() };
+        let mut req = request(StretchMode::TimeStretch, Which::Second);
+        req.edit = Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default() };
+        assert_eq!(req.edit.joins()[0].repeat.unwrap().count, 4);
+        let out = render(&req);
+        let right: Vec<f32> = out.iter().map(|x| x[1]).collect();
+        // Output rate 48 kHz, start 1 s: the gap is at samples 24000 .. 48000.
+        let gap = &right[24_000..48_000];
+        let rms = (gap.iter().map(|s| s * s).sum::<f32>() / gap.len() as f32).sqrt();
+        assert!((rms - 0.5 / 2f32.sqrt()).abs() < 0.06, "{rms}");
+        assert!((freq(gap, 48_000) - 440.0).abs() < 8.0, "{}", freq(gap, 48_000));
+        // No hole at the joins of the copies (copy length (540 + 3 * 20) / 4 = 150 ms).
+        let step = (0.130 * 48_000.0) as usize;
+        let from = 24_000 - (0.02 * 48_000.0) as usize;
+        for k in 1..4 {
+            let at = from + k * step;
+            let around = &right[at - 200..at + 1400];
+            let peak = around.iter().fold(0f32, |m, s| m.max(s.abs()));
+            assert!(peak > 0.3, "copy {k}: {peak}");
+        }
+    }
+
     #[test]
     fn second_track_is_silent_in_a_gap() {
         // The second track is cut at 1.5 s and the right part starts 0.5 s later: a gap from 1.5 s to 2.0 s.
         let mut req = request(StretchMode::Untouched, Which::Second);
-        req.edit = Edit { cuts: vec![1.5], offsets: vec![0.0, -0.5], gaps: vec![GapFill::default()], original_fx: Default::default() };
+        req.edit = Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![GapFill::default()], original_fx: Default::default() };
         let out = render(&req);
         let rms = |a: usize, b: usize| (out[a..b].iter().map(|s| s[1] * s[1]).sum::<f32>() / (b - a) as f32).sqrt();
         assert!(rms(0, 20_000) > 0.3, "before the gap");

@@ -100,7 +100,7 @@ impl PitchApp {
                     ui.close();
                     self.export_project_dialog();
                 }
-                if ui.add_enabled(!self.edit.cuts.is_empty(), egui::Button::new(rich(icons::ERASER, icons::ROSE, "Clear cut points", ui))).clicked() {
+                if ui.add_enabled(!self.edit.cuts.is_empty() || self.edit.head.is_some() || self.edit.tail.is_some(), egui::Button::new(rich(icons::ERASER, icons::ROSE, "Clear cut points", ui))).clicked() {
                     self.record_new(crate::history::Kind::ClearCuts);
                     self.clear_cuts();
                     self.info("Cut points cleared");
@@ -110,6 +110,7 @@ impl PitchApp {
                 let both = self.tracks.iter().all(Option::is_some);
                 if ui.add_enabled(both, egui::Button::new(rich(icons::SHUFFLE, icons::VIOLET, "Swap tracks", ui))).clicked() {
                     self.tracks.swap(0, 1);
+                    self.video_swap();
                     self.fill_downmix = None;
                     self.refresh_sources();
                     self.offset = 0.0;
@@ -145,6 +146,21 @@ impl PitchApp {
                 if ui.add_enabled(self.history.can_redo(), egui::Button::new(redo)).clicked() {
                     ui.close();
                     self.redo();
+                }
+                ui.separator();
+                // The menu actions use the position line (the mouse is over the menu).
+                let can_delete = self.can_delete_segment();
+                if ui.add_enabled(can_delete, egui::Button::new("Delete segment    Del")).clicked() {
+                    ui.close();
+                    self.delete_segment(false, false);
+                }
+                if ui.add_enabled(can_delete, egui::Button::new("Delete segment and close the gap    Shift+Del")).clicked() {
+                    ui.close();
+                    self.delete_segment(true, false);
+                }
+                if ui.add_enabled(self.nearest_cut().is_some(), egui::Button::new("Remove cut    Ctrl+Del")).clicked() {
+                    ui.close();
+                    self.delete_cut();
                 }
             });
 
@@ -188,6 +204,27 @@ impl PitchApp {
                 });
                 ui.checkbox(&mut self.cfg.show_position_line, rich(icons::RULER, icons::CYAN, "Position line", ui))
                     .on_hover_text("The position shown in the toolbar is at this line");
+                for (i, text) in [(0usize, "Original track (H)"), (1, "Second track")] {
+                    let mut on = self.is_shown(i);
+                    let allowed = !on || self.can_hide(i);
+                    if ui.add_enabled(allowed, egui::Checkbox::new(&mut on, rich(icons::EYE, icons::SLATE, text, ui))).changed() {
+                        self.toggle_shown(i);
+                    }
+                }
+                {
+                    let available = self.video_available();
+                    let mut on = self.cfg.video_preview;
+                    let check = egui::Checkbox::new(&mut on, rich(icons::MONITOR, icons::SKY, "Video preview (V)", ui));
+                    let r = ui.add_enabled(available || self.cfg.video_preview, check);
+                    let r = if available || self.cfg.video_preview {
+                        r.on_hover_text("The picture of the video in mpv (or the built-in window), moving in sync with the sound while playing; the player is chosen in Tools setup")
+                    } else {
+                        r.on_disabled_hover_text("No open file has video")
+                    };
+                    if r.changed() {
+                        self.set_video_preview(on);
+                    }
+                }
                 ui.separator();
                 if ui.button(rich(icons::ROTATE_CCW, icons::ORANGE, "Reset delay    Shift+0", ui)).clicked() {
                     self.record_new(crate::history::Kind::Reset(self.active));
@@ -408,7 +445,7 @@ impl PitchApp {
                 .on_hover_text("How the gaps of new cuts are filled; each gap can be changed by clicking its label");
             let last = self.cfg.gap_default == crate::config::GapDefault::Last;
             let mut fill = self.cfg.gap_menu_fill();
-            if super::gaps::gap_controls(ui, &mut fill, !last) {
+            if super::gaps::gap_controls(ui, &mut fill, !last, None) {
                 self.cfg.set_gap_menu_fill(&fill);
             }
             super::gaps::light_separator(ui);
@@ -548,8 +585,16 @@ impl PitchApp {
             if cancel {
                 self.cancel_export();
             }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| match &self.message {
-                Some((text, is_error, _)) => {
+            // While files open, "Opening <name>..." takes the place of an info message (not of an error).
+            let opening = self.opening_text().filter(|_| !self.message.as_ref().is_some_and(|m| m.1));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| match (&opening, &self.message) {
+                (Some(text), _) => {
+                    if icons::icons_shown() {
+                        ui.label(icon(icons::INFO, icons::SKY));
+                    }
+                    ui.label(text.as_str());
+                }
+                (None, Some((text, is_error, _))) => {
                     let (glyph, color) = if *is_error { (icons::TRIANGLE_ALERT, icons::ORANGE) } else { (icons::INFO, icons::SKY) };
                     if icons::icons_shown() {
                         ui.label(icon(glyph, color));
@@ -559,7 +604,7 @@ impl PitchApp {
                         open_tools = true;
                     }
                 }
-                None => {
+                (None, None) => {
                     ui.label(RichText::new("F1: keyboard shortcuts").weak());
                 }
             });

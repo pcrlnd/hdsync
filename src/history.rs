@@ -21,6 +21,10 @@ pub enum Kind {
     OriginalFx,
     Cut,
     Delete,
+    /// Deleted segment `n` (0-based), leaving a gap.
+    DeleteSegment(usize),
+    /// Deleted segment `n` (0-based) and moved the later ones earlier.
+    DeleteSegmentClose(usize),
     Align,
     Search,
     ClearCuts,
@@ -35,6 +39,8 @@ impl Kind {
             Kind::OriginalFx => "change original gain/compressor".to_owned(),
             Kind::Cut => "cut".to_owned(),
             Kind::Delete => "remove cut".to_owned(),
+            Kind::DeleteSegment(k) => format!("delete segment {}", k + 1),
+            Kind::DeleteSegmentClose(k) => format!("delete segment {} and close the gap", k + 1),
             Kind::Align => "line up with previous segment".to_owned(),
             Kind::Search => "search".to_owned(),
             Kind::ClearCuts => "clear cut points".to_owned(),
@@ -285,5 +291,34 @@ mod tests {
         h.clear();
         assert!(!h.can_undo() && !h.can_redo());
         assert_eq!(h.undo(&0), None);
+    }
+
+    #[test]
+    fn deleting_a_segment_is_a_step_with_its_own_label() {
+        use crate::cut::{Edit, GapFill};
+        assert_eq!(Kind::DeleteSegment(1).label(), "delete segment 2");
+        assert_eq!(Kind::DeleteSegmentClose(0).label(), "delete segment 1 and close the gap");
+        let mut e = Edit::new(0.0);
+        e.split(1.0, 0.01, GapFill::default()).unwrap();
+        e.split(2.0, 0.01, GapFill::default()).unwrap();
+        let mut h = History::<Edit>::default();
+        let mut now = e.clone();
+        let mut states = vec![now.clone()];
+        for (k, ripple) in [(1, true), (0, false)] {
+            let before = now.clone();
+            now.delete_segment(k, ripple, 5.0).unwrap();
+            h.record_new(if ripple { Kind::DeleteSegmentClose(k) } else { Kind::DeleteSegment(k) }, &before);
+            states.push(now.clone());
+        }
+        assert!(now.has_removed());
+        // Undo restores head, tail, resume points and offsets exactly; redo comes back to the same state.
+        assert_eq!(h.undo_kind(), Some(Kind::DeleteSegment(0)));
+        let (back, kind) = h.undo(&now).unwrap();
+        assert_eq!((back.clone(), kind), (states[1].clone(), Kind::DeleteSegment(0)));
+        let (back, kind) = h.undo(&back).unwrap();
+        assert_eq!((back.clone(), kind), (states[0].clone(), Kind::DeleteSegmentClose(1)));
+        assert!(!back.has_removed());
+        assert_eq!(h.redo(&back).unwrap().0, states[1]);
+        assert_eq!(h.redo(&states[1]).unwrap().0, states[2]);
     }
 }

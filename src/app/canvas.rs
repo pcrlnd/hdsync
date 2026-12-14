@@ -664,7 +664,7 @@ impl PitchApp {
         }
 
         // What is playing: the played range as a band, and the moving line.
-        if self.play_rx.is_none() && self.play_position().is_none() {
+        if !self.preparing_or_playing() {
             self.play_range = None;
         }
         if let Some((a, b)) = self.play_range {
@@ -687,7 +687,8 @@ impl PitchApp {
             }
             ctx.request_repaint();
         }
-        if let Some(played) = self.play_position() {
+        // (Playing until stopped, the position line itself moves.)
+        if let Some(played) = self.play_position().filter(|_| self.cont.is_none()) {
             let x = time_x(self.play_start + played);
             if x >= area.left() && x <= area.right() {
                 painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.5, icons::SKY));
@@ -698,7 +699,28 @@ impl PitchApp {
         // Track labels and decoding progress.
         let label_bg = if light { Color32::from_white_alpha(215) } else { Color32::from_black_alpha(170) };
         let label_text = if light { Color32::from_gray(30) } else { Color32::from_gray(230) };
-        self.paint_track_labels(ui, &ctx, &painter, area, light, &small, label_text);
+        let eyes = self.paint_track_labels(ui, &ctx, &painter, area, light, &small, label_text);
+        // The eye of a label shows or hides its track; the click does not reach the picture (see the gap labels).
+        for (i, rect) in eyes {
+            let can = !self.is_shown(i) || self.can_hide(i);
+            // A greyed eye still takes the click, so it never reaches the picture.
+            let r = ui.interact(rect, ui.scope_id().with(("track_eye", i)), Sense::click());
+            let text = if !can {
+                "At least one track stays visible"
+            } else {
+                match (i, self.is_shown(i)) {
+                    (0, true) => "Hide the original (H)",
+                    (0, false) => "Show the original (H)",
+                    (_, true) => "Hide the second track",
+                    (_, false) => "Show the second track",
+                }
+            };
+            let r = if can { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
+            r.clone().on_hover_text(text);
+            if can && r.clicked() {
+                self.toggle_shown(i);
+            }
+        }
 
         // Cursor readout.
         Self::paint_cursor_readout(&painter, &response, area, spec_rect, env_rect, wave_rect, &view, cols, ppp, &mono, light, label_bg, label_text);
@@ -837,7 +859,18 @@ impl PitchApp {
             self.cache.envelopes.version(),
         ];
         let data_changed = versions != self.last_versions && !self.last_complete;
-        if self.last_key.as_ref() != Some(&key)
+        // While the picture scrolls with the sound, a new position alone asks for at most 30 pictures a second (the
+        // columns are cached; building the picture takes the cores the audio callback also needs).
+        let only_moved = self.cont.is_some()
+            && self.last_key.as_ref().is_some_and(|k| {
+                let mut v = k.view.clone();
+                v.pos = key.view.pos;
+                v == key.view && (k.cols, k.spec_rows, k.env_rows, k.wave_rows, &k.ids) == (cols, spec_rows, env_rows, wave_rows, &key.ids)
+            });
+        let min_gap = Duration::from_millis(33);
+        if only_moved && self.last_key.as_ref() != Some(&key) && self.last_submit.elapsed() < min_gap {
+            ctx.request_repaint_after(min_gap.saturating_sub(self.last_submit.elapsed()));
+        } else if self.last_key.as_ref() != Some(&key)
             || (data_changed && self.last_submit.elapsed() > Duration::from_millis(120))
         {
             self.generation += 1;
@@ -1193,7 +1226,7 @@ impl PitchApp {
         let overlap_color = if light { Color32::from_rgb(0x03, 0x69, 0xA1) } else { icons::SKY };
         let edit = &self.edit;
         let mut gap_labels = Vec::new();
-        if edit.cuts.is_empty() {
+        if edit.cuts.is_empty() && edit.head.is_none() && edit.tail.is_none() {
             return gap_labels;
         }
         let original_color = self.sample_colors(self.cfg.color_scheme, light)[0];
@@ -1253,10 +1286,27 @@ impl PitchApp {
                 .collect();
             painter.add(egui::Shape::line(points, stroke));
         };
+        // Where the first segment starts and the last one ends, when audio was removed there.
+        let ends = [edit.head_fade().map(|f| (f.0, f, true)), edit.tail_fade().map(|f| (f.1, f, false))];
+        for (t, fade, is_head) in ends.into_iter().flatten() {
+            let x = time_x(t);
+            if in_view(x) {
+                painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], thin);
+            }
+            if is_head {
+                curve(fade, &|t| edit.head_gain(t), rising);
+            } else {
+                curve(fade, &|t| edit.tail_gain(t), falling);
+            }
+            if let Some(len) = timeline {
+                let m = bar_rect.left() + ((t / len).clamp(0.0, 1.0) as f32) * bar_rect.width();
+                painter.line_segment([Pos2::new(m, bar_rect.top()), Pos2::new(m, bar_rect.bottom())], thin);
+            }
+        }
         for j in edit.joins() {
             let (xe, xs) = (time_x(j.e), time_x(j.s));
             match j.kind {
-                crate::cut::JoinKind::Seamless => {
+                crate::cut::JoinKind::Seamless | crate::cut::JoinKind::Joined => {
                     if in_view(xe) {
                         painter.line_segment([Pos2::new(xe, area.top()), Pos2::new(xe, area.bottom())], line);
                         painter.add(egui::Shape::convex_polygon(
@@ -1288,8 +1338,21 @@ impl PitchApp {
                         let range = (j.fill_in.0, j.fill_out.1);
                         curve(range, &|t| j.fill_gain(t), Stroke::new(1.5, original_color));
                     }
+                    if let Some(rep) = j.repeat {
+                        // Every copy has its own curve; the ones narrower than 2 px are not worth drawing.
+                        for copy in 0..rep.count {
+                            let range = rep.copy_range(copy);
+                            if time_x(range.1) - time_x(range.0) >= 2.0 {
+                                curve(range, &|t| rep.gain(copy, t), Stroke::new(1.5, repeat_color));
+                            }
+                        }
+                    }
                     if r >= area.left() && l <= area.right() {
-                        let text = format!("gap {:.3} ms \u{b7} {}", (j.s - j.e) * 1000.0, j.mode.label());
+                        let mode = match j.repeat {
+                            Some(rep) if rep.count > 1 => format!("{} \u{d7}{}", j.mode.label(), rep.count),
+                            _ => j.mode.label().to_owned(),
+                        };
+                        let text = format!("gap {:.3} ms \u{b7} {mode}", (j.s - j.e) * 1000.0);
                         let rect = label(text, (l + r) / 2.0, label_y);
                         painter.rect_stroke(rect, 5.0, Stroke::new(1.0, marker.gamma_multiply(0.6)), egui::StrokeKind::Inside);
                         gap_labels.push((j.index, rect));
@@ -1314,7 +1377,7 @@ impl PitchApp {
             if let Some(len) = timeline {
                 let bx = |t: f64| bar_rect.left() + ((t / len).clamp(0.0, 1.0) as f32) * bar_rect.width();
                 match j.kind {
-                    crate::cut::JoinKind::Seamless => {
+                    crate::cut::JoinKind::Seamless | crate::cut::JoinKind::Joined => {
                         painter.line_segment([Pos2::new(bx(j.e), bar_rect.top()), Pos2::new(bx(j.e), bar_rect.bottom())], Stroke::new(1.5, marker));
                     }
                     kind => {
@@ -1331,7 +1394,8 @@ impl PitchApp {
         gap_labels
     }
 
-    fn paint_track_labels(&self, ui: &egui::Ui, ctx: &egui::Context, painter: &egui::Painter, area: Rect, light: bool, small: &FontId, label_text: Color32) {
+    fn paint_track_labels(&self, ui: &egui::Ui, ctx: &egui::Context, painter: &egui::Painter, area: Rect, light: bool, small: &FontId, label_text: Color32) -> Vec<(usize, Rect)> {
+        let mut eyes = Vec::new();
         let mut y = area.top() + 8.0;
         let weak = label_text.gamma_multiply(0.6);
         let layout = |text: String, color: Color32| painter.layout_no_wrap(text, small.clone(), color);
@@ -1341,10 +1405,13 @@ impl PitchApp {
             let Some(track) = track else { continue };
             let [c1, _, c2] = self.sample_colors(self.cfg.color_scheme, light);
             let color = if i == 0 { c1 } else { c2 };
+            // A hidden track's row is drawn weaker.
+            let shown = self.is_shown(i);
+            let (color, label_text, weak) = if shown { (color, label_text, weak) } else { (color.gamma_multiply(0.45), label_text.gamma_multiply(0.5), weak.gamma_multiply(0.5)) };
             let name = layout(track.name.clone(), label_text);
             let stream = layout(track.stream.summary(), label_text);
             let matched = track.matched.as_ref().map(|m| layout(m.describe(&track.stream), weak));
-            let stream_x = 23.0 + name_w + 18.0;
+            let stream_x = 41.0 + name_w + 18.0;
             let matched_x = stream_x + stream.size().x + 18.0;
             let text_w = matched.as_ref().map_or(stream_x + stream.size().x, |m| matched_x + m.size().x);
             let waiting = track.awaiting_downmix.then(|| layout("waiting for the downmix choice".to_owned(), weak));
@@ -1357,8 +1424,14 @@ impl PitchApp {
             let width = (text_w + 7.0).max(if progress.is_some() { 260.0 } else { 0.0 });
             let bg = Rect::from_min_size(Pos2::new(area.left() + 8.0, y), Vec2::new(width, h));
             paint_label_box(&painter, bg, light);
-            painter.rect_filled(Rect::from_min_size(bg.min + Vec2::new(8.0, 7.0), Vec2::splat(9.0)), 2.0, color);
-            painter.galley(bg.min + Vec2::new(23.0, 4.0), name, label_text);
+            // The eye is drawn with any icon setting; it is greyed out when this track cannot be hidden.
+            let eye_rect = Rect::from_min_size(bg.min + Vec2::new(2.0, 0.0), Vec2::new(20.0, 20.0));
+            let can = !shown || self.can_hide(i);
+            let eye_color = if can { label_text } else { label_text.gamma_multiply(0.4) };
+            painter.text(Pos2::new(bg.min.x + 12.0, bg.min.y + 4.0 + 6.5), Align2::CENTER_CENTER, if shown { icons::EYE } else { icons::EYE_OFF }, small.clone(), eye_color);
+            eyes.push((i, eye_rect));
+            painter.rect_filled(Rect::from_min_size(bg.min + Vec2::new(26.0, 7.0), Vec2::splat(9.0)), 2.0, color);
+            painter.galley(bg.min + Vec2::new(41.0, 4.0), name, label_text);
             painter.galley(bg.min + Vec2::new(stream_x, 4.0), stream, label_text);
             if let Some(w) = waiting {
                 painter.galley(bg.min + Vec2::new(matched_x, 4.0), w, icons::ORANGE);
@@ -1388,6 +1461,7 @@ impl PitchApp {
             }
             y += h + 6.0;
         }
+        eyes
     }
 
     fn paint_cursor_readout(painter: &egui::Painter, response: &egui::Response, area: Rect, spec_rect: Rect, env_rect: Rect, wave_rect: Rect, view: &View, cols: usize, ppp: f32, mono: &FontId, light: bool, label_bg: Color32, label_text: Color32) {
@@ -1524,7 +1598,7 @@ impl PitchApp {
 
     /// Play / stop button and the Playback menu (length, channels).
     fn playback_controls(&mut self, ui: &mut egui::Ui, size: Vec2) {
-        let playing = self.play_position().is_some() || self.play_rx.is_some();
+        let playing = self.preparing_or_playing();
         let mode_name = match self.cfg.play_mode {
             PlayMode::Second => "second track only (P)",
             PlayMode::Both => "both mixed (O)",
@@ -1561,7 +1635,7 @@ impl PitchApp {
                     ("O", "both tracks mixed", Some(PlayMode::Both)),
                     ("L", "original left, second track right", Some(PlayMode::Split)),
                     ("Shift+P", "original only", None),
-                    ("Esc / Space", "stop", None),
+                    ("Esc", "stop", None),
                 ] {
                     ui.label(RichText::new(key).strong().monospace());
                     if mode == Some(cur) {
@@ -1574,6 +1648,8 @@ impl PitchApp {
             });
             ui.add_space(4.0);
             ui.label(RichText::new("Keys play from the mouse position over the picture, otherwise from the position line.").small().weak());
+            ui.label(RichText::new("Space: play until stopped / stop").strong());
+            ui.label(RichText::new("From the position line, in the play mode above; P, O, L and Shift+P then switch what is heard.").small().weak());
         })
         .response
         .on_hover_text(format!("Playback: {summary}"));

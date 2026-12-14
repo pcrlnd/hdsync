@@ -47,9 +47,11 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `cut_at` | Where C and the scissors button cut: `click` (switch to the cut tool, one click cuts there) or `position` (cut at once at the position line) | `click` |
 | `gap_default` | What new gaps get: `repeat`, `silence`, `original` (with the settings below) or `last` (the settings of the gap created or edited last) | `silence` |
 | `gap_menu_mode` | The mode the menu shows while `gap_default` is `last`: the one chosen last among the first three | `silence` |
-| `gap_fade_ms` | Silence at new gaps: fade-out of the left segment and fade-in of the right one in ms (0 to 500) | `5.0` |
+| `gap_fade_ms` | Silence at new gaps: fade-out of the left segment and fade-in of the right one in ms (0 to 500) | `10.0` |
 | `gap_crossfade_ms` | Original at new gaps: crossfade length at both ends of the fill in ms (0 to 2000) | `200.0` |
-| `[gap_last]` | The settings of the gap created or edited last, a table with `mode`, `fade_ms`, and `crossfade_ms` (absent: nothing remembered yet) | absent |
+| `gap_repeat_crossfade_ms` | Repeat at new gaps: crossfade length at both ends of the copy of the audio before the gap, and between its copies, in ms (0 to 2000). A config without this key (0.15.0 or older) has its `gap_fade_ms` and `gap_last.fade_ms` of exactly `5.0` changed to `10.0` when loaded | `10.0` |
+| `gap_repeats` | Repeat at new gaps: how many times the copied audio plays in the gap (1 to 100; each gap limits it when it is used, so that the crossfades do not overlap) | `1` |
+| `[gap_last]` | The settings of the gap created or edited last, a table with `mode`, `fade_ms`, `crossfade_ms`, `repeat_crossfade_ms` and `repeats` (1 to 100, default 1 when absent) (absent: nothing remembered yet) | absent |
 | `play_seconds` | Length of the playback in seconds (0.5 to 60) | `5.0` |
 | `play_volume_db` | Master volume of the playback in dB (-40 to 0; -40 is almost silent); not used by the export | `0.0` |
 | `play_mode` | What P and the play button play: `second` (only the second track), `both` (both mixed in the middle) or `split` (original left, second track right) | `split` |
@@ -66,4 +68,12 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `last_dir` | Last folder used in the open dialog | `""` |
 | `window_width` | Window width | `1400.0` |
 | `window_height` | Window height | `820.0` |
+| `video_preview` | The video preview (mpv or the built-in window) is on (View > Video preview, V) | `false` |
+| `video_player` | The program that shows the video: `"mpv"` (hdsync starts it itself; the built-in window is used where it is not found) or `"builtin"` | `"mpv"` |
+| `mpv_path` | mpv's file or folder; empty: found automatically (PATH, the registry on Windows, Homebrew and the usual folders) | `""` |
+| `video_decoding` | Decoding of the built-in video window: `"gpu"` (the graphics card first, the processor when that fails) or `"cpu"` (the processor only) | `"gpu"` |
+| `video_width` | Width of the video window at 100% scaling, in pixels | `640.0` |
+| `video_height` | Height of the video window at 100% scaling, in pixels | `360.0` |
+| `video_x` | Position of the video window (left edge, at 100% scaling), only written where the system reports window positions (not on Wayland); absent: the system places the window. A position that is not near the main window's screen is not used | absent |
+| `video_y` | Position of the video window (top edge), see `video_x` | absent |
 

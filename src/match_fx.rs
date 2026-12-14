@@ -124,13 +124,16 @@ fn subtract(ranges: Vec<(f64, f64)>, cut: (f64, f64)) -> Vec<(f64, f64)> {
 /// The timeline ranges where one segment of the second track is audible at full gain, no fill is heard, and
 /// both tracks have audio (`dur0`, `dur1`: their lengths in seconds).
 fn usable_ranges(edit: &Edit, mode: StretchMode, ratio: f64, dur0: f64, dur1: f64) -> Vec<(f64, f64, usize)> {
-    let fills = edit.fill_ranges();
+    // Neither an original fill nor a repeat copy may be heard.
+    let mut fills = edit.fill_ranges();
+    fills.extend(edit.joins().iter().filter_map(|j| j.repeat_range()));
     let mut out = Vec::new();
     let mut gains = Vec::new();
     for k in 0..edit.len() {
         let off = edit.offsets[k];
-        let lo = if k == 0 { f64::NEG_INFINITY } else { edit.join(k - 1).b_fade.1 };
-        let hi = if k < edit.cuts.len() { edit.join(k).a_fade.0 } else { f64::INFINITY };
+        // Removed audio is not part of any segment; the fades at the head and the tail are not usable either.
+        let lo = if k == 0 { edit.head_fade().map_or(f64::NEG_INFINITY, |f| f.1) } else { edit.join(k - 1).b_fade.1 };
+        let hi = if k < edit.cuts.len() { edit.join(k).a_fade.0 } else { edit.tail_fade().map_or(f64::INFINITY, |f| f.0) };
         let (s_lo, s_hi) = (timeline_time(mode, ratio, 0.0, off), timeline_time(mode, ratio, dur1, off));
         let lo = lo.max(0.0).max(s_lo.min(s_hi));
         let hi = hi.min(dur0).min(s_lo.max(s_hi));
@@ -145,7 +148,7 @@ fn usable_ranges(edit: &Edit, mode: StretchMode, ratio: f64, dur0: f64, dur1: f6
             // Make sure nothing else is audible there (segments much shorter than their fades).
             let clean = [a + 1e-6, (a + b) / 2.0, b - 1e-6].iter().all(|&t| {
                 edit.gains(t, &mut gains);
-                gains.len() == 1 && gains[0].0 == k && gains[0].1 >= 0.9999 && edit.fill_gain(t) == 0.0
+                gains.len() == 1 && gains[0].0 == crate::cut::Voice::Segment(k) && gains[0].1 >= 0.9999 && edit.fill_gain(t) == 0.0
             });
             if clean && b > a {
                 out.push((a, b, k));
@@ -662,8 +665,11 @@ mod tests {
         // Gap 20 s .. 23 s: segment 1 reads the second track 3 s earlier.
         let edit = Edit {
             cuts: vec![20.0],
+            resume: vec![20.0],
+            head: None,
+            tail: None,
             offsets: vec![0.0, -3.0],
-            gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.0, crossfade: 0.2 }],
+            gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.0, crossfade: 0.2, repeat_crossfade: 0.01, repeats: 1 }],
             original_fx: OriginalFx::default(),
         };
         let cut = |x: &[f32]| -> Vec<f32> {
@@ -685,13 +691,56 @@ mod tests {
     fn usable_ranges_leave_out_gaps() {
         let edit = Edit {
             cuts: vec![20.0],
+            resume: vec![20.0],
+            head: None,
+            tail: None,
             offsets: vec![0.0, -3.0],
-            gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.0, crossfade: 0.2 }],
+            gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.0, crossfade: 0.2, repeat_crossfade: 0.01, repeats: 1 }],
             original_fx: OriginalFx::default(),
         };
         let r = usable_ranges(&edit, StretchMode::Untouched, 1.0, 100.0, 100.0);
         assert_eq!(r.len(), 2, "{r:?}");
         assert!((r[0].1 - 20.0).abs() < 1e-9 && (r[1].0 - 23.0).abs() < 1e-9, "{r:?}");
+    }
+
+    #[test]
+    fn usable_ranges_ignore_removed_audio() {
+        let silence = GapFill { mode: GapMode::Silence, fade: 0.0, ..GapFill::default() };
+        let base = || Edit {
+            cuts: vec![20.0, 40.0],
+            resume: vec![20.0, 40.0],
+            head: None,
+            tail: None,
+            offsets: vec![0.0; 3],
+            gaps: vec![silence; 2],
+            original_fx: OriginalFx::default(),
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // The middle segment deleted, a gap of 20 s: neither it nor the gap is used.
+        let mut e = base();
+        e.delete_segment(1, false, 100.0).unwrap();
+        let r = usable_ranges(&e, StretchMode::Untouched, 1.0, 100.0, 100.0);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!(near(r[0].0, 0.0) && near(r[0].1, 20.0) && near(r[1].0, 40.0) && near(r[1].1, 100.0), "{r:?}");
+        assert_eq!((r[0].2, r[1].2), (0, 1));
+        // Closed: the pieces meet at 20 s in a plain cut, so both are usable up to it.
+        let mut e = base();
+        e.delete_segment(1, true, 100.0).unwrap();
+        let r = usable_ranges(&e, StretchMode::Untouched, 1.0, 100.0, 100.0);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!(near(r[0].1, 20.0) && near(r[1].0, 20.0), "{r:?}");
+        // The first one deleted: nothing before the head (and its fade in).
+        let mut e = base();
+        e.delete_segment(0, false, 100.0).unwrap();
+        let r = usable_ranges(&e, StretchMode::Untouched, 1.0, 100.0, 100.0);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!(near(r[0].0, 20.005) && near(r[0].1, 40.0) && near(r[1].0, 40.0) && near(r[1].1, 100.0), "{r:?}");
+        // The last one deleted: nothing after the tail.
+        let mut e = base();
+        e.delete_segment(2, false, 100.0).unwrap();
+        let r = usable_ranges(&e, StretchMode::Untouched, 1.0, 100.0, 100.0);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!(near(r[0].0, 0.0) && near(r[0].1, 20.0) && near(r[1].0, 20.0) && near(r[1].1, 40.0 - 0.005), "{r:?}");
     }
 
     /// The real files: test/eng.ec3 is the original, test/hun.ac3 the second track.

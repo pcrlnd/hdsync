@@ -292,6 +292,103 @@ pub fn probe(tools: &Tools, file: &Path) -> Result<Vec<AudioStream>, String> {
     Ok(streams)
 }
 
+/// The video stream of a file that the preview shows, with what is needed to map its pictures to audio time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoInfo {
+    /// Index among all streams (`-map 0:N`).
+    pub stream_index: usize,
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    /// Sample aspect ratio (1:1 when unknown).
+    pub sar: (u32, u32),
+    /// Frame rate of the grid the pictures are taken on, as a fraction.
+    pub fps: (u32, u32),
+    /// `start_time` of the video stream, seconds.
+    pub start: f64,
+    /// `start_time` of the container: what `-ss` counts from.
+    pub container_start: f64,
+    /// `start_time` of the chosen audio stream: timeline 0 of a track is its first decoded sample.
+    pub audio_start: f64,
+    pub transfer: String,
+    pub primaries: String,
+    pub matrix: String,
+    /// More than 8 bits per component.
+    pub high_bit_depth: bool,
+    pub duration: Option<f64>,
+}
+
+/// `24000/1001` or `25` as a fraction; `None` for 0, 0/0 and nonsense.
+pub fn parse_rational(text: &str) -> Option<(u32, u32)> {
+    let (n, d) = match text.split_once('/') {
+        Some((n, d)) => (n.trim().parse::<u32>().ok()?, d.trim().parse::<u32>().ok()?),
+        None => (text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0 && v.fract() == 0.0)? as u32, 1),
+    };
+    (n > 0 && d > 0).then_some((n, d))
+}
+
+/// Looks for the picture of `file`: the first video stream that is not an attached picture (cover art), with the
+/// start times needed to map it to the samples of audio stream number `audio_index`. `Ok(None)`: no video.
+pub fn probe_video(tools: &Tools, file: &Path, audio_index: usize) -> Result<Option<VideoInfo>, String> {
+    let out = command(&tools.ffprobe)
+        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+        .arg(file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("cannot run ffprobe: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err.lines().last().unwrap_or("ffprobe failed").to_owned());
+    }
+    let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe output: {e}"))?;
+    Ok(video_from_json(&json, audio_index))
+}
+
+fn video_from_json(json: &Value, audio_index: usize) -> Option<VideoInfo> {
+    let streams = json["streams"].as_array()?;
+    let video = streams.iter().enumerate().find(|(_, s)| {
+        s["codec_type"].as_str() == Some("video") && s["disposition"]["attached_pic"].as_i64().unwrap_or(0) == 0
+    })?;
+    let (stream_index, v) = (video.1["index"].as_u64().map_or(video.0, |i| i as usize), video.1);
+    let (width, height) = (v["width"].as_u64()? as u32, v["height"].as_u64()? as u32);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let sar = v["sample_aspect_ratio"].as_str().and_then(|s| parse_rational(&s.replace(':', "/"))).unwrap_or((1, 1));
+    let sane = |r: &(u32, u32)| (r.0 as f64 / r.1 as f64) <= 240.0;
+    let fps = [&v["avg_frame_rate"], &v["r_frame_rate"]]
+        .iter()
+        .filter_map(|x| x.as_str().and_then(parse_rational))
+        .find(sane)
+        .unwrap_or((25, 1));
+    let audio_start = streams
+        .iter()
+        .filter(|s| s["codec_type"].as_str() == Some("audio"))
+        .nth(audio_index)
+        .and_then(|s| num(&s["start_time"]))
+        .unwrap_or(0.0);
+    let text = |k: &str| v[k].as_str().filter(|s| *s != "unknown").unwrap_or("").to_owned();
+    let pix_fmt = text("pix_fmt");
+    let bits = v["bits_per_raw_sample"].as_str().and_then(|b| b.parse::<u32>().ok()).unwrap_or(0);
+    Some(VideoInfo {
+        stream_index,
+        codec: text("codec_name"),
+        width,
+        height,
+        sar,
+        fps,
+        start: num(&v["start_time"]).unwrap_or(0.0),
+        container_start: num(&json["format"]["start_time"]).unwrap_or(0.0),
+        audio_start,
+        transfer: text("color_transfer"),
+        primaries: text("color_primaries"),
+        matrix: text("color_space"),
+        high_bit_depth: bits > 8 || ["10le", "10be", "12le", "12be", "p010", "p016", "16le"].iter().any(|m| pix_fmt.contains(m)),
+        duration: num(&v["duration"]).or_else(|| num(&json["format"]["duration"])).filter(|d| d.is_finite() && *d > 0.0),
+    })
+}
+
 #[cfg(test)]
 mod label_tests {
     use super::*;
@@ -323,5 +420,42 @@ mod label_tests {
         assert_eq!(khz_label(44100), "44.1 kHz");
         assert_eq!(khz_label(96000), "96 kHz");
         assert_eq!(khz_label(22050), "22.05 kHz");
+    }
+}
+
+#[cfg(test)]
+mod video_probe_tests {
+    use super::*;
+
+    #[test]
+    fn rationals() {
+        assert_eq!(parse_rational("24000/1001"), Some((24000, 1001)));
+        assert_eq!(parse_rational("25"), Some((25, 1)));
+        assert_eq!(parse_rational("0/0"), None);
+        assert_eq!(parse_rational("1:1"), None);
+        assert_eq!(parse_rational("abc"), None);
+    }
+
+    #[test]
+    fn picks_the_video_and_skips_cover_art() {
+        let json: Value = serde_json::from_str(
+            r#"{"streams":[
+              {"index":0,"codec_type":"audio","start_time":"0.5"},
+              {"index":1,"codec_type":"video","codec_name":"mjpeg","width":500,"height":500,"disposition":{"attached_pic":1}},
+              {"index":2,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"sample_aspect_ratio":"1:1",
+               "r_frame_rate":"24000/1001","avg_frame_rate":"0/0","start_time":"1.000000","pix_fmt":"yuv420p10le",
+               "color_transfer":"smpte2084","color_space":"unknown","disposition":{"attached_pic":0}},
+              {"index":3,"codec_type":"audio","start_time":"2.25"}],
+              "format":{"start_time":"0.500000","duration":"60.0"}}"#,
+        )
+        .unwrap();
+        let v = video_from_json(&json, 1).unwrap();
+        assert_eq!((v.stream_index, v.width, v.height, v.fps), (2, 3840, 2160, (24000, 1001)));
+        assert_eq!((v.start, v.container_start, v.audio_start), (1.0, 0.5, 2.25));
+        assert!(v.high_bit_depth);
+        assert_eq!((v.transfer.as_str(), v.matrix.as_str()), ("smpte2084", ""));
+        assert_eq!(video_from_json(&json, 0).unwrap().audio_start, 0.5);
+        let audio_only: Value = serde_json::from_str(r#"{"streams":[{"index":0,"codec_type":"audio"}],"format":{}}"#).unwrap();
+        assert!(video_from_json(&audio_only, 0).is_none());
     }
 }

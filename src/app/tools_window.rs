@@ -8,7 +8,7 @@ use crate::ffmpeg;
 use crate::icons;
 use crate::tools::{self, Action, Check, Status, ToolInfo};
 use crossbeam_channel::{Receiver, TryRecvError};
-use crate::config::ToolsMode;
+use crate::config::{ToolsMode, VideoDecoding, VideoPlayer};
 use eframe::egui::{self, Align2, Color32, RichText};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -219,6 +219,15 @@ impl PitchApp {
         let sox_path = self.cfg.sox_path.trim().to_owned();
         let tools_dir = tools::tools_dir().map_or("-".to_owned(), |d| d.display().to_string());
         let in_use = self.tools.clone();
+        let player = self.cfg.video_player;
+        let decoding = self.cfg.video_decoding;
+        let mut mpv_text = self.cfg.mpv_path.clone();
+        let mpv_hint = self.mpv.found_path(self.cfg.mpv_path.trim()).map_or("not found".to_owned(), |p| p.display().to_string());
+        let decoder = crate::video::decoder_in_use();
+        let mut picked_player: Option<VideoPlayer> = None;
+        let mut picked_decoding: Option<VideoDecoding> = None;
+        let mut choose_mpv = false;
+        let max_height = (ctx.content_rect().height() - 90.0).max(200.0);
         window_new(ctx, icons::prefixed(icons::FILE_INPUT, "Tools setup"), true)
             .collapsible(false)
             .title_frame(title_frame(ctx))
@@ -227,6 +236,7 @@ impl PitchApp {
             .default_pos(ctx.content_rect().center())
             .open(&mut open)
             .show(ctx, |ui| {
+              egui::ScrollArea::vertical().auto_shrink([true, true]).max_height(max_height).show(ui, |ui| {
                 if ui.radio(mode == ToolsMode::Auto, "Find automatically").clicked() {
                     picked_mode = Some(ToolsMode::Auto);
                 }
@@ -370,8 +380,79 @@ impl PitchApp {
                         ui.end_row();
                     }
                 });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new("Video").strong());
+                egui::Grid::new("tools_video_grid").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Player");
+                    ui.horizontal(|ui| {
+                        if ui.radio(player == VideoPlayer::Mpv, "mpv").clicked() {
+                            picked_player = Some(VideoPlayer::Mpv);
+                        }
+                        if ui.radio(player == VideoPlayer::Builtin, "Built-in").clicked() {
+                            picked_player = Some(VideoPlayer::Builtin);
+                        }
+                    });
+                    ui.label("");
+                    ui.end_row();
+                    ui.label("mpv location");
+                    ui.add(egui::TextEdit::singleline(&mut mpv_text).hint_text(mpv_hint.as_str()).desired_width(300.0));
+                    ui.horizontal(|ui| {
+                        if ui.button("Choose\u{2026}").clicked() {
+                            choose_mpv = true;
+                        }
+                        if ui.add_enabled(!mpv_text.trim().is_empty(), egui::Button::new("Automatic")).clicked() {
+                            mpv_text.clear();
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Decoding");
+                    ui.horizontal(|ui| {
+                        if ui.radio(decoding == VideoDecoding::Gpu, "Graphics card").clicked() {
+                            picked_decoding = Some(VideoDecoding::Gpu);
+                        }
+                        if ui.radio(decoding == VideoDecoding::Cpu, "Processor").clicked() {
+                            picked_decoding = Some(VideoDecoding::Cpu);
+                        }
+                    });
+                    ui.label("");
+                    ui.end_row();
+                    ui.label("In use");
+                    ui.add(egui::Label::new(RichText::new(decoder.unwrap_or("-")).weak()).extend());
+                    ui.label("");
+                    ui.end_row();
+                });
+                ui.scope(|ui| {
+                    ui.set_max_width(520.0);
+                    ui.label(RichText::new("mpv is optional (never downloaded): without it the built-in window shows the video. Decoding is for the built-in window only.").small().weak());
+                });
+              });
             });
         self.show_tools = open;
+        if mpv_text != self.cfg.mpv_path {
+            self.cfg.mpv_path = mpv_text;
+            self.save_config(ctx, true);
+        }
+        if let Some(p) = picked_player.filter(|&p| p != self.cfg.video_player) {
+            self.cfg.video_player = p;
+            self.save_config(ctx, true);
+        }
+        if let Some(d) = picked_decoding.filter(|&d| d != self.cfg.video_decoding) {
+            self.cfg.video_decoding = d;
+            self.save_config(ctx, true);
+        }
+        if choose_mpv {
+            let mut dialog = rfd::FileDialog::new();
+            let current = std::path::Path::new(self.cfg.mpv_path.trim());
+            if let Some(dir) = current.parent().filter(|d| d.is_dir()) {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(file) = dialog.pick_file() {
+                self.cfg.mpv_path = file.to_string_lossy().into_owned();
+                self.save_config(ctx, true);
+            }
+        }
         if let Some(mode) = picked_mode.filter(|&m| m != self.cfg.tools_mode) {
             self.apply_tools_mode(ctx, mode);
         }

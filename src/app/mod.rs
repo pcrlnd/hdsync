@@ -1,5 +1,5 @@
 use crate::config::{ColorScheme, Config, FontChoice, PlayMode, StretchMode, Theme, ToolsMode};
-use crate::cut::Edit;
+use crate::cut::{Edit, Place};
 use crate::export::{self, FillDownmix};
 use crate::project;
 use crate::playback::{self, Which};
@@ -8,7 +8,7 @@ use crate::history::{History, Kind as EditKind};
 use crate::icons;
 use crate::render::{self, Renderer, View};
 use crate::search;
-use crate::source::{self, PcmSource, Progress, SampleSource};
+use crate::source::{self, FileId, PcmSource, Progress, SampleSource};
 use crate::spectrum::ColumnCache;
 use crate::update;
 use crate::fps;
@@ -23,14 +23,22 @@ use std::time::{Duration, Instant};
 mod canvas;
 mod changelog;
 mod colors;
+mod continuous;
 mod gaps;
 mod input;
 mod menus;
+mod mpv_bridge;
+mod opening;
+mod shown;
 mod tools_window;
+mod video_aspect;
+mod video_window;
 mod windows;
 
 use canvas::{freq_window, step_seconds};
 use changelog::{fetch_changelog, newer_version};
+use opening::Opening;
+use video_window::VideoUi;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -41,6 +49,8 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 
 struct Track {
     path: PathBuf,
+    /// The file's identity for the cache name, taken when it was opened (see `source::FileId`).
+    id: FileId,
     name: String,
     stream: AudioStream,
     source: Arc<dyn SampleSource>,
@@ -105,6 +115,7 @@ impl Drop for Track {
 struct StreamPicker {
     slot: usize,
     path: PathBuf,
+    id: FileId,
     streams: Vec<AudioStream>,
     choice: usize,
 }
@@ -135,6 +146,12 @@ struct DebugState {
     open_original: bool,
     /// Run "Match to second track" once the tracks are decoded (HDSYNC_DEBUG_OPEN=original_match).
     run_match: bool,
+    /// Open the popup of the first gap once there is one (HDSYNC_DEBUG_OPEN=gap).
+    open_gap: bool,
+    /// HDSYNC_DEBUG_POS: the position line once the first track is loaded.
+    pos: Option<f64>,
+    /// HDSYNC_DEBUG_HIDE: which tracks the picture shows after a track was opened.
+    hide: Option<[bool; 2]>,
 }
 
 pub struct PitchApp {
@@ -200,6 +217,8 @@ pub struct PitchApp {
     applied_font: FontChoice,
     zoom_accum: f32,
     last_area: Option<(Rect, usize)>,
+    /// Which tracks the picture shows (the user hides one with the eye on its label, H or the View menu); not saved.
+    shown: [bool; 2],
     /// The segments of the second track. `offset` is the editable offset of segment `active`.
     edit: Edit,
     /// Undo and redo of `edit` (see `record`).
@@ -231,10 +250,16 @@ pub struct PitchApp {
     play_rx: Option<Receiver<(Vec<[f32; 2]>, f64)>>,
     /// Position on the original where the current playback started.
     play_start: f64,
+    /// Playback that runs until it is stopped (see `continuous.rs`).
+    cont: Option<continuous::Cont>,
     /// Time range being played or prepared, highlighted on the canvas.
     play_range: Option<(f64, f64)>,
-    /// Files from the command line still to open: (slot, path).
-    pending_open: Vec<(usize, PathBuf)>,
+    /// Files and projects being opened in the background (see `opening.rs`).
+    opening: Opening,
+    /// The video preview window (see `video_window.rs`).
+    vid: VideoUi,
+    /// The video preview in mpv (see `mpv_bridge.rs`).
+    mpv: mpv_bridge::MpvUi,
 }
 
 /// A running "Match to second track": the result, how to stop it and the sources it measures.
@@ -287,8 +312,6 @@ impl PitchApp {
             )
         });
         let (cfg_scale, cfg_font) = (cfg.ui_scale, cfg.font);
-        // A single argument that is a project file opens the project instead of the two tracks.
-        let project_file = Some(&files).filter(|f| f.len() == 1).map(|f| f[0].clone()).filter(|f| project::is_project(f));
         let mut app = Self {
             bracket_keys: vec![(Key::F, true), (Key::G, false)],
             #[cfg(debug_assertions)]
@@ -296,8 +319,15 @@ impl PitchApp {
                 started: Instant::now(),
                 shot_path: std::env::var_os("HDSYNC_DEBUG_SCREENSHOT").map(PathBuf::from),
                 requested: false,
+                open_gap: false,
                 open_original: false,
                 run_match: false,
+                pos: std::env::var("HDSYNC_DEBUG_POS").ok().and_then(|v| v.parse::<f64>().ok()),
+                hide: match std::env::var("HDSYNC_DEBUG_HIDE").as_deref() {
+                    Ok("original") => Some([false, true]),
+                    Ok("second") => Some([true, false]),
+                    _ => None,
+                },
             },
             ctx: cc.egui_ctx.clone(),
             saved_cfg: cfg.clone(),
@@ -348,8 +378,9 @@ impl PitchApp {
             muted: false,
             play_rx: None,
             play_start: 0.0,
+            cont: None,
             play_range: None,
-            pending_open: if project_file.is_some() { Vec::new() } else { files.into_iter().enumerate().take(2).collect() },
+            opening: Opening::default(),
             show_changelog: false,
             changelog: ChangelogState::Idle,
             show_tools: false,
@@ -363,6 +394,9 @@ impl PitchApp {
             applied_font: cfg_font,
             zoom_accum: 0.0,
             last_area: None,
+            shown: [true, true],
+            vid: VideoUi::new(),
+            mpv: mpv_bridge::MpvUi::default(),
         };
         if let Some(problem) = font_problem {
             app.error(problem);
@@ -381,20 +415,23 @@ impl PitchApp {
                 Ok("tools") => app.open_tools_window(&cc.egui_ctx),
                 Ok("about") => app.show_about = true,
                 Ok("shortcuts") => app.show_shortcuts = true,
+                Ok("gap") => app.debug.open_gap = true,
                 Ok("original") => app.debug.open_original = true,
                 Ok("original_match") => (app.debug.open_original, app.debug.run_match) = (true, true),
                 _ => {}
             }
-            if let Some(pos) = std::env::var("HDSYNC_DEBUG_POS").ok().and_then(|v| v.parse::<f64>().ok()) {
+            app.debug_video_init();
+            // Kept by the first track that loads (opening is in the background and resets the position).
+            if let Some(pos) = app.debug.pos {
                 app.pos = pos;
             }
         }
         if app.tools_missing() {
             crate::console::log("Tools were not found");
         }
-        if let Some(list) = project_file {
-            app.open_project(&list);
-        }
+        // Command line files: a single project file opens the project instead of the two tracks (found out
+        // in the background, like all opening).
+        app.open_files(files, true);
         app
     }
 
@@ -407,10 +444,10 @@ impl PitchApp {
     #[cfg(debug_assertions)]
     fn debug_screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.debug.shot_path.clone() else { return };
-        if self.debug.requested {
+        if self.debug.requested || self.debug_video_active() {
             return;
         }
-        let loaded = self.tracks.iter().flatten().all(|t| t.progress.as_ref().is_none_or(|p| p.is_finished()));
+        let loaded = !self.opening_busy() && self.tracks.iter().flatten().all(|t| t.progress.as_ref().is_none_or(|p| p.is_finished()));
         let any = self.tracks.iter().any(Option::is_some);
         let drawn = !any || (self.shown_generation == self.generation && self.generation > 0 && self.last_complete);
         let tools_ready = !self.show_tools
@@ -505,7 +542,29 @@ impl PitchApp {
             pane_order: self.cfg.pane_order_indices(),
             u_lo,
             u_hi,
+            shown: shown::visible(self.shown, self.loaded()),
         }
+    }
+
+    /// Which tracks are loaded and not waiting for the downmix choice (the ones the picture can draw).
+    fn loaded(&self) -> [bool; 2] {
+        self.sources().map(|s| s.is_some())
+    }
+
+    /// Whether the picture draws `track` (see `shown::visible`).
+    fn is_shown(&self, track: usize) -> bool {
+        shown::visible(self.shown, self.loaded())[track]
+    }
+
+    /// Hiding `track` is allowed: both tracks are loaded and drawn.
+    fn can_hide(&self, track: usize) -> bool {
+        shown::can_hide(self.shown, self.loaded(), track)
+    }
+
+    /// Hides or shows `track` in the picture; the last drawn track stays.
+    fn toggle_shown(&mut self, track: usize) {
+        let loaded = self.loaded();
+        shown::toggle(&mut self.shown, loaded, track);
     }
 
     fn sources(&self) -> render::Tracks {
@@ -536,30 +595,13 @@ impl PitchApp {
         }
     }
 
-    fn open_path(&mut self, slot: usize, path: PathBuf) {
-        if let Some(dir) = path.parent() {
-            self.cfg.last_dir = dir.to_string_lossy().into_owned();
-        }
-        let Some(tools) = self.tools.clone() else {
-            self.error("ffmpeg was not found, so files cannot be opened.");
-            return;
-        };
-        match ffmpeg::probe(&tools, &path) {
-            Ok(streams) if streams.len() == 1 => {
-                let stream = streams.into_iter().next().unwrap();
-                self.load_track(slot, path, stream);
-            }
-            Ok(streams) => self.picker = Some(StreamPicker { slot, path, streams, choice: 0 }),
-            Err(e) => self.error(format!("{}: {e}", path.display())),
-        }
-    }
-
-    fn make_source(&self, path: &Path, stream: &AudioStream, matched: Option<source::MatchTo>, ctx: &egui::Context) -> Option<Track> {
+    fn make_source(&self, path: &Path, id: &FileId, stream: &AudioStream, matched: Option<source::MatchTo>, ctx: &egui::Context) -> Option<Track> {
         let tools = self.tools.as_ref()?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let src: Arc<PcmSource> = source::start_upfront(tools, path, stream, matched.clone(), ctx);
+        let src: Arc<PcmSource> = source::start_upfront_id(tools, path, id, stream, matched.clone(), ctx);
         Some(Track {
             path: path.to_path_buf(),
+            id: id.clone(),
             name,
             stream: stream.clone(),
             progress: Some(src.progress.clone()),
@@ -570,10 +612,11 @@ impl PitchApp {
     }
 
     /// A loaded original that is not decoded until the downmix choice is made.
-    fn make_placeholder(path: &Path, stream: &AudioStream) -> Track {
+    fn make_placeholder(path: &Path, id: &FileId, stream: &AudioStream) -> Track {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         Track {
             path: path.to_path_buf(),
+            id: id.clone(),
             name,
             stream: stream.clone(),
             source: PcmSource::placeholder(stream),
@@ -589,9 +632,9 @@ impl PitchApp {
     }
 
     /// The user opens a track: the downmix choice of the project is forgotten.
-    fn load_track(&mut self, slot: usize, path: PathBuf, stream: AudioStream) {
+    fn load_track(&mut self, slot: usize, path: PathBuf, id: FileId, stream: AudioStream) {
         self.fill_downmix = None;
-        self.load_track_keep_choice(slot, path, stream);
+        self.load_track_keep_choice(slot, path, id, stream);
     }
 
     /// The matched decode of the original applies and the choice can be made (more channels, a Dolby matrix exists).
@@ -632,13 +675,13 @@ impl PitchApp {
             if track.matched == want && track.awaiting_downmix == awaiting {
                 continue;
             }
-            let (path, stream) = (track.path.clone(), track.stream.clone());
+            let (path, id, stream) = (track.path.clone(), track.id.clone(), track.stream.clone());
             let new = if awaiting {
                 // Dropping the old track cancels its decode.
-                Self::make_placeholder(&path, &stream)
+                Self::make_placeholder(&path, &id, &stream)
             } else {
                 let ctx = self.ctx_handle();
-                let Some(new) = self.make_source(&path, &stream, want, &ctx) else { continue };
+                let Some(new) = self.make_source(&path, &id, &stream, want, &ctx) else { continue };
                 new
             };
             if let Some(old) = self.tracks[slot].replace(new) {
@@ -647,7 +690,7 @@ impl PitchApp {
         }
     }
 
-    fn load_track_keep_choice(&mut self, slot: usize, path: PathBuf, stream: AudioStream) {
+    fn load_track_keep_choice(&mut self, slot: usize, path: PathBuf, id: FileId, stream: AudioStream) {
         let ctx = self.ctx_handle();
         let (matched, awaiting) = if slot == 0 {
             plan_original(&stream, self.tracks[1].as_ref().map(|t| &t.stream), self.fill_downmix).decode()
@@ -664,13 +707,18 @@ impl PitchApp {
             }
         }
         let track = if awaiting {
-            Self::make_placeholder(&path, &stream)
+            Self::make_placeholder(&path, &id, &stream)
         } else {
-            let Some(track) = self.make_source(&path, &stream, matched, &ctx) else { return };
+            let Some(track) = self.make_source(&path, &id, &stream, matched, &ctx) else { return };
             track
         };
         if let Some(old) = self.tracks[slot].take() {
             self.cache.forget_source(old.source.id());
+        }
+        self.shown[slot] = true;
+        #[cfg(debug_assertions)]
+        if let Some(hide) = self.debug.hide {
+            self.shown = hide;
         }
         if slot == 1 {
             self.offset = 0.0;
@@ -679,9 +727,14 @@ impl PitchApp {
         }
         if self.tracks.iter().all(Option::is_none) {
             self.pos = 0.0;
+            #[cfg(debug_assertions)]
+            if let Some(p) = self.debug.pos {
+                self.pos = p;
+            }
         }
         self.info(format!("Opened {} ({})", track.name, track.stream.describe()));
         self.tracks[slot] = Some(track);
+        self.video_probe(slot);
         if slot == 1 {
             self.refresh_sources();
         }
@@ -707,17 +760,24 @@ impl PitchApp {
             window_height: keep.3,
             ..d
         };
+        self.shown = [true, true];
         self.update_ratio();
         self.info("Settings reset to defaults");
     }
 
     fn close_all(&mut self) {
+        self.opening_clear();
+        self.video_stop();
+        for slot in 0..2 {
+            self.video_forget(slot);
+        }
         for t in self.tracks.iter_mut() {
             if let Some(old) = t.take() {
                 self.cache.forget_source(old.source.id());
             }
         }
         self.fill_downmix = None;
+        self.shown = [true, true];
         self.texture = None;
         self.shown_view = None;
         self.last_key = None;
@@ -937,18 +997,22 @@ impl PitchApp {
         }
     }
 
-    /// Delete: removes the cut nearest to the position line, if it is within 5 columns.
-    fn delete_cut(&mut self) {
-        self.sync_edit();
-        let near = self
-            .edit
+    /// The cut nearest to the position line, if it is within 5 columns.
+    pub(super) fn nearest_cut(&self) -> Option<usize> {
+        self.edit
             .joins()
             .iter()
             .map(|j| (j.index, ((j.e + j.s) / 2.0 - self.pos).abs()))
             .filter(|(_, d)| *d <= 5.0 * self.step())
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        match near {
-            Some((j, _)) => {
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(j, _)| j)
+    }
+
+    /// Ctrl+Delete: removes the cut nearest to the position line, if it is within 5 columns.
+    fn delete_cut(&mut self) {
+        self.sync_edit();
+        match self.nearest_cut() {
+            Some(j) => {
                 let u = self.edit.cuts[j];
                 let t = self.edit.join(j).e;
                 self.record_new(EditKind::Delete);
@@ -965,6 +1029,69 @@ impl PitchApp {
         }
     }
 
+    /// The segment Del deletes at timeline time `t` in `edit`: the one there, in an overlap the one `shift_target`
+    /// gives. Nothing in a gap or before the head / after the tail.
+    fn delete_target(edit: &Edit, t: f64) -> Result<usize, &'static str> {
+        if edit.len() < 2 {
+            return Err("The only segment cannot be deleted.");
+        }
+        match edit.locate(t) {
+            _ if edit.outside(t) => Err("No segment here to delete."),
+            Place::Inside(k) => Ok(k),
+            Place::Overlap { after, .. } => Ok(after),
+            Place::Gap { .. } => Err("No segment here to delete."),
+        }
+    }
+
+    /// Where a segment deletion looks: the mouse position, else the position line (menus: always the line).
+    fn delete_time(&self, mouse: bool) -> f64 {
+        if mouse { self.hover_t.unwrap_or(self.pos) } else { self.pos }
+    }
+
+    /// Whether a segment can be deleted now (for the menu).
+    pub(super) fn can_delete_segment(&self) -> bool {
+        self.tracks[1].is_some() && Self::delete_target(&self.edit_snapshot(), self.delete_time(false)).is_ok()
+    }
+
+    /// Del / Shift+Del: deletes the segment under the mouse (else at the position line), leaving a gap or, with
+    /// `ripple`, moving the later segments earlier by its length. `mouse` is false for menu actions.
+    pub(super) fn delete_segment(&mut self, ripple: bool, mouse: bool) {
+        if self.tracks[1].is_none() {
+            self.error("Open the second track to cut it.");
+            return;
+        }
+        self.sync_edit();
+        let k = match Self::delete_target(&self.edit, self.delete_time(mouse)) {
+            Ok(k) => k,
+            Err(e) => {
+                self.error(e);
+                return;
+            }
+        };
+        let before = self.edit_snapshot();
+        let source_end = self.tracks[1]
+            .as_ref()
+            .and_then(Track::duration)
+            .map_or(f64::INFINITY, |d| crate::render::timeline_time(self.cfg.stretch_mode, self.ratio, d, 0.0));
+        match self.edit.delete_segment(k, ripple, source_end) {
+            Ok(length) => {
+                let kind = if ripple { EditKind::DeleteSegmentClose(k) } else { EditKind::DeleteSegment(k) };
+                self.history.record_new(kind, &before);
+                self.gap_popup = None;
+                if let Some(u) = self.last_cut {
+                    if !self.edit.cuts.iter().any(|c| (c - u).abs() < 1e-9) {
+                        self.last_cut = None;
+                        self.jump_back = None;
+                    }
+                }
+                self.recompute_active();
+                let size = if length.is_finite() { format!(" ({length:.3} s)") } else { String::new() };
+                self.info(format!("Deleted segment {}{size}{}", k + 1, if ripple { " and closed the gap" } else { "" }));
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
     // ---------------------------------------------------------------- playback
 
     /// P: plays from the mouse position, or from the position line when the mouse is not over the picture.
@@ -974,12 +1101,10 @@ impl PitchApp {
         self.play(Which::Both);
     }
 
-    fn play(&mut self, which: Which) {
-        self.sync_edit();
-        if self.play_rx.is_some() {
-            return;
-        }
-        let which = if which == Which::Both && self.cfg.play_mode == PlayMode::Second { Which::Second } else { which };
+    /// The tracks a play key needs (a message when they are not there) and the output, opened if it is not yet.
+    /// `which` as given, with "both" turned into the second track alone in that play mode.
+    fn play_setup(&mut self, which: Which) -> Option<(Which, render::Tracks, u32)> {
+        let which = continuous::resolve_which(which, self.cfg.play_mode);
         let tracks = self.sources();
         let needed = match which {
             Which::Original => tracks[0].is_some(),
@@ -992,7 +1117,7 @@ impl PitchApp {
             } else {
                 self.error("Open the track to play it.");
             }
-            return;
+            return None;
         }
         if self.player.is_none() {
             match playback::Player::open() {
@@ -1006,11 +1131,25 @@ impl PitchApp {
                 }
                 Err(e) => {
                     self.error(e);
-                    return;
+                    return None;
                 }
             }
         }
         let out_rate = self.player.as_ref().map_or(48_000, |p| p.rate());
+        Some((which, tracks, out_rate))
+    }
+
+    fn play(&mut self, which: Which) {
+        self.sync_edit();
+        if self.play_rx.is_some() || self.vid.play_wait.is_some() {
+            return;
+        }
+        let Some((which, tracks, out_rate)) = self.play_setup(which) else { return };
+        if let Some(c) = self.cont.as_mut() {
+            // Playing until stopped: what is heard changes, the playing goes on.
+            c.which = which;
+            return;
+        }
         let req = playback::Request {
             tracks,
             start: self.hover_t.unwrap_or(self.pos),
@@ -1022,6 +1161,7 @@ impl PitchApp {
             mode: self.cfg.stretch_mode,
             split: self.cfg.play_mode == PlayMode::Split,
         };
+        self.video_prepare_play(req.start);
         let (tx, rx) = crossbeam_channel::bounded(1);
         let ctx = self.ctx_handle();
         std::thread::spawn(move || {
@@ -1035,14 +1175,14 @@ impl PitchApp {
     }
 
     fn poll_play(&mut self) {
+        self.poll_cont();
         let Some(rx) = &self.play_rx else { return };
         match rx.try_recv() {
             Ok((frames, start)) => {
                 self.play_rx = None;
-                if let Some(p) = &self.player {
-                    self.play_range = Some((start, start + frames.len() as f64 / p.rate() as f64));
-                    p.play(frames);
-                    self.play_start = start;
+                // With the video preview the sound waits for the first picture.
+                if let Some((frames, start)) = self.video_hold_sound(frames, start) {
+                    self.start_sound(frames, start);
                 }
             }
             Err(crossbeam_channel::TryRecvError::Empty) => {}
@@ -1053,13 +1193,43 @@ impl PitchApp {
         }
     }
 
+    /// Starts the sound of a rendered stretch that starts at timeline time `start`.
+    fn start_sound(&mut self, frames: Vec<[f32; 2]>, start: f64) {
+        if let Some(p) = &self.player {
+            self.play_range = Some((start, start + frames.len() as f64 / p.rate() as f64));
+            p.play(frames);
+            self.play_start = start;
+            self.mpv_sound_started(start);
+        }
+    }
+
+    /// Releases the sound that waits for the first video picture.
+    fn poll_video_wait(&mut self) {
+        if let Some((frames, start)) = self.video_poll_wait() {
+            if self.cont.is_some() {
+                self.cont_go(start);
+            } else {
+                self.start_sound(frames, start);
+            }
+        }
+    }
+
+    /// Something plays, or is being prepared (rendered, or waiting for the first picture).
+    pub(super) fn preparing_or_playing(&self) -> bool {
+        self.play_position().is_some() || self.play_rx.is_some() || self.vid.play_wait.is_some() || self.cont.is_some()
+    }
+
     /// Seconds played, while something plays.
     fn play_position(&self) -> Option<f64> {
-        self.player.as_ref().and_then(playback::Player::position)
+        self.player.as_ref().and_then(|p| p.position())
     }
 
     fn stop_play(&mut self) {
         self.play_range = None;
+        self.play_rx = None;
+        // Dropping the handle ends the rendering thread.
+        self.cont = None;
+        self.video_stop();
         if let Some(p) = &self.player {
             p.stop();
         }
@@ -1198,53 +1368,24 @@ impl PitchApp {
         }
     }
 
-    /// Opens a project: both tracks with their stored streams, the stretch settings, the cuts and the position.
-    /// Everything is checked first; on an error nothing is changed.
-    pub(super) fn open_project(&mut self, list: &Path) {
-        match self.try_open_project(list) {
-            Ok(()) => self.info(format!("Opened project {}", list.display())),
-            Err(e) => self.error(format!("{}: {e}", list.display())),
-        }
-    }
-
-    fn try_open_project(&mut self, list: &Path) -> Result<(), String> {
-        let text = std::fs::read_to_string(list).map_err(|e| format!("cannot read: {e}"))?;
-        let project = project::parse(&text)?;
-        let tools = self.tools.clone().ok_or("ffmpeg was not found, so files cannot be opened.")?;
-        let dir = list.parent().map(Path::to_path_buf).unwrap_or_default();
-        // A stored path that no longer exists: the same file name next to the project file.
-        let find = |path: &Path| -> Result<PathBuf, String> {
-            if path.is_file() {
-                return Ok(path.to_path_buf());
-            }
-            let near = path.file_name().map(|n| dir.join(n));
-            near.filter(|p| p.is_file()).ok_or_else(|| format!("{} was not found", path.display()))
-        };
-        let open = |path: &Path, stream: usize| -> Result<(PathBuf, AudioStream), String> {
-            let path = find(path)?;
-            let streams = ffmpeg::probe(&tools, &path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let s = streams
-                .into_iter()
-                .find(|s| s.audio_index == stream)
-                .ok_or_else(|| format!("{} has no audio stream {}", path.display(), stream + 1))?;
-            Ok((path, s))
-        };
-        let original = project.original.as_ref().map(|(p, s)| open(p, *s)).transpose()?;
-        let second = open(&project.second.0, project.second.1)?;
+    /// The part of opening a project that changes the app, once its files are read and probed (see
+    /// `opening::load_project`): both tracks with their stored streams, the stretch settings, the cuts and the position.
+    fn apply_project(&mut self, load: opening::ProjectLoad) -> Result<(), String> {
+        let project = load.project;
         // The downmix choice comes from the file (none: asked when needed). The second track goes first, and an
         // old original is dropped, so the original is decoded once, matched to the new second track.
         self.fill_downmix = project.original_downmix;
-        if original.is_some() {
+        if load.original.is_some() {
             if let Some(old) = self.tracks[0].take() {
                 self.cache.forget_source(old.source.id());
             }
         }
-        for (slot, track) in [(1, Some(second)), (0, original)] {
-            if let Some((path, stream)) = track {
-                if let Some(dir) = path.parent() {
+        for (slot, track) in [(1, Some(load.second)), (0, load.original)] {
+            if let Some(t) = track {
+                if let Some(dir) = t.path.parent() {
                     self.cfg.last_dir = dir.to_string_lossy().into_owned();
                 }
-                self.load_track_keep_choice(slot, path, stream);
+                self.load_track_keep_choice(slot, t.path, t.id, t.stream);
             }
         }
         self.refresh_sources();
@@ -1551,6 +1692,8 @@ impl PitchApp {
 
 impl eframe::App for PitchApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(debug_assertions)]
+        let _timer = SlowFrame(Instant::now());
         icons::set_icon_style(self.cfg.icons);
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
@@ -1559,20 +1702,18 @@ impl eframe::App for PitchApp {
         self.poll_match(&ctx);
         self.poll_export();
         self.poll_play();
+        self.poll_video_wait();
         self.poll_changelog();
         self.poll_update(&ctx);
         self.poll_tools_window(&ctx);
         if crate::console::quit_requested() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // Command line files, one at a time (a file with several audio streams asks first).
-        while self.picker.is_none() && !self.pending_open.is_empty() {
-            let (slot, path) = self.pending_open.remove(0);
-            self.open_path(slot, path);
-        }
         self.handle_dropped_files(&ctx);
         #[cfg(target_os = "macos")]
         self.open_dropped(crate::macos_open::take());
+        // What the background threads finished opening (a file with several audio streams asks first).
+        self.poll_opening();
         self.handle_keys(&ctx);
         self.sync_edit();
 
@@ -1589,14 +1730,31 @@ impl eframe::App for PitchApp {
             self.canvas(ui);
         });
         self.windows(&ctx);
+        self.video_window(&ctx);
+        self.cont_after_ui();
         self.save_config(&ctx, false);
         #[cfg(debug_assertions)]
         self.debug_screenshot(&ctx);
     }
 
     fn on_exit(&mut self) {
+        self.mpv_shutdown();
         let ctx = self.ctx.clone();
         self.save_config(&ctx, true);
+    }
+}
+
+/// Debug builds: logs a UI frame that took more than 250 ms.
+#[cfg(debug_assertions)]
+struct SlowFrame(Instant);
+
+#[cfg(debug_assertions)]
+impl Drop for SlowFrame {
+    fn drop(&mut self) {
+        let t = self.0.elapsed();
+        if t > Duration::from_millis(250) {
+            eprintln!("slow frame: {} ms", t.as_millis());
+        }
     }
 }
 

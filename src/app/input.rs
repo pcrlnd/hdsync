@@ -8,6 +8,11 @@ use crate::playback::Which;
 use eframe::egui::{self, Key};
 use std::path::PathBuf;
 
+/// Whether a Cut event with these modifiers is Shift+Delete (and not Ctrl+X or Ctrl+Shift+Delete).
+fn is_shift_cut(m: egui::Modifiers) -> bool {
+    m.shift && !m.ctrl && !m.command && !m.mac_cmd
+}
+
 impl PitchApp {
     pub(super) fn handle_keys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() || self.picker.is_some() || self.downmix_prompt_needed() {
@@ -17,6 +22,13 @@ impl PitchApp {
         let [s1, s10, s100, s1000] = self.move_steps();
         let len = self.timeline_len();
         for ev in events {
+            // On Windows egui-winit turns Shift+Delete into a Cut event and sends no key event for it.
+            if matches!(ev, egui::Event::Cut) {
+                if cfg!(target_os = "windows") && is_shift_cut(ctx.input(|i| i.modifiers)) {
+                    self.delete_segment(true, true);
+                }
+                continue;
+            }
             let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = ev else { continue };
             let is = |k: Key| key == k || physical_key == Some(k);
             let shift = modifiers.shift;
@@ -90,7 +102,11 @@ impl PitchApp {
             } else if is(Key::Backspace) {
                 self.jump_to_cut();
             } else if is(Key::Delete) {
-                self.delete_cut();
+                if ctrl {
+                    self.delete_cut();
+                } else {
+                    self.delete_segment(shift, true);
+                }
             } else if is(Key::P) && !ctrl {
                 if shift { self.play(Which::Original) } else { self.play_mode(PlayMode::Second) }
             } else if is(Key::O) && !ctrl && !shift {
@@ -106,9 +122,7 @@ impl PitchApp {
                     self.stop_play();
                 }
             } else if is(Key::Space) {
-                if self.play_position().is_some() || self.play_rx.is_some() {
-                    self.stop_play();
-                }
+                self.space_key(ctx, ctrl || modifiers.alt);
             } else if is(Key::E) && ctrl {
                 if shift { self.export_project_dialog() } else { self.export_dialog() }
             } else if is(Key::E) && !ctrl {
@@ -122,6 +136,10 @@ impl PitchApp {
                 } else {
                     cfg.envelope = cfg.envelope.next();
                 }
+            } else if is(Key::H) && !ctrl && !shift && !modifiers.alt {
+                self.toggle_shown(0);
+            } else if is(Key::V) && !ctrl && !shift && !modifiers.alt {
+                self.set_video_preview(!self.cfg.video_preview);
             } else if is(Key::F1) {
                 self.show_shortcuts = !self.show_shortcuts;
             }
@@ -196,7 +214,8 @@ impl PitchApp {
 
     fn key_zoom(&mut self, ctx: &egui::Context, by: i32) {
         let ppp = ctx.pixels_per_point();
-        let hit = self.last_area.and_then(|(area, cols)| {
+        // The pointer of the video window is not over the main picture.
+        let hit = self.last_area.filter(|_| !self.vid.keys_from_video).and_then(|(area, cols)| {
             let p = ctx.input(|i| i.pointer.latest_pos())?;
             area.contains(p).then_some((((p.x - area.left()) * ppp) as f64, cols))
         });
@@ -233,26 +252,59 @@ impl PitchApp {
 
     /// Opens files that were dropped on the window (or handed over by the OS): a project, or up to two tracks.
     pub(super) fn open_dropped(&mut self, dropped: Vec<PathBuf>) {
-        if dropped.is_empty() {
-            return;
-        }
-        if let Some(list) = dropped.iter().find(|p| crate::project::is_project(p)) {
-            self.open_project(list);
-            return;
-        }
-        let mut slots = if dropped.len() >= 2 {
-            vec![0, 1]
-        } else if self.tracks[0].is_none() {
-            vec![0]
-        } else {
-            vec![1]
-        };
-        for path in dropped.into_iter().take(2) {
-            let slot = slots.remove(0);
-            self.open_path(slot, path);
-            if self.picker.is_some() {
-                break;
-            }
-        }
+        self.open_files(dropped, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_shift_delete_counts_as_a_cut_event() {
+        let m = egui::Modifiers::default();
+        assert!(is_shift_cut(egui::Modifiers { shift: true, ..m }));
+        // Ctrl+X: a Cut event too, and it must do nothing.
+        assert!(!is_shift_cut(egui::Modifiers { ctrl: true, command: true, ..m }));
+        assert!(!is_shift_cut(egui::Modifiers { shift: true, ctrl: true, command: true, ..m }));
+        assert!(!is_shift_cut(egui::Modifiers { shift: true, mac_cmd: true, command: true, ..m }));
+        assert!(!is_shift_cut(m));
+    }
+
+    #[test]
+    fn delete_target_is_the_segment_there_and_nothing_in_a_gap() {
+        use crate::cut::{Edit, GapFill};
+        let seg = |e: &mut Edit, t: f64| e.split(t, 0.01, GapFill::default()).unwrap();
+        let mut e = Edit::new(0.0);
+        assert_eq!(PitchApp::delete_target(&e, 0.5), Err("The only segment cannot be deleted."));
+        seg(&mut e, 1.0);
+        seg(&mut e, 2.0);
+        assert_eq!(PitchApp::delete_target(&e, 0.5), Ok(0));
+        assert_eq!(PitchApp::delete_target(&e, 1.5), Ok(1));
+        assert_eq!(PitchApp::delete_target(&e, 2.5), Ok(2));
+        // A gap before the last segment: nothing to delete there, the segments next to it are fine.
+        e.offsets[2] = -0.5;
+        assert_eq!(PitchApp::delete_target(&e, 2.2), Err("No segment here to delete."));
+        assert_eq!(PitchApp::delete_target(&e, 1.9), Ok(1));
+        assert_eq!(PitchApp::delete_target(&e, 2.6), Ok(2));
+        // An overlap: the segment shift_target() gives (the one after).
+        e.offsets[2] = 0.3;
+        assert_eq!(PitchApp::delete_target(&e, 1.85), Ok(e.active_at(1.85)));
+        assert_eq!(e.active_at(1.85), 2);
+        // After deleting the first / last segment: silence outside the head / tail.
+        let mut e = Edit::new(0.0);
+        seg(&mut e, 1.0);
+        seg(&mut e, 2.0);
+        e.delete_segment(0, false, 5.0).unwrap();
+        assert_eq!(PitchApp::delete_target(&e, 0.5), Err("No segment here to delete."));
+        assert_eq!(PitchApp::delete_target(&e, 1.5), Ok(0));
+        e.delete_segment(1, false, 5.0).unwrap();
+        assert_eq!(PitchApp::delete_target(&e, 2.5), Err("The only segment cannot be deleted."));
+        let mut e = Edit::new(0.0);
+        seg(&mut e, 1.0);
+        seg(&mut e, 2.0);
+        e.delete_segment(2, false, 5.0).unwrap();
+        assert_eq!(PitchApp::delete_target(&e, 2.5), Err("No segment here to delete."));
+        assert_eq!(PitchApp::delete_target(&e, 1.5), Ok(1));
     }
 }

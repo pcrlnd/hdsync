@@ -199,6 +199,26 @@ pub enum ToolsMode {
     Downloaded,
 }
 
+/// The program that shows the video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoPlayer {
+    /// mpv, started by hdsync and driven through its IPC (the built-in window when it is not found).
+    Mpv,
+    /// hdsync's own video window.
+    Builtin,
+}
+
+/// How the built-in video window decodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoDecoding {
+    /// The graphics card first, the processor when that fails.
+    Gpu,
+    /// The processor only.
+    Cpu,
+}
+
 /// Unit of the movement key steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -226,6 +246,20 @@ pub struct GapLast {
     pub mode: crate::cut::GapMode,
     pub fade_ms: f32,
     pub crossfade_ms: f32,
+    /// Absent in configs of 0.15.0 and older.
+    #[serde(default = "default_repeat_crossfade_ms")]
+    pub repeat_crossfade_ms: f32,
+    /// Absent in configs of 0.15.0 and older.
+    #[serde(default = "default_repeats")]
+    pub repeats: u32,
+}
+
+fn default_repeat_crossfade_ms() -> f32 {
+    10.0
+}
+
+fn default_repeats() -> u32 {
+    1
 }
 
 impl GapLast {
@@ -234,6 +268,8 @@ impl GapLast {
             mode: self.mode,
             fade: self.fade_ms as f64 / 1000.0,
             crossfade: self.crossfade_ms as f64 / 1000.0,
+            repeat_crossfade: self.repeat_crossfade_ms as f64 / 1000.0,
+            repeats: self.repeats.clamp(1, crate::cut::MAX_REPEATS),
         }
     }
 }
@@ -337,6 +373,10 @@ pub struct Config {
     pub gap_fade_ms: f32,
     /// Original at new gaps: crossfade length in ms, 0..=2000.
     pub gap_crossfade_ms: f32,
+    /// Repeat at new gaps: crossfade length in ms, 0..=2000.
+    pub gap_repeat_crossfade_ms: f32,
+    /// Repeat at new gaps: how many times the copied audio plays, 1..=100 (limited by the gap when it is used).
+    pub gap_repeats: u32,
     /// The settings of the gap created or edited last (absent: none yet).
     pub gap_last: Option<GapLast>,
     /// Export window: the format, `wav`, `flac`, `ac3`, `eac3`, `aac` or `opus`.
@@ -381,6 +421,20 @@ pub struct Config {
     pub last_dir: String,
     pub window_width: f32,
     pub window_height: f32,
+    /// The video preview window is on (View > Video preview, V).
+    pub video_preview: bool,
+    /// Size of the video window at 100% scaling, in pixels.
+    pub video_width: f32,
+    pub video_height: f32,
+    /// Position of the video window (only where the system reports window positions; absent: the system places it).
+    pub video_x: Option<f32>,
+    pub video_y: Option<f32>,
+    /// The program of the video preview (V).
+    pub video_player: VideoPlayer,
+    /// mpv's file or folder; empty: found automatically.
+    pub mpv_path: String,
+    /// Decoding of the built-in video window.
+    pub video_decoding: VideoDecoding,
 }
 
 impl Default for Config {
@@ -422,8 +476,10 @@ impl Default for Config {
             cut_at: CutAt::Click,
             gap_default: GapDefault::Silence,
             gap_menu_mode: crate::cut::GapMode::Silence,
-            gap_fade_ms: 5.0,
+            gap_fade_ms: 10.0,
             gap_crossfade_ms: 200.0,
+            gap_repeat_crossfade_ms: 10.0,
+            gap_repeats: 1,
             gap_last: None,
             export_format: ExportFormat::Wav,
             export_wav_bits: 24,
@@ -448,6 +504,14 @@ impl Default for Config {
             last_dir: String::new(),
             window_width: 1400.0,
             window_height: 820.0,
+            video_preview: false,
+            video_width: 640.0,
+            video_height: 360.0,
+            video_x: None,
+            video_y: None,
+            video_player: VideoPlayer::Mpv,
+            mpv_path: String::new(),
+            video_decoding: VideoDecoding::Gpu,
         }
     }
 }
@@ -497,6 +561,21 @@ impl Config {
         }
     }
 
+    /// Without `gap_repeat_crossfade_ms` (a config of 0.15.0 or older) a Silence fade of exactly 5 ms, the old
+    /// default, becomes the new default of 10 ms, also in `gap_last`. Once the key exists nothing changes.
+    fn migrate_gap_fades(&mut self, has_key: bool) {
+        if has_key {
+            return;
+        }
+        let new = Self::default().gap_fade_ms;
+        if self.gap_fade_ms == 5.0 {
+            self.gap_fade_ms = new;
+        }
+        if let Some(l) = self.gap_last.as_mut().filter(|l| l.fade_ms == 5.0) {
+            l.fade_ms = new;
+        }
+    }
+
     pub fn load() -> Self {
         let Some(path) = path() else {
             return Self::default();
@@ -537,6 +616,12 @@ impl Config {
                         }
                     }
                     c.play_seconds = if c.play_seconds.is_finite() { c.play_seconds.clamp(0.5, 60.0) } else { crate::playback::DEFAULT_SECONDS };
+                    for (v, d) in [(&mut c.video_width, 640.0), (&mut c.video_height, 360.0)] {
+                        *v = if v.is_finite() { v.clamp(160.0, 8000.0) } else { d };
+                    }
+                    if !(c.video_x.is_some_and(f32::is_finite) && c.video_y.is_some_and(f32::is_finite)) {
+                        (c.video_x, c.video_y) = (None, None);
+                    }
                     c.play_volume_db = if c.play_volume_db.is_finite() { c.play_volume_db.clamp(-40.0, 0.0) } else { 0.0 };
                     let d = Self::default();
                     c.export_wav_bits = if [16, 24, 32].contains(&c.export_wav_bits) { c.export_wav_bits } else { d.export_wav_bits };
@@ -554,11 +639,18 @@ impl Config {
                     c.export_lufs = clamp64(c.export_lufs, -40.0, -5.0, d.export_lufs);
                     c.export_tp_ceiling = clamp64(c.export_tp_ceiling, -10.0, 0.0, d.export_tp_ceiling);
                     let clamp = |v: f32, lo: f32, hi: f32, default: f32| if v.is_finite() { v.clamp(lo, hi) } else { default };
+                    // Up to 0.15.0 the fades were 5 ms by default; the config has no `gap_repeat_crossfade_ms` then.
+                    let has_repeat_crossfade = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("gap_repeat_crossfade_ms"));
+                    c.migrate_gap_fades(has_repeat_crossfade);
                     c.gap_fade_ms = clamp(c.gap_fade_ms, 0.0, 500.0, d.gap_fade_ms);
                     c.gap_crossfade_ms = clamp(c.gap_crossfade_ms, 0.0, 2000.0, d.gap_crossfade_ms);
+                    c.gap_repeat_crossfade_ms = clamp(c.gap_repeat_crossfade_ms, 0.0, 2000.0, d.gap_repeat_crossfade_ms);
+                    c.gap_repeats = c.gap_repeats.clamp(1, crate::cut::MAX_REPEATS);
                     if let Some(l) = &mut c.gap_last {
+                        l.repeats = l.repeats.clamp(1, crate::cut::MAX_REPEATS);
                         l.fade_ms = clamp(l.fade_ms, 0.0, 500.0, d.gap_fade_ms);
                         l.crossfade_ms = clamp(l.crossfade_ms, 0.0, 2000.0, d.gap_crossfade_ms);
+                        l.repeat_crossfade_ms = clamp(l.repeat_crossfade_ms, 0.0, 2000.0, d.gap_repeat_crossfade_ms);
                     }
                     c
                 })
@@ -582,6 +674,8 @@ impl Config {
             },
             fade: self.gap_fade_ms as f64 / 1000.0,
             crossfade: self.gap_crossfade_ms as f64 / 1000.0,
+            repeat_crossfade: self.gap_repeat_crossfade_ms as f64 / 1000.0,
+            repeats: self.gap_repeats.clamp(1, crate::cut::MAX_REPEATS),
         }
     }
 
@@ -596,6 +690,8 @@ impl Config {
         self.gap_menu_mode = fill.mode;
         self.gap_fade_ms = (fill.fade * 1000.0) as f32;
         self.gap_crossfade_ms = (fill.crossfade * 1000.0) as f32;
+        self.gap_repeat_crossfade_ms = (fill.repeat_crossfade * 1000.0) as f32;
+        self.gap_repeats = fill.repeats.clamp(1, crate::cut::MAX_REPEATS);
     }
 
     /// What a new cut gets.
@@ -612,6 +708,8 @@ impl Config {
             mode: fill.mode,
             fade_ms: (fill.fade * 1000.0) as f32,
             crossfade_ms: (fill.crossfade * 1000.0) as f32,
+            repeat_crossfade_ms: (fill.repeat_crossfade * 1000.0) as f32,
+            repeats: fill.repeats.clamp(1, crate::cut::MAX_REPEATS),
         });
     }
 
@@ -621,7 +719,8 @@ impl Config {
         match self.gap_last {
             None => "nothing yet".into(),
             Some(l) => match l.mode {
-                GapMode::Repeat => "repeat".into(),
+                GapMode::Repeat if l.repeats > 1 => format!("repeat ×{}, crossfade {} ms", l.repeats, l.repeat_crossfade_ms),
+                GapMode::Repeat => format!("repeat, crossfade {} ms", l.repeat_crossfade_ms),
                 GapMode::Silence => format!("silence, fade {} ms", l.fade_ms),
                 GapMode::Original => format!("fill from original, crossfade {} ms", l.crossfade_ms),
             },
@@ -638,6 +737,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_settings_round_trip_and_defaults() {
+        let d = Config::default();
+        assert_eq!((d.video_player, d.video_decoding, d.mpv_path.as_str()), (VideoPlayer::Mpv, VideoDecoding::Gpu, ""));
+        let c = Config { video_player: VideoPlayer::Builtin, video_decoding: VideoDecoding::Cpu, mpv_path: "/opt/mpv".into(), ..Config::default() };
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("video_player = \"builtin\"") && text.contains("video_decoding = \"cpu\"") && text.contains("mpv_path = \"/opt/mpv\""));
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+        // Missing keys (older configs) give the defaults.
+        let old: Config = toml::from_str("video_preview = true").unwrap();
+        assert_eq!((old.video_player, old.video_decoding), (VideoPlayer::Mpv, VideoDecoding::Gpu));
+    }
 
     #[test]
     fn rgb_round_trip_and_invalid() {
@@ -704,15 +816,69 @@ mod tests {
         let c: Config = toml::from_str("gap_mode = \"original\"\ngap_default = \"last\"").unwrap();
         assert_eq!(c.new_gap_fill(), Config::default().gap_menu_fill());
         let mut c = c;
-        let f = GapFill { mode: GapMode::Original, fade: 0.01, crossfade: 0.3 };
+        let f = GapFill { mode: GapMode::Original, fade: 0.01, crossfade: 0.3, repeat_crossfade: 0.02, repeats: 2 };
         c.remember_gap(&f);
-        let c: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        let mut c: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(c.gap_default, GapDefault::Last);
         assert_eq!(c.new_gap_fill().mode, GapMode::Original);
         assert_eq!(c.gap_last_summary(), "fill from original, crossfade 300 ms");
-        let mut c = c;
+        assert_eq!(c.new_gap_fill().repeat_crossfade, 0.02);
+        c.remember_gap(&GapFill { mode: GapMode::Repeat, ..f });
+        assert_eq!(c.gap_last_summary(), "repeat ×2, crossfade 20 ms");
+        assert_eq!(c.new_gap_fill().repeats, 2);
+        c.remember_gap(&GapFill { mode: GapMode::Repeat, repeats: 1, ..f });
+        assert_eq!(c.gap_last_summary(), "repeat, crossfade 20 ms");
         c.gap_default = GapDefault::Repeat;
         assert_eq!(c.new_gap_fill().mode, GapMode::Repeat);
+    }
+
+    #[test]
+    fn gap_repeats_round_trip_default_and_clamp() {
+        use crate::cut::{GapFill, GapMode};
+        assert_eq!(Config::default().gap_repeats, 1);
+        // Missing keys (older configs): 1.
+        let c: Config = toml::from_str("[gap_last]\nmode = \"repeat\"\nfade_ms = 10.0\ncrossfade_ms = 200.0").unwrap();
+        assert_eq!((c.gap_repeats, c.gap_last.unwrap().repeats), (1, 1));
+        // Round trip through the menu fill and the remembered gap.
+        let mut c = Config::default();
+        let f = GapFill { mode: GapMode::Repeat, repeats: 7, ..GapFill::default() };
+        c.set_gap_menu_fill(&f);
+        c.remember_gap(&f);
+        let c: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!((c.gap_repeats, c.gap_last.unwrap().repeats), (7, 7));
+        assert_eq!(c.gap_menu_fill().repeats, 7);
+        assert_eq!(c.new_gap_fill().repeats, 7);
+        // Out-of-range values are clamped when used.
+        let c: Config = toml::from_str("gap_repeats = 0").unwrap();
+        assert_eq!(c.gap_menu_fill().repeats, 1);
+        let c: Config = toml::from_str("gap_repeats = 5000").unwrap();
+        assert_eq!(c.gap_menu_fill().repeats, 100);
+    }
+
+    #[test]
+    fn old_five_ms_gap_fades_become_ten() {
+        let load = |t: &str| {
+            let mut c: Config = toml::from_str(t).unwrap();
+            c.migrate_gap_fades(t.contains("gap_repeat_crossfade_ms"));
+            c
+        };
+        let last = |f: f32| format!("[gap_last]\nmode = \"silence\"\nfade_ms = {f:?}\ncrossfade_ms = 200.0\n");
+        // Written by 0.15.0 or older: no key.
+        assert_eq!(load("gap_fade_ms = 5.0").gap_fade_ms, 10.0);
+        assert_eq!(load("gap_fade_ms = 7.0").gap_fade_ms, 7.0);
+        assert_eq!(load("").gap_fade_ms, 10.0);
+        let c = load(&format!("gap_fade_ms = 5.0\n{}", last(5.0)));
+        let l = c.gap_last.unwrap();
+        assert_eq!((l.fade_ms, l.repeat_crossfade_ms), (10.0, 10.0));
+        assert_eq!(load(&format!("gap_fade_ms = 7.0\n{}", last(7.0))).gap_last.unwrap().fade_ms, 7.0);
+        // The key exists: 5 ms is a choice.
+        let c = load(&format!("gap_fade_ms = 5.0\ngap_repeat_crossfade_ms = 10.0\n{}", last(5.0)));
+        assert_eq!((c.gap_fade_ms, c.gap_last.unwrap().fade_ms), (5.0, 5.0));
+        // gap_last with its own repeat crossfade.
+        let c = load("gap_repeat_crossfade_ms = 3.0\n[gap_last]\nmode = \"repeat\"\nfade_ms = 5.0\ncrossfade_ms = 200.0\nrepeat_crossfade_ms = 30.0");
+        assert_eq!(c.gap_last_summary(), "repeat, crossfade 30 ms");
+        assert_eq!((c.gap_repeat_crossfade_ms, c.gap_last.unwrap().fade_ms), (3.0, 5.0));
+        assert_eq!(Config::default().gap_menu_fill().repeat_crossfade, 0.010);
     }
 
     #[test]

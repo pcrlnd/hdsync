@@ -2,9 +2,11 @@
 // (its manifest keeps Windows 11 24H2+ from opening a console from Explorer).
 
 mod app;
+mod chunked;
 mod cli;
 mod config;
 mod console;
+mod continuous;
 mod cut;
 mod drc;
 mod export;
@@ -24,6 +26,8 @@ mod source;
 mod spectrum;
 mod tools;
 mod update;
+mod mpv;
+mod video;
 mod wave;
 #[cfg(test)]
 mod testutil;

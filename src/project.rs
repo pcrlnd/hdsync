@@ -1,14 +1,20 @@
 //! The project file: both tracks, the stretch settings and the exact edit, as `key=value` lines that
 //! round-trip exactly (floats are written in their shortest exact form). The format is described in
-//! `docs/project_file.md`. Cut lines have 6 fields: `u, in timeline, delay, action, (cross)fade, dB`; the
+//! `docs/project_file.md`. Cut lines have 6 fields: `u, in timeline, delay, action, (cross)fade, repeats`; the
 //! `in timeline` field is for people and ignored when reading.
 //!
-//! Numbers other than `u` and `pos` are rounded to 1 ns. `action` is the join's real kind: `repeat`, `silence` or
-//! `original` for a gap (delay > 0), `overlap` (delay < 0) or `seamless` (delay 0) with fade 0.
+//! Numbers other than `u` and `pos` are rounded to 1 ns. `action` is the join's real kind on the timeline: `repeat`,
+//! `silence` or `original` for a gap, `overlap`, `joined` (the ends meet but audio between them was removed) or
+//! `seamless` with fade 0.
 //! `delay` is the offset of the segment before the cut minus the offset of the one after it, so the next
 //! segment's offset is the previous one minus the delay (exact to about 1 ns per cut).
-//! `fade` is the one length the action uses: silence's fade, original's crossfade, repeat's fixed 5 ms; `dB`
-//! is always empty (older versions stored a per-gap fill level there; it is ignored when reading).
+//! When audio was removed (a deleted segment) the file is version 2: every cut line has a 7th field `next segment`
+//! (the `u` where the next segment starts, equal to the first field for an ordinary cut) and the keys `start` /
+//! `end` give the `u` where the first segment starts / the last one ends. Older versions refuse such a file.
+//! `fade` is the one length the action uses: silence's fade, original's crossfade, repeat's crossfade (older versions always wrote 0.005 and ignored the value when reading).
+//! The last field, `repeats`, is the number of repeats of a `repeat` gap (1..=100, as limited by the gap; empty or
+//! missing: 1) and empty for the other actions (older versions stored a per-gap fill level there, `dB`; it is ignored
+//! when reading, and they open a repeat line as one repeat).
 
 use crate::config::StretchMode;
 use crate::export::FillDownmix;
@@ -27,7 +33,10 @@ pub fn project_path_for(second: &Path, dir: &Path) -> PathBuf {
     let stem = second.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "second".into());
     dir.join(format!("{stem}.{PROJECT_EXT}"))
 }
+/// The version of a file without removed audio.
 const VERSION: u32 = 1;
+/// The version of a file with removed audio (7 fields per cut line, `start` / `end`).
+const VERSION_REMOVED: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Project {
@@ -78,7 +87,8 @@ pub fn write(p: &Project) -> String {
     let mut s = String::new();
     s += FIRST_LINE;
     s += "\n";
-    s += &format!("version={VERSION}\n");
+    let removed = p.edit.has_removed();
+    s += &format!("version={}\n", if removed { VERSION_REMOVED } else { VERSION });
     if let Some((path, stream)) = &p.original {
         s += &format!("original={}\noriginal_stream={stream}\n", abs(path).display());
     }
@@ -89,48 +99,74 @@ pub fn write(p: &Project) -> String {
     s += &format!("stretch_mode={}\nfps_in={}\nfps_out={}\n", mode_name(p.stretch_mode), p.fps_in.trim(), p.fps_out.trim());
     s += &format!("pos={:?}\n", p.pos);
     s += &format!("offset={:?}\n", ns(p.edit.offsets[0]));
+    if let Some(h) = p.edit.head {
+        s += &format!("start={h:?}\n");
+    }
+    if let Some(t) = p.edit.tail {
+        s += &format!("end={t:?}\n");
+    }
     let fx = p.edit.original_fx.clamped();
     s += &format!("original_gain_db={:?}\noriginal_drc={}\n", fx.gain_db, if fx.drc { "on" } else { "off" });
     s += &format!("original_drc_threshold_db={:?}\noriginal_drc_ratio={:?}\n", fx.threshold_db, fx.ratio);
     s += &format!("original_drc_knee_db={:?}\noriginal_drc_attack_ms={:?}\n", fx.knee_db, fx.attack_ms);
     s += &format!("original_drc_release_ms={:?}\n", fx.release_ms);
-    let mut rows: Vec<[String; 6]> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
     for (i, c) in p.edit.cuts.iter().enumerate() {
         let g = p.edit.gaps.get(i).copied().unwrap_or_default();
         let shift = p.edit.offsets[i] - p.edit.offsets[i + 1];
-        let (shift, mode, fade, level) = if shift.abs() <= cut::SAME || ns(shift) == 0.0 {
-            (0.0, "seamless", "0".to_owned(), String::new())
-        } else if shift < 0.0 {
+        let resume = p.edit.resume[i];
+        // The join on the timeline: the gap (> 0) or overlap (< 0) is the removed audio plus the delay.
+        let d = (resume - c) + shift;
+        let (shift, mode, fade, level) = if d.abs() <= cut::SAME || ns(d) == 0.0 {
+            if resume > *c {
+                // The ends meet exactly: the delay is the removed length (negative), so reading gives the same join.
+                (c - resume, "joined", "0".to_owned(), String::new())
+            } else {
+                (0.0, "seamless", "0".to_owned(), String::new())
+            }
+        } else if d < 0.0 {
             (ns(shift), "overlap", "0".to_owned(), String::new())
         } else {
             match g.mode {
                 GapMode::Silence => (ns(shift), g.mode.label(), format!("{:?}", g.fade), String::new()),
                 GapMode::Original => (ns(shift), g.mode.label(), format!("{:?}", g.crossfade), String::new()),
-                GapMode::Repeat => (ns(shift), g.mode.label(), format!("{:?}", cut::FADE), String::new()),
+                GapMode::Repeat => {
+                    let used = g.repeats.clamp(1, cut::MAX_REPEATS).min(p.edit.max_repeats(i, &g)).max(1);
+                    (ns(shift), g.mode.label(), format!("{:?}", g.repeat_crossfade), used.to_string())
+                }
             }
         };
-        rows.push([format!("{c:?}"), timeline(c - p.edit.offsets[i]), format!("{shift:?}"), mode.to_owned(), fade, level]);
+        let mut row = vec![format!("{c:?}"), timeline(c - p.edit.offsets[i]), format!("{shift:?}"), mode.to_owned(), fade, level];
+        if removed {
+            row.push(format!("{resume:?}"));
+        }
+        rows.push(row);
     }
-    let labels = ["pos (input)", "in timeline,", "delay,", "action,", "(cross)fade,", "dB"];
+    let mut labels = vec!["pos (input)", "in timeline,", "delay,", "action,", "(cross)fade,", "repeats"];
+    if removed {
+        labels = vec!["pos (input)", "in timeline,", "delay,", "action,", "(cross)fade,", "repeats,", "next segment"];
+    }
     // Column widths including the comma; the first label has no comma in the header.
     let mut w: Vec<usize> = labels.iter().map(|l| l.len()).collect();
     for r in &rows {
-        for i in 0..5 {
+        for i in 0..4 {
             w[i] = w[i].max(r[i].len() + 1);
         }
     }
-    let line = |prefix: &str, f: [&str; 6], comma: bool| {
+    let line = |prefix: &str, f: &[&str], comma: bool| {
         let mut l = prefix.to_owned();
-        for i in 0..5 {
+        for i in 0..f.len() - 1 {
             let cell = if comma { format!("{},", f[i]) } else { f[i].to_owned() };
-            l += &format!("{:<width$} ", cell, width = w[i]);
+            // The columns after the action are not padded.
+            l += &format!("{:<width$} ", cell, width = if i < 4 { w[i] } else { 0 });
         }
-        l += f[5];
+        l += f[f.len() - 1];
         l.trim_end().to_owned() + "\n"
     };
-    s += &line("#   ", labels, false);
+    s += &line("#   ", &labels, false);
     for r in &rows {
-        s += &line("cut=", [&r[0], &r[1], &r[2], &r[3], &r[4], &r[5]], true);
+        let cells: Vec<&str> = r.iter().map(String::as_str).collect();
+        s += &line("cut=", &cells, true);
     }
     s
 }
@@ -166,6 +202,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
     let mut pos = 0.0f64;
     let mut cut_lines: Vec<&str> = Vec::new();
     let mut offsets = Vec::new();
+    let (mut start, mut end) = (None, None);
     let mut fx = OriginalFx::default();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
@@ -192,6 +229,8 @@ pub fn parse(text: &str) -> Result<Project, String> {
             "pos" => pos = num("pos", v)?,
             "cut" => cut_lines.push(v),
             "offset" => offsets.push(num::<f64>("offset", v)?),
+            "start" => start = Some(num::<f64>("start", v)?),
+            "end" => end = Some(num::<f64>("end", v)?),
             "original_gain_db" => fx.gain_db = num("original_gain_db", v)?,
             "original_drc" => {
                 fx.drc = match v.trim() {
@@ -208,23 +247,27 @@ pub fn parse(text: &str) -> Result<Project, String> {
             _ => {}
         }
     }
-    match version {
-        Some(VERSION) => {}
+    let version = match version {
+        Some(v @ (VERSION | VERSION_REMOVED)) => v,
         Some(v) => return Err(format!("unsupported project version {v}")),
         None => return Err("the project has no version".into()),
-    }
+    };
+    let fields = if version == VERSION_REMOVED { 7 } else { 6 };
+    // Version 1 has nothing removed.
+    let (start, end) = if version == VERSION_REMOVED { (start, end) } else { (None, None) };
     let second = second.ok_or("the project has no second track")?;
-    let (mut cuts, mut gaps, mut shifts) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut cuts, mut gaps, mut shifts, mut resume) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for v in cut_lines {
         let f: Vec<&str> = v.split(',').map(str::trim).collect();
-        if f.len() != 6 {
-            return Err(format!("invalid cut line (expected 6 fields): cut={v}"));
+        if f.len() != fields {
+            return Err(format!("invalid cut line (expected {fields} fields): cut={v}"));
         }
         // f[1], the position in the timeline, is only for people
         let name = f[3];
-        let plain = name == "overlap" || name == "seamless"; // the delay says which
+        let plain = matches!(name, "overlap" | "seamless" | "joined"); // the delay says which
         cuts.push(num::<f64>("cut", f[0])?);
         shifts.push(num::<f64>("cut", f[2])?);
+        resume.push(if fields == 7 { num::<f64>("cut", f[6])? } else { *cuts.last().unwrap() });
         if plain {
             gaps.push(GapFill::default());
             continue;
@@ -240,7 +283,14 @@ pub fn parse(text: &str) -> Result<Project, String> {
             GapMode::Original => {
                 g.crossfade = fade;
             }
-            GapMode::Repeat => {}
+            GapMode::Repeat => {
+                g.repeat_crossfade = fade;
+                if !f[5].is_empty() {
+                    // Older versions wrote nothing here; anything else must be a whole number.
+                    let n: i64 = num("cut", f[5])?;
+                    g.repeats = n.clamp(1, cut::MAX_REPEATS as i64) as u32;
+                }
+            }
         }
         gaps.push(g);
     }
@@ -251,8 +301,22 @@ pub fn parse(text: &str) -> Result<Project, String> {
         let last = *offsets.last().unwrap();
         offsets.push(last - sh);
     }
-    if cuts.iter().chain(&offsets).any(|x| !x.is_finite()) || cuts.windows(2).any(|w| w[0] >= w[1]) {
+    if cuts.iter().chain(&resume).chain(&offsets).any(|x| !x.is_finite()) || cuts.windows(2).any(|w| w[0] >= w[1]) {
         return Err("the cut positions are not valid".into());
+    }
+    // `cuts[j] <= resume[j] < cuts[j + 1]`, `start < first end`, `last start < end`.
+    let ordered = resume.iter().zip(&cuts).all(|(r, c)| r >= c)
+        && resume.iter().zip(cuts.iter().skip(1)).all(|(r, c)| r < c);
+    if !ordered {
+        return Err("the cut positions are not valid".into());
+    }
+    let first_end = cuts.first().copied().or(end);
+    let last_start = resume.last().copied().or(start);
+    let bounds_ok = [start, end].iter().flatten().all(|x| x.is_finite())
+        && start.zip(first_end).is_none_or(|(a, b)| a < b)
+        && end.zip(last_start).is_none_or(|(b, a)| a < b);
+    if !bounds_ok {
+        return Err("the start or end position is not valid".into());
     }
     if !pos.is_finite() {
         pos = 0.0;
@@ -265,7 +329,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
         fps_in: fps_in.ok_or("the project has no input frame rate")?,
         fps_out: fps_out.ok_or("the project has no output frame rate")?,
         pos,
-        edit: Edit { cuts, offsets, gaps, original_fx: fx.clamped() },
+        edit: Edit { cuts, resume, head: start, tail: end, offsets, gaps, original_fx: fx.clamped() },
     })
 }
 
@@ -275,9 +339,9 @@ mod tests {
 
     fn sample() -> Project {
         let gaps = vec![
-            GapFill { mode: GapMode::Silence, fade: 0.1 + 0.2, crossfade: 1.0 / 3.0 },
-            GapFill { mode: GapMode::Original, fade: 0.005, crossfade: 0.2 },
-            GapFill { mode: GapMode::Repeat, fade: 0.5, crossfade: 2.0 },
+            GapFill { mode: GapMode::Silence, fade: 0.1 + 0.2, crossfade: 1.0 / 3.0, repeat_crossfade: 0.7, repeats: 1 },
+            GapFill { mode: GapMode::Original, fade: 0.005, crossfade: 0.2, repeat_crossfade: 0.7, repeats: 1 },
+            GapFill { mode: GapMode::Repeat, fade: 0.5, crossfade: 2.0, repeat_crossfade: 0.1 + 0.2, repeats: 3 },
         ];
         Project {
             original: Some((std::env::temp_dir().join("a b.mkv"), 2)),
@@ -288,7 +352,7 @@ mod tests {
             fps_out: "24000/1001".into(),
             pos: 123.456789012345,
             edit: Edit {
-                cuts: vec![2.0, 5.0 / 3.0 + 4.0, 9.123456789], offsets: vec![-0.1, 0.25 / 3.0, 1e-9, -2.5],
+                cuts: vec![2.0, 5.0 / 3.0 + 4.0, 9.123456789], resume: vec![2.0, 5.0 / 3.0 + 4.0, 9.123456789], head: None, tail: None, offsets: vec![-0.1, 0.25 / 3.0, 1e-9, -2.5],
                 gaps,
                 original_fx: OriginalFx { gain_db: -3.5, drc: true, threshold_db: -30.25, ratio: 4.5, knee_db: 0.0, attack_ms: 0.5, release_ms: 750.0 },
             },
@@ -312,7 +376,7 @@ mod tests {
         p.edit.gaps = vec![
             d, // the first join is an overlap
             GapFill { mode: GapMode::Original, crossfade: 0.2, ..d },
-            GapFill { mode: GapMode::Repeat, ..d },
+            GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.1 + 0.2, repeats: 3, ..d },
         ];
         assert_eq!(q, p);
         // a seamless join writes shift 0.0 and reads back as exactly equal offsets
@@ -334,6 +398,9 @@ mod tests {
         let mut p = sample();
         p.edit = Edit {
             cuts: vec![2.009309540390968, 2.50930953875184, 4.0, 5.0],
+            resume: vec![2.009309540390968, 2.50930953875184, 4.0, 5.0],
+            head: None,
+            tail: None,
             offsets: vec![0.1, 0.1 - 0.5000000000000002, 0.1 - 0.5000000000000002 + 0.09999999999999887, 0.0, 0.0],
             gaps: vec![gap; 4],
             original_fx: OriginalFx::default(),
@@ -379,8 +446,11 @@ mod tests {
             pos: 3.0000000228732824,
             edit: Edit {
                 cuts: vec![2.0012500096857555, 3.5037500228732825],
+                resume: vec![2.0012500096857555, 3.5037500228732825],
+                head: None,
+                tail: None,
                 offsets: vec![0.0, -0.5, -0.99625],
-                gaps: vec![GapFill { mode: GapMode::Repeat, ..GapFill::default() }; 2],
+                gaps: vec![GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.005, ..GapFill::default() }; 2],
                 original_fx: OriginalFx::default(),
             },
         }
@@ -404,9 +474,9 @@ original_drc_ratio=3.0
 original_drc_knee_db=6.0
 original_drc_attack_ms=10.0
 original_drc_release_ms=200.0
-#   pos (input)         in timeline,   delay,   action, (cross)fade, dB
-cut=2.0012500096857555, 00:00:02.001s, 0.5,     repeat, 0.005,
-cut=3.5037500228732825, 00:00:04.004s, 0.49625, repeat, 0.005,
+#   pos (input)         in timeline,   delay,   action, (cross)fade, repeats
+cut=2.0012500096857555, 00:00:02.001s, 0.5,     repeat, 0.005, 1
+cut=3.5037500228732825, 00:00:04.004s, 0.49625, repeat, 0.005, 1
 ";
 
     #[test]
@@ -429,8 +499,51 @@ cut=3.5037500228732825, 00:00:04.004s, 0.49625, repeat, 0.005,
     }
 
     #[test]
+    fn repeat_crossfade_round_trips_and_old_lines_keep_5_ms() {
+        let q = parse(&EXAMPLE.replace("0.5,     repeat, 0.005, 1", "0.5,     repeat, 0.02, 1")).unwrap();
+        assert_eq!(q.edit.gaps[0].repeat_crossfade, 0.02);
+        assert_eq!(q.edit.gaps[1].repeat_crossfade, 0.005);
+        assert!(write(&q).contains("repeat, 0.02, 1\n"));
+        let mut p = example();
+        p.edit.gaps[1].repeat_crossfade = 0.0;
+        assert_eq!(parse(&write(&p)).unwrap().edit.gaps[1].repeat_crossfade, 0.0);
+    }
+
+    #[test]
+    fn repeats_round_trip_and_old_lines_have_one() {
+        // The number is written for repeat lines, always.
+        assert!(write(&example()).contains("repeat, 0.005, 1\n"));
+        let three = EXAMPLE.replace("0.5,     repeat, 0.005, 1", "0.5,     repeat, 0.005, 3");
+        let q = parse(&three).unwrap();
+        assert_eq!((q.edit.gaps[0].repeats, q.edit.gaps[1].repeats), (3, 1));
+        assert!(write(&q).contains("repeat, 0.005, 3\n"));
+        // No number (older versions): one repeat; also with trailing spaces.
+        for old in ["0.5,     repeat, 0.005,", "0.5,     repeat, 0.005,   "] {
+            let q = parse(&EXAMPLE.replace("0.5,     repeat, 0.005, 1", old)).unwrap();
+            assert_eq!(q.edit.gaps[0].repeats, 1);
+        }
+        // Clamped to 1..=100; not a number: an error.
+        let with = |n: &str| parse(&EXAMPLE.replace("0.5,     repeat, 0.005, 1", &format!("0.5,     repeat, 0.005, {n}")));
+        assert_eq!(with("0").unwrap().edit.gaps[0].repeats, 1);
+        assert_eq!(with("-4").unwrap().edit.gaps[0].repeats, 1);
+        assert_eq!(with("100000").unwrap().edit.gaps[0].repeats, 100);
+        assert!(with("two").unwrap_err().contains("invalid value for cut"));
+        assert!(with("2.5").is_err());
+        // Other actions ignore the field.
+        let q = parse(&EXAMPLE.replace("0.5,     repeat, 0.005, 1", "0.5,     silence, 0.01, 4")).unwrap();
+        assert_eq!(q.edit.gaps[0], GapFill { mode: GapMode::Silence, fade: 0.01, ..GapFill::default() });
+        assert!(write(&q).contains("silence, 0.01,\n"));
+        // The value written is the one limited for the gap: 0.5 s gap, 0.2 s crossfade -> (0.2 + 0.5 + 0.2) / 0.2 - 1 = 3.5.
+        let mut p = example();
+        p.edit.gaps[0] = GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.2, repeats: 50, ..GapFill::default() };
+        let w = write(&p);
+        assert!(w.contains("repeat, 0.2, 3\n"), "{w}");
+        assert_eq!(parse(&w).unwrap().edit.gaps[0].repeats, 3);
+    }
+
+    #[test]
     fn old_gap_level_is_ignored() {
-        let old = EXAMPLE.replace("0.5,     repeat, 0.005,", "0.5,     original, 0.2, 7.5");
+        let old = EXAMPLE.replace("0.5,     repeat, 0.005, 1", "0.5,     original, 0.2, 7.5");
         let q = parse(&old).unwrap();
         assert_eq!(q.edit.gaps[0], GapFill { mode: GapMode::Original, crossfade: 0.2, ..GapFill::default() });
         assert!(write(&q).contains("original, 0.2,\n"));
@@ -472,5 +585,156 @@ cut=3.5037500228732825, 00:00:04.004s, 0.49625, repeat, 0.005,
         assert!(!is_project_text("# hdsync cut list\n"));
         let five = EXAMPLE.replace("cut=2.0012500096857555, 00:00:02.001s, ", "cut=2.0012500096857555, ");
         assert!(parse(&five).unwrap_err().contains("expected 6 fields"));
+    }
+
+    /// `example()` with its second segment deleted (no shift): the join is a gap of 1.5 s with removed audio.
+    fn deleted() -> Project {
+        let mut p = example();
+        p.edit.cuts = vec![2.0012500096857555, 3.5037500228732825, 6.0];
+        p.edit.resume = p.edit.cuts.clone();
+        p.edit.offsets = vec![0.0, -0.5, -0.99625, -0.99625];
+        p.edit.gaps = vec![p.edit.gaps[0]; 3];
+        p.edit.delete_segment(2, true, 10.0).unwrap();
+        p.edit.delete_segment(0, false, 10.0).unwrap();
+        p
+    }
+
+    #[test]
+    fn edits_without_deletions_are_version_1_with_six_fields() {
+        // Cuts, gaps, overlaps and seamless joins: nothing removed, the file is what it always was.
+        let w = write(&sample());
+        assert!(w.contains("\nversion=1\n") && !w.contains("start=") && !w.contains("end=") && !w.contains("next segment"));
+        for l in w.lines().filter(|l| l.starts_with("cut=")) {
+            assert_eq!(l.split(',').count(), 6, "{l}");
+        }
+        assert!(!sample().edit.has_removed());
+    }
+
+    #[test]
+    fn removed_audio_makes_a_version_2_file_that_round_trips() {
+        let mut p = example();
+        p.edit.cuts = vec![2.0, 3.5, 6.0];
+        p.edit.resume = vec![2.0, 3.5, 6.0];
+        p.edit.offsets = vec![0.0, -0.5, -0.5, -1.25];
+        p.edit.gaps = vec![GapFill { mode: GapMode::Silence, fade: 0.02, ..GapFill::default() }; 3];
+        // Delete segment 1 (2.0 .. 3.5) without shift: a gap; the last cut stays an ordinary cut.
+        p.edit.delete_segment(1, false, 10.0).unwrap();
+        assert_eq!((p.edit.cuts.clone(), p.edit.resume.clone()), (vec![2.0, 6.0], vec![3.5, 6.0]));
+        let w = write(&p);
+        assert!(w.contains("\nversion=2\n"), "{w}");
+        let cuts: Vec<Vec<&str>> = w.lines().filter(|l| l.starts_with("cut=")).map(|l| l[4..].split(',').map(str::trim).collect()).collect();
+        assert!(cuts.iter().all(|c| c.len() == 7), "{w}");
+        assert_eq!(cuts.iter().map(|c| (c[0], c[6])).collect::<Vec<_>>(), vec![("2.0", "3.5"), ("6.0", "6.0")]);
+        assert!(w.contains("next segment"), "{w}");
+        let q = parse(&w).unwrap();
+        assert_eq!((q.edit.cuts.clone(), q.edit.resume.clone(), q.edit.head, q.edit.tail), (p.edit.cuts.clone(), p.edit.resume.clone(), None, None));
+        // Round trip to the model (offsets to 1 ns, gaps as written).
+        assert_eq!(q.edit.join(0).kind, p.edit.join(0).kind);
+        assert!(q.edit.offsets.iter().zip(&p.edit.offsets).all(|(a, b)| (a - b).abs() < 1e-8));
+        assert_eq!(write(&q), w);
+        // Head and tail.
+        let mut p = deleted();
+        p.edit.tail = Some(8.123456789012345);
+        let w = write(&p);
+        assert!(w.contains("\nversion=2\n") && w.contains("\nstart=") && w.contains(&format!("\nend={:?}\n", 8.123456789012345)), "{w}");
+        let q = parse(&w).unwrap();
+        assert_eq!((q.edit.head, q.edit.tail), (p.edit.head, p.edit.tail));
+        assert_eq!(q.edit.resume, p.edit.resume);
+        assert_eq!(write(&q), w);
+    }
+
+    #[test]
+    fn joins_without_a_gap_but_with_removed_audio_are_written_as_joined() {
+        // Delete the middle segment with shift: the ends meet.
+        let mut p = example();
+        p.edit.cuts = vec![2.0, 3.5, 6.0];
+        p.edit.resume = p.edit.cuts.clone();
+        p.edit.offsets = vec![0.0, 0.0, 0.0, 0.0];
+        p.edit.gaps = vec![GapFill::default(); 3];
+        p.edit.delete_segment(1, true, 10.0).unwrap();
+        assert_eq!(p.edit.join(0).kind, cut::JoinKind::Joined);
+        let w = write(&p);
+        let cuts: Vec<Vec<&str>> = w.lines().filter(|l| l.starts_with("cut=")).map(|l| l[4..].split(',').map(str::trim).collect()).collect();
+        assert_eq!((cuts[0][3], cuts[0][6]), ("joined", "3.5"), "{w}");
+        assert_eq!(cuts[0][2], "-1.5", "the delay is the difference of the offsets");
+        assert_eq!(cuts[1][3], "seamless");
+        let q = parse(&w).unwrap();
+        assert_eq!(q.edit.join(0).kind, cut::JoinKind::Joined);
+        assert_eq!(q.edit.join(1).kind, cut::JoinKind::Seamless);
+        assert_eq!(q.edit.resume, p.edit.resume);
+        // A gap with removed audio is named by the real join kind, and an overlap too.
+        let mut p = example();
+        p.edit.cuts = vec![2.0, 3.5, 6.0];
+        p.edit.resume = p.edit.cuts.clone();
+        p.edit.offsets = vec![0.0, 0.0, 0.0, 0.0];
+        p.edit.gaps = vec![GapFill { mode: GapMode::Original, crossfade: 0.3, ..GapFill::default() }; 3];
+        p.edit.delete_segment(1, false, 10.0).unwrap();
+        let w = write(&p);
+        assert!(w.contains("original, 0.3, , 3.5\n"), "{w}");
+        assert_eq!(parse(&w).unwrap().edit.join(0).kind, cut::JoinKind::Gap);
+        p.edit.offsets[1] = 2.0;
+        assert_eq!(p.edit.join(0).kind, cut::JoinKind::Overlap);
+        let w = write(&p);
+        assert!(w.contains("overlap,  0, , 3.5\n"), "{w}");
+        assert_eq!(parse(&w).unwrap().edit.join(0).kind, cut::JoinKind::Overlap);
+    }
+
+    #[test]
+    fn version_2_errors() {
+        let w = write(&deleted());
+        assert!(parse(&w).is_ok());
+        // Older versions refuse the file because the version is unknown to them; this one needs 7 fields in it.
+        assert!(parse(&w.replace("version=2", "version=3")).unwrap_err().contains("unsupported project version 3"));
+        assert!(parse(&w.replace("version=2", "version=1")).unwrap_err().contains("expected 6 fields"));
+        // A version 2 file with 6 fields.
+        let six: String = w.lines().map(|l| if l.starts_with("cut=") { format!("{}\n", l.rsplit_once(',').unwrap().0) } else { format!("{l}\n") }).collect();
+        assert!(parse(&six).unwrap_err().contains("expected 7 fields"), "{six}");
+        let bad = |from: &str, to: &str| parse(&w.replace(from, to)).unwrap_err();
+        let first = w.lines().find(|l| l.starts_with("cut=")).unwrap().to_owned();
+        let cols: Vec<&str> = first[4..].split(',').collect();
+        let last = cols[6].trim();
+        // The next segment before the cut, not a number, equal to or after the next cut.
+        assert!(bad(&format!(", {last}\n"), ", 0.5\n").contains("the cut positions are not valid"));
+        assert!(bad(&format!(", {last}\n"), ", soon\n").contains("invalid value for cut"));
+        assert!(bad(&format!(", {last}\n"), ", 1e999\n").contains("not valid"));
+        assert!(bad("\nstart=", "\nstart=x").contains("invalid value for start"));
+    }
+
+    #[test]
+    fn version_2_start_and_end_must_be_inside_the_cuts() {
+        let mut p = deleted();
+        p.edit.tail = Some(1000.0);
+        let w = write(&p);
+        assert!(parse(&w).is_ok());
+        let head = p.edit.head.unwrap();
+        let with = |start: f64, end: f64| {
+            let t: String = w.lines().map(|l| if l.starts_with("start=") { format!("start={start:?}\n") } else if l.starts_with("end=") { format!("end={end:?}\n") } else { format!("{l}\n") }).collect();
+            parse(&t)
+        };
+        assert!(with(head, 1000.0).is_ok());
+        let first_end = p.edit.cuts[0];
+        assert!(with(first_end, 1000.0).unwrap_err().contains("start or end"));
+        assert!(with(first_end + 1.0, 1000.0).is_err());
+        assert!(with(head, p.edit.resume[p.edit.resume.len() - 1]).unwrap_err().contains("start or end"));
+        assert!(with(head, f64::NAN).is_err());
+        // Without cuts: start < end.
+        let mut one = example();
+        one.edit = Edit::new(0.0);
+        one.edit.head = Some(1.0);
+        one.edit.tail = Some(2.0);
+        assert!(parse(&write(&one)).is_ok());
+        one.edit.tail = Some(1.0);
+        assert!(parse(&write(&one)).unwrap_err().contains("start or end"));
+        // A resume point before its cut or not before the next cut.
+        let mut p = deleted();
+        p.edit.resume[0] = p.edit.cuts[0] - 0.5;
+        assert!(parse(&write(&p)).unwrap_err().contains("the cut positions are not valid"));
+        let mut p = deleted();
+        p.edit.cuts.push(100.0);
+        p.edit.resume.push(100.0);
+        p.edit.offsets.push(0.0);
+        p.edit.gaps.push(GapFill::default());
+        p.edit.resume[0] = 100.0;
+        assert!(parse(&write(&p)).unwrap_err().contains("the cut positions are not valid"));
     }
 }
