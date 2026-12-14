@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -203,7 +203,16 @@ pub fn candidates(platform: Platform, info: &VideoInfo, out: (u32, u32), decodin
         scale: format!("{scale},hwdownload,format={fmt}"),
     };
     let cuda = || hw("cuda", "cuda", "cuda", format!("scale_cuda=w={w}:h={h}:format={fmt}"));
-    let d3d12 = || hw("d3d12va", "d3d12va", "d3d12", format!("scale_d3d12=w={w}:h={h}"));
+    let d3d12 = || {
+        let mut c = hw("d3d12va", "d3d12va", "d3d12", format!("scale_d3d12=w={w}:h={h}"));
+        // scale_d3d12 scales the whole decoder surface, which is padded to a multiple of 16: for other sizes the
+        // padding would be squeezed into the picture (1080 high: 0.993 too low). hwdownload crops correctly, so
+        // those sizes are scaled in software after it.
+        if info.width % 16 != 0 || info.height % 16 != 0 {
+            c.scale = format!("hwdownload,format={fmt},scale={w}:{h}:flags=bilinear");
+        }
+        c
+    };
     let vaapi = || hw("vaapi", "vaapi", "vaapi", format!("scale_vaapi=w={w}:h={h}:format={}", if info.high_bit_depth { "p010" } else { "nv12" }));
     let vt = || hw("videotoolbox", "videotoolbox", "videotoolbox_vld", format!("scale_vt=w={w}:h={h}"));
     let mut list = match platform {
@@ -302,22 +311,46 @@ fn memory() -> &'static Mutex<HashMap<String, HwMemory>> {
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The candidate that delivered the latest pictures (for the interface).
+/// The candidate that delivered the latest used picture (for the interface).
 fn used() -> &'static Mutex<Option<&'static str>> {
     static U: OnceLock<Mutex<Option<&'static str>>> = OnceLock::new();
     U.get_or_init(|| Mutex::new(None))
 }
 
+/// Counts the changes of video, file or decoding setting: a run of an older epoch does not set [`used`].
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The current epoch, for a new [`Spec`].
+pub fn epoch() -> u64 {
+    EPOCH.load(Ordering::Acquire)
+}
+
 /// The decoder in use now: "Direct3D 12", "CUDA", "VA-API", "VideoToolbox" or "processor"; `None` before the
-/// first picture (or after [`forget_decoders`]).
+/// first used picture (or after [`clear_in_use`]).
 pub fn decoder_in_use() -> Option<&'static str> {
     (*used().lock().unwrap()).map(decoder_label)
+}
+
+/// The video was closed or another file, player or decoding was chosen: no name stays, and the runs of
+/// before do not set one any more.
+pub fn clear_in_use() {
+    let mut u = used().lock().unwrap();
+    EPOCH.fetch_add(1, Ordering::AcqRel);
+    *u = None;
+}
+
+/// A run delivered its first used picture.
+fn set_in_use(epoch: u64, name: &'static str) {
+    let mut u = used().lock().unwrap();
+    if EPOCH.load(Ordering::Acquire) == epoch {
+        *u = Some(name);
+    }
 }
 
 /// Forgets which decoders failed or were picked (the decoding setting changed).
 pub fn forget_decoders() {
     memory().lock().unwrap().clear();
-    *used().lock().unwrap() = None;
+    clear_in_use();
 }
 
 /// The candidates to try now: the remembered one (then software), else those not given up yet.
@@ -369,6 +402,8 @@ pub struct Spec {
     pub out: (u32, u32),
     pub platform: Platform,
     pub decoding: VideoDecoding,
+    /// See [`epoch`].
+    pub epoch: u64,
 }
 
 /// Stops a process from another thread.
@@ -473,6 +508,7 @@ pub fn run(spec: &Spec, plan: &Plan, killer: &Arc<Killer>, sink: &mut dyn FnMut(
         let mut delivered = 0usize;
         let mut stopped_by_sink = false;
         let mut slot = plan.n;
+        let mut marked = false;
         loop {
             let mut buf = vec![0u8; size];
             if stdout.read_exact(&mut buf).is_err() {
@@ -486,6 +522,11 @@ pub fn run(spec: &Spec, plan: &Plan, killer: &Arc<Killer>, sink: &mut dyn FnMut(
             slot += 1;
             if index < plan.trusted_from {
                 continue;
+            }
+            if !marked && !killer.cancelled() {
+                // The first picture that is used: the name is there during playing and after a later cancel.
+                marked = true;
+                set_in_use(spec.epoch, cand.name);
             }
             if !sink(index, buf) {
                 stopped_by_sink = true;
@@ -506,7 +547,6 @@ pub fn run(spec: &Spec, plan: &Plan, killer: &Arc<Killer>, sink: &mut dyn FnMut(
         }
         if delivered > 0 || stopped_by_sink {
             remember(&info.codec, cand.name, true);
-            *used().lock().unwrap() = Some(cand.name);
             return RunResult::Done(delivered);
         }
         if msg.is_empty() && !timed_out.load(Ordering::Acquire) {
@@ -808,6 +848,32 @@ mod tests {
     }
 
     #[test]
+    fn d3d12_scales_in_software_unless_the_size_is_a_multiple_of_16() {
+        let scale = |w: u32, h: u32, ten: bool| {
+            let mut i = tall(ten);
+            (i.width, i.height) = (w, h);
+            candidates(Platform::Windows, &i, (854, 480), VideoDecoding::Gpu).remove(0).scale
+        };
+        for (fmt, ten) in [("nv12", false), ("p010le", true)] {
+            let hw = format!("scale_d3d12=w=854:h=480,hwdownload,format={fmt}");
+            let sw = format!("hwdownload,format={fmt},scale=854:480:flags=bilinear");
+            assert_eq!(scale(3840, 2160, ten), hw);
+            assert_eq!(scale(1280, 720, ten), hw);
+            assert_eq!(scale(1920, 1080, ten), sw);
+            assert_eq!(scale(1920, 804, ten), sw);
+            assert_eq!(scale(1916, 1080, ten), sw);
+        }
+        // The other candidates are unchanged for such sizes.
+        let mut i = tall(false);
+        (i.width, i.height) = (1920, 1080);
+        let w = candidates(Platform::Windows, &i, (854, 480), VideoDecoding::Gpu);
+        assert_eq!(w[1].scale, "scale_cuda=w=854:h=480:format=nv12,hwdownload,format=nv12");
+        // The color filters after it see the same format and size as before.
+        let a = text(&ffmpeg_args(Path::new("a.mkv"), &i, &plan(&i, 0, Some(10)), &w[0], false));
+        assert!(a.contains("hwdownload,format=nv12,scale=854:480:flags=bilinear,scale=in_color_matrix=bt709"), "{a}");
+    }
+
+    #[test]
     fn command_lines() {
         let i = info((24000, 1001));
         let cand = &candidates(Platform::Linux, &i, (854, 480), VideoDecoding::Cpu)[0];
@@ -980,7 +1046,7 @@ mod tests {
 
     fn spec_of(tools: &Tools, file: &Path) -> Spec {
         let info = ffmpeg::probe_video(tools, file, 0).unwrap().expect("video");
-        Spec { ffmpeg: tools.ffmpeg.clone(), path: file.to_path_buf(), out: out_size(&info), info: Arc::new(info), platform: Platform::current(), decoding: VideoDecoding::Cpu }
+        Spec { ffmpeg: tools.ffmpeg.clone(), path: file.to_path_buf(), out: out_size(&info), info: Arc::new(info), platform: Platform::current(), decoding: VideoDecoding::Cpu, epoch: epoch() }
     }
 
     fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> T {

@@ -191,6 +191,11 @@ impl PitchApp {
         }
     }
 
+    /// The built-in window has a video open (a file with video and the built-in player).
+    pub(super) fn video_builtin_open(&self) -> bool {
+        self.vid.runtime.is_some()
+    }
+
     /// The video of `slot`, when there is one.
     pub(super) fn vid_info(&self, slot: usize) -> Option<Arc<VideoInfo>> {
         match &self.vid.probes[slot] {
@@ -240,13 +245,14 @@ impl PitchApp {
         }
         // Dropping stops the processes.
         self.vid.runtime = None;
+        video::clear_in_use();
         self.vid.shown = Shown::default();
         self.vid.uploaded = None;
         self.vid.texture = None;
         let (Some(slot), Some(tools)) = (want, self.tools.as_ref()) else { return };
         let Probe::Done(Some(info)) = &self.vid.probes[slot] else { return };
         let Some(track) = self.tracks[slot].as_ref() else { return };
-        let spec = Spec { ffmpeg: tools.ffmpeg.clone(), path: track.path.clone(), info: info.clone(), out: video::out_size(info), platform: Platform::current(), decoding: self.cfg.video_decoding };
+        let spec = Spec { ffmpeg: tools.ffmpeg.clone(), path: track.path.clone(), info: info.clone(), out: video::out_size(info), platform: Platform::current(), decoding: self.cfg.video_decoding, epoch: video::epoch() };
         self.vid.runtime = Some(Runtime { slot, info: info.clone(), spec, stream: None, still_wanted: Some(None), still: None, startup: Duration::ZERO });
     }
 
@@ -258,6 +264,7 @@ impl PitchApp {
         let Some(rt) = self.vid.runtime.as_mut().filter(|r| r.decoding() != want) else { return };
         video::forget_decoders();
         rt.spec.decoding = want;
+        rt.spec.epoch = video::epoch();
         // A new stream starts by itself while playing; a still is made again for the moment it was for.
         rt.stream = None;
         rt.still = None;
@@ -543,11 +550,17 @@ impl PitchApp {
         }
         let shown = &self.vid.shown;
         let mut toggle_full = false;
+        // Dragging the picture moves the window (the system does it, like a title bar drag): only in the
+        // window of its own and not in full screen.
+        let movable = class != ViewportClass::EmbeddedWindow && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
             let rect = ui.max_rect();
-            let response = ui.allocate_rect(rect, egui::Sense::click());
-            if response.double_clicked() {
-                toggle_full = true;
+            let action = video_panel_action(ui, rect, movable);
+            toggle_full = action.toggle_full;
+            if action.start_drag {
+                // The button release of the press may never arrive (the system took the mouse): egui then
+                // thinks the button is down until the next press, which sets the state right again.
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
             let painter = ui.painter_at(rect);
             if let (Some(tex), Some(f), false) = (self.vid.texture.as_ref(), self.vid.uploaded.as_ref(), shown.black) {
@@ -611,6 +624,21 @@ impl PitchApp {
         }
     }
 
+}
+
+/// What the mouse did on the picture of the video window.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+struct PanelAction {
+    toggle_full: bool,
+    start_drag: bool,
+}
+
+/// The mouse on the whole content of the video window: a double click is full screen; when `movable` a drag with
+/// the primary button (once egui sees it as a drag) asks for the system's window move.
+fn video_panel_action(ui: &mut egui::Ui, rect: Rect, movable: bool) -> PanelAction {
+    let sense = if movable { egui::Sense::click_and_drag() } else { egui::Sense::click() };
+    let response = ui.allocate_rect(rect, sense);
+    PanelAction { toggle_full: response.double_clicked(), start_drag: movable && response.drag_started_by(egui::PointerButton::Primary) }
 }
 
 // ---------------------------------------------------------------------------------------------- the texture
@@ -1007,5 +1035,108 @@ mod tests {
         assert!(!usable_position(Pos2::new(f32::NAN, 0.0), size, Some(root), screen));
         // Where the system does not report window positions (Wayland): never.
         assert!(!usable_position(Pos2::new(200.0, 200.0), size, None, screen));
+    }
+
+    // The mouse on the picture, headless: a context fed with real pointer events.
+    mod panel {
+        use super::super::*;
+        use egui::{Event, Modifiers, PointerButton};
+
+        struct Mouse {
+            ctx: egui::Context,
+            time: f64,
+            movable: bool,
+        }
+
+        impl Mouse {
+            fn new(movable: bool) -> Self {
+                let mut m = Mouse { ctx: egui::Context::default(), time: 0.0, movable };
+                m.frame(vec![]);
+                m
+            }
+
+            fn frame(&mut self, events: Vec<Event>) -> PanelAction {
+                self.time += 0.05;
+                let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0))), time: Some(self.time), events, ..Default::default() };
+                let mut action = PanelAction::default();
+                let movable = self.movable;
+                let mut out = self.ctx.run_ui(raw, |ui| {
+                    let rect = ui.max_rect();
+                    action = video_panel_action(ui, rect, movable);
+                });
+                out.textures_delta.clear();
+                action
+            }
+
+            /// All the actions of the frames of a gesture, summed.
+            fn run(&mut self, steps: Vec<Vec<Event>>) -> (usize, usize) {
+                let (mut full, mut drag) = (0, 0);
+                for events in steps {
+                    let a = self.frame(events);
+                    full += a.toggle_full as usize;
+                    drag += a.start_drag as usize;
+                }
+                (full, drag)
+            }
+        }
+
+        const P: Pos2 = Pos2::new(100.0, 100.0);
+        const Q: Pos2 = Pos2::new(160.0, 110.0);
+
+        fn press(pos: Pos2, b: PointerButton) -> Vec<Event> {
+            vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: b, pressed: true, modifiers: Modifiers::NONE }]
+        }
+        fn release(pos: Pos2, b: PointerButton) -> Vec<Event> {
+            vec![Event::PointerButton { pos, button: b, pressed: false, modifiers: Modifiers::NONE }]
+        }
+        fn moved(pos: Pos2) -> Vec<Event> {
+            vec![Event::PointerMoved(pos)]
+        }
+        const L: PointerButton = PointerButton::Primary;
+
+        #[test]
+        fn a_drag_starts_the_window_move_once() {
+            let mut m = Mouse::new(true);
+            let steps = vec![press(P, L), moved(Pos2::new(104.0, 100.0)), moved(Q), moved(Pos2::new(220.0, 130.0)), moved(Pos2::new(260.0, 140.0)), release(Pos2::new(260.0, 140.0), L), vec![]];
+            assert_eq!(m.run(steps), (0, 1));
+        }
+
+        #[test]
+        fn a_click_does_nothing_and_a_double_click_is_full_screen() {
+            let mut m = Mouse::new(true);
+            assert_eq!(m.run(vec![press(P, L), release(P, L), vec![]]), (0, 0));
+            let mut m = Mouse::new(true);
+            assert_eq!(m.run(vec![press(P, L), release(P, L), press(P, L), release(P, L), vec![]]), (1, 0));
+        }
+
+        #[test]
+        fn no_move_in_full_screen_or_embedded_or_with_other_buttons() {
+            let mut m = Mouse::new(false);
+            assert_eq!(m.run(vec![press(P, L), moved(Q), moved(Pos2::new(220.0, 130.0)), release(Pos2::new(220.0, 130.0), L)]), (0, 0));
+            for b in [PointerButton::Secondary, PointerButton::Middle] {
+                let mut m = Mouse::new(true);
+                assert_eq!(m.run(vec![press(P, b), moved(Q), moved(Pos2::new(220.0, 130.0)), release(Pos2::new(220.0, 130.0), b)]), (0, 0));
+            }
+        }
+
+        #[test]
+        fn a_double_click_after_a_drag_works_with_or_without_the_release() {
+            for released in [true, false] {
+                let mut m = Mouse::new(true);
+                let mut steps = vec![press(P, L), moved(Q), moved(Pos2::new(220.0, 130.0))];
+                if released {
+                    steps.push(release(Pos2::new(220.0, 130.0), L));
+                }
+                assert_eq!(m.run(steps), (0, 1), "released {released}");
+                // Time passes; then the user double clicks (the window moved, so the pointer is elsewhere).
+                m.time += 2.0;
+                let at = Pos2::new(50.0, 50.0);
+                let (full, drag) = m.run(vec![press(at, L), release(at, L), press(at, L), release(at, L), vec![]]);
+                assert_eq!((full, drag), (1, 0), "released {released}");
+                // And the next drag starts a move again.
+                m.time += 2.0;
+                assert_eq!(m.run(vec![press(P, L), moved(Q), moved(Pos2::new(220.0, 130.0)), release(Pos2::new(220.0, 130.0), L)]), (0, 1), "released {released}");
+            }
+        }
     }
 }

@@ -277,7 +277,7 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["Ctrl+S"], "Search the delay to 1 sample"),
     (&["E"], "Cycle the level meter: RMS, peak, hidden"),
     (&["H"], "Show or hide the original in the picture"),
-    (&["V"], "Show or hide the video preview (needs an open file with video): mpv, or the built-in window (Tools setup chooses; also used where mpv is not found and for a video that only the second track has). While playing it shows the picture at the moment heard (the sound starts when the first picture is there) and keeps the last picture when playing stops. In mpv, seeking, stepping, pausing and playing move hdsync too. In the built-in window all keys work too; double click or F11: full screen, Esc leaves it"),
+    (&["V"], "Show or hide the video preview (needs an open file with video): mpv, or the built-in window (Tools setup chooses; also used where mpv is not found and for a video that only the second track has). While playing it shows the picture at the moment heard (the sound starts when the first picture is there) and keeps the last picture when playing stops. In mpv, seeking, stepping, pausing and playing move hdsync too. In the built-in window all keys work too; double click or F11: full screen, Esc leaves it; drag the picture to move the window"),
     (&["P"], "Play only the second track, from the mouse position (the position line when the mouse is not over the picture); the play button then repeats this mode"),
     (&["O"], "Play both tracks mixed, from the mouse position; the play button then repeats this mode"),
     (&["L"], "Play the original on the left and the second track on the right, from the mouse position; the play button then repeats this mode"),

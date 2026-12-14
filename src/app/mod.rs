@@ -1,5 +1,5 @@
 use crate::config::{ColorScheme, Config, FontChoice, PlayMode, StretchMode, Theme, ToolsMode};
-use crate::cut::{Edit, Place};
+use crate::cut::{Edit, OriginalFx, Place};
 use crate::export::{self, FillDownmix};
 use crate::project;
 use crate::playback::{self, Which};
@@ -289,6 +289,23 @@ enum UpdateState {
 
 
 
+
+/// Whether opening a track the user chose resets the original's gain and compressor: when it is another file or
+/// audio stream than the one in the slot (or there was none).
+fn opening_resets_fx(old: Option<(&std::path::Path, usize)>, new_path: &std::path::Path, new_audio_index: usize) -> bool {
+    old != Some((new_path, new_audio_index))
+}
+
+/// Puts the original's gain and compressor back to the defaults as one undo step (`before` is the edit to
+/// come back to); nothing is recorded when they already are the defaults. Returns whether it changed.
+fn reset_original_fx(edit: &mut Edit, before: &Edit, history: &mut History<Edit>) -> bool {
+    if edit.original_fx == OriginalFx::default() {
+        return false;
+    }
+    history.record_new(EditKind::OriginalFx, before);
+    edit.original_fx = OriginalFx::default();
+    true
+}
 
 impl PitchApp {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
@@ -634,7 +651,7 @@ impl PitchApp {
     /// The user opens a track: the downmix choice of the project is forgotten.
     fn load_track(&mut self, slot: usize, path: PathBuf, id: FileId, stream: AudioStream) {
         self.fill_downmix = None;
-        self.load_track_keep_choice(slot, path, id, stream);
+        self.load_track_keep_choice(slot, path, id, stream, true);
     }
 
     /// The matched decode of the original applies and the choice can be made (more channels, a Dolby matrix exists).
@@ -690,7 +707,9 @@ impl PitchApp {
         }
     }
 
-    fn load_track_keep_choice(&mut self, slot: usize, path: PathBuf, id: FileId, stream: AudioStream) {
+    /// `user`: the user opened the track (not a project): another file or audio stream resets the original's gain
+    /// and compressor.
+    fn load_track_keep_choice(&mut self, slot: usize, path: PathBuf, id: FileId, stream: AudioStream, user: bool) {
         let ctx = self.ctx_handle();
         let (matched, awaiting) = if slot == 0 {
             plan_original(&stream, self.tracks[1].as_ref().map(|t| &t.stream), self.fill_downmix).decode()
@@ -712,8 +731,13 @@ impl PitchApp {
             let Some(track) = self.make_source(&path, &id, &stream, matched, &ctx) else { return };
             track
         };
+        let reset_fx = user && opening_resets_fx(self.tracks[slot].as_ref().map(|t| (t.path.as_path(), t.stream.audio_index)), &path, stream.audio_index);
         if let Some(old) = self.tracks[slot].take() {
             self.cache.forget_source(old.source.id());
+        }
+        if reset_fx && slot == 0 {
+            let before = self.edit_snapshot();
+            reset_original_fx(&mut self.edit, &before, &mut self.history);
         }
         self.shown[slot] = true;
         #[cfg(debug_assertions)]
@@ -724,6 +748,9 @@ impl PitchApp {
             self.offset = 0.0;
             self.clear_cuts();
             self.history.clear();
+            if reset_fx {
+                self.edit.original_fx = OriginalFx::default();
+            }
         }
         if self.tracks.iter().all(Option::is_none) {
             self.pos = 0.0;
@@ -761,6 +788,12 @@ impl PitchApp {
             ..d
         };
         self.shown = [true, true];
+        let before = self.edit_snapshot();
+        reset_original_fx(&mut self.edit, &before, &mut self.history);
+        if let Some(job) = self.matching.take() {
+            // Its result would put the old settings back.
+            job.cancel.store(true, Ordering::Relaxed);
+        }
         self.update_ratio();
         self.info("Settings reset to defaults");
     }
@@ -784,6 +817,7 @@ impl PitchApp {
         self.pos = 0.0;
         self.offset = 0.0;
         self.clear_cuts();
+        self.edit.original_fx = OriginalFx::default();
         self.history.clear();
     }
 
@@ -1385,7 +1419,7 @@ impl PitchApp {
                 if let Some(dir) = t.path.parent() {
                     self.cfg.last_dir = dir.to_string_lossy().into_owned();
                 }
-                self.load_track_keep_choice(slot, t.path, t.id, t.stream);
+                self.load_track_keep_choice(slot, t.path, t.id, t.stream, false);
             }
         }
         self.refresh_sources();
@@ -1761,6 +1795,34 @@ impl Drop for SlowFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_resets_the_fx_only_for_another_track() {
+        use std::path::Path;
+        let a = Path::new("/a.mkv");
+        assert!(opening_resets_fx(None, a, 1));
+        assert!(!opening_resets_fx(Some((a, 1)), a, 1));
+        assert!(opening_resets_fx(Some((a, 1)), a, 2));
+        assert!(opening_resets_fx(Some((a, 1)), Path::new("/b.mkv"), 1));
+    }
+
+    #[test]
+    fn reset_of_the_original_fx_is_one_undo_step() {
+        let mut history: History<Edit> = History::default();
+        let mut edit = Edit::new(0.0);
+        let same = edit.clone();
+        assert!(!reset_original_fx(&mut edit, &same, &mut history));
+        assert!(!history.can_undo());
+        edit.original_fx = OriginalFx { gain_db: 4.0, drc: true, ratio: 8.0, ..OriginalFx::default() };
+        let changed = edit.original_fx;
+        let before = edit.clone();
+        assert!(reset_original_fx(&mut edit, &before, &mut history));
+        assert_eq!(edit.original_fx, OriginalFx::default());
+        assert_eq!(history.undo_kind(), Some(EditKind::OriginalFx));
+        let (back, kind) = history.undo(&edit).unwrap();
+        assert_eq!((back.original_fx, kind), (changed, EditKind::OriginalFx));
+        assert!(!history.can_undo());
+    }
 
     fn stream(channels: u32, layout: &str) -> AudioStream {
         AudioStream {

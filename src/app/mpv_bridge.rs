@@ -133,11 +133,21 @@ impl Bridge {
     }
 }
 
+/// The state of the search for mpv (see [`MpvUi::search_state`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum MpvSearch {
+    Searching,
+    Missing,
+    /// The mpv, and whether it is the one the setting names.
+    Found(PathBuf, bool),
+}
+
 #[derive(Default)]
 pub(super) struct MpvUi {
     /// The running search (for this `mpv_path`) and its answer.
-    search: Option<(String, Receiver<Option<PathBuf>>)>,
-    found: Option<(String, Option<PathBuf>)>,
+    search: Option<(String, Receiver<Option<(PathBuf, bool)>>)>,
+    /// The answer: the mpv and whether it is the configured one.
+    found: Option<(String, Option<(PathBuf, bool)>)>,
     bridge: Option<Bridge>,
     /// The "not found" message was shown for this search result.
     missing_told: bool,
@@ -146,7 +156,16 @@ pub(super) struct MpvUi {
 impl MpvUi {
     /// The mpv that was found for the current setting, if the search is done and found one.
     pub fn found_path(&self, key: &str) -> Option<&PathBuf> {
-        self.found.as_ref().filter(|f| f.0 == key).and_then(|f| f.1.as_ref())
+        self.found.as_ref().filter(|f| f.0 == key).and_then(|f| f.1.as_ref()).map(|f| &f.0)
+    }
+
+    /// How the search for the current setting stands.
+    pub fn search_state(&self, key: &str) -> MpvSearch {
+        match self.found.as_ref().filter(|f| f.0 == key) {
+            None => MpvSearch::Searching,
+            Some((_, None)) => MpvSearch::Missing,
+            Some((_, Some((p, configured)))) => MpvSearch::Found(p.clone(), *configured),
+        }
     }
 }
 

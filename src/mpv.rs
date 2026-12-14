@@ -92,34 +92,40 @@ fn in_dir(dir: &Path, windows: bool) -> Option<PathBuf> {
 
 /// The first mpv of: the configured file or folder, the folders of `path_dirs`, then the `extra` folders and files
 /// (the registry's answer on Windows, the usual places elsewhere). `windows` selects the file names.
+#[cfg(test)]
 pub fn find_in(configured: &str, path_dirs: &[PathBuf], extra: &[PathBuf], windows: bool) -> Option<PathBuf> {
+    find_in_used(configured, path_dirs, extra, windows).map(|f| f.0)
+}
+
+/// Like [`find_in`]; the flag says that the configured file or folder led to the mpv (not the search after it).
+pub fn find_in_used(configured: &str, path_dirs: &[PathBuf], extra: &[PathBuf], windows: bool) -> Option<(PathBuf, bool)> {
     let c = configured.trim();
     if !c.is_empty() {
         let p = Path::new(c);
         if p.is_dir() {
             if let Some(f) = in_dir(p, windows) {
-                return Some(f);
+                return Some((f, true));
             }
         } else if windows && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("mpv.com")) {
             if let Some(f) = p.parent().and_then(|d| in_dir(d, true)) {
-                return Some(f);
+                return Some((f, true));
             }
         } else if is_program(p, windows) {
-            return Some(p.to_path_buf());
+            return Some((p.to_path_buf(), true));
         }
     }
     for dir in path_dirs.iter().filter(|d| !d.as_os_str().is_empty()) {
         if let Some(f) = in_dir(dir, windows) {
-            return Some(f);
+            return Some((f, false));
         }
     }
     for e in extra {
         if e.is_dir() {
             if let Some(f) = in_dir(e, windows) {
-                return Some(f);
+                return Some((f, false));
             }
         } else if is_program(e, windows) {
-            return Some(e.clone());
+            return Some((e.clone(), false));
         }
     }
     None
@@ -154,7 +160,8 @@ fn registry_paths() -> Vec<PathBuf> {
 }
 
 /// Looks for mpv the way the setting says (see [`find_in`]). Runs programs (`reg query`): not for the UI thread.
-pub fn find(configured: &str) -> Option<PathBuf> {
+/// The flag says whether the configured location was the one used.
+pub fn find(configured: &str) -> Option<(PathBuf, bool)> {
     let windows = cfg!(windows);
     let path_dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     let mut extra = registry_paths();
@@ -166,7 +173,7 @@ pub fn find(configured: &str) -> Option<PathBuf> {
             extra.push(Path::new(&home).join(".local/bin"));
         }
     }
-    find_in(configured, &path_dirs, &extra, windows)
+    find_in_used(configured, &path_dirs, &extra, windows)
 }
 
 // ------------------------------------------------------------------------------------------------ the protocol
@@ -1367,6 +1374,23 @@ mod tests {
         assert_eq!(find_in("", &[shim.clone()], &[], true), Some(shim.join("mpv.exe")));
         // A configured mpv.com stands for the mpv.exe next to it.
         assert_eq!(find_in(shim.join("mpv.com").to_str().unwrap(), &[], &[], true), Some(shim.join("mpv.exe")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn says_whether_the_configured_one_was_used() {
+        let d = temp("used");
+        let (a, b) = (d.join("a"), d.join("b"));
+        for x in [&a, &b] {
+            std::fs::create_dir_all(x).unwrap();
+        }
+        let w = cfg!(windows);
+        let name = mpv_name(w);
+        touch(&a.join(name));
+        touch(&b.join(name));
+        assert_eq!(find_in_used(a.to_str().unwrap(), &[b.clone()], &[], w), Some((a.join(name), true)));
+        assert_eq!(find_in_used(d.to_str().unwrap(), &[b.clone()], &[], w), Some((b.join(name), false)));
+        assert_eq!(find_in_used("", &[b.clone()], &[], w), Some((b.join(name), false)));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -1,3 +1,12 @@
+# hdsync 0.17.0 - 2026.12.14.:
+- Tools setup: the automatically found mpv location is shown as text that can be edited by hand (Enter or clicking elsewhere applies it, Esc cancels, the Automatic button goes back); when no mpv is found at the entered location, it says so and shows which one is used instead
+- Tools setup: Decoding is greyed out while mpv is the player, because it is only for the built-in window
+- Reset to defaults also resets the original's gain and compressor (DRC); this can be undone
+- the original's gain and compressor (DRC) no longer carry over to the next film: they go back to the defaults when all files are closed or another original or second track is opened; projects open with their saved values
+- Tools setup: the decoder of the built-in window is shown next to the Decoding setting ("now: Direct3D 12") as soon as there is a picture, instead of in a line of its own that mostly showed "-"
+- Windows: fixed the slightly squeezed picture of the built-in window with graphics card decoding (1080p and other sizes that are not a multiple of 16)
+- the built-in video window can be moved by dragging the picture, like mpv's
+
 # hdsync 0.16.2 - 2026.12.14.:
 - Match to second track is more accurate: loudness is measured the way it is heard (K-weighting, as in LUFS), a compressor that is too weak is chosen less often, and the gain is corrected at the end with the real compressor
 
