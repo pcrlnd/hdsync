@@ -1,3 +1,6 @@
+# hdsync 0.16.2 - 2026.12.14.:
+- Match to second track is more accurate: loudness is measured the way it is heard (K-weighting, as in LUFS), a compressor that is too weak is chosen less often, and the gain is corrected at the end with the real compressor
+
 # hdsync 0.16.1 - 2026.12.14.:
 - the original's gain and compressor (DRC) are now heard whenever the original plays (alone, mixed or on the left side), not only in the gaps filled from it; the export does not change
 

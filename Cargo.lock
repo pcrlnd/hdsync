@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "hdsync"
-version = "0.16.1"
+version = "0.16.2"
 dependencies = [
  "cpal",
  "crossbeam-channel",
