@@ -1,6 +1,6 @@
 //! Playback rendered in pieces: [`Chunker`] gives the frames `playback::render` would give for the same
 //! `Request`, a few at a time and as far as wanted, with everything that runs through the range (the
-//! time-stretch of the segments, the compressor of the fills) kept between the calls. Only the 5 ms ramps at the
+//! time-stretch of the segments, the compressor of the original) kept between the calls. Only the 5 ms ramps at the
 //! very start and end are applied once.
 
 use crate::config::StretchMode;
@@ -327,6 +327,40 @@ impl Chunker {
         if self.want(0) {
             mono[0] = if fill_heard { orig.clone() } else { orig.take() };
         }
+        // One gain curve for the original's gain and compressor, for both uses: the original heard directly and
+        // its fills. It runs from the pre-roll before the first sample that needs it (before the start of the range
+        // in exact mode).
+        let fx = req.edit.original_fx;
+        let direct_fx = self.want(0) && !fx.is_neutral() && mono[0].is_some();
+        let fills: Vec<f32> = if fill_heard && orig.is_some() { (0..len).map(|i| req.edit.fill_gain(req.start + (a + i) as f64 / rate)).collect() } else { Vec::new() };
+        let mut gains: Vec<f32> = Vec::new();
+        if let Some(mix) = req.tracks[0].as_ref().filter(|_| direct_fx || fills.iter().any(|f| *f > 0.0)) {
+            gains = vec![1.0; len];
+            for i in 0..len {
+                if !(direct_fx || fills.get(i).is_some_and(|f| *f > 0.0)) {
+                    continue;
+                }
+                let t = req.start + (a + i) as f64 / rate;
+                let restart = match &self.curve {
+                    None => true,
+                    Some((_, last)) => !self.exact && t - last > 5.0 + drc::preroll_seconds(&fx),
+                };
+                if restart {
+                    let at = if self.exact { req.start } else { t };
+                    self.curve = Some((GainCurve::new(mix.clone(), &fx, GainCurve::preroll_sample(mix.rate(), at, &fx)), t));
+                }
+                let (curve, last) = self.curve.as_mut().unwrap();
+                gains[i] = curve.gain_at(t);
+                *last = t;
+            }
+            if direct_fx {
+                if let Some(m) = mono[0].as_mut() {
+                    for (v, g) in m.iter_mut().zip(&gains) {
+                        *v *= g;
+                    }
+                }
+            }
+        }
         if let Some(src) = req.tracks[1].as_ref().filter(|_| self.want(1)) {
             let mut sum = vec![0f32; len];
             for voice in req.edit.voices_in(ta - PAD, tb + PAD) {
@@ -362,25 +396,10 @@ impl Chunker {
                     sum[i - a] += buf[i - s] * g as f32;
                 }
             }
-            if let (Some(orig), Some(mix)) = (orig.as_ref().filter(|_| fill_heard), req.tracks[0].as_ref()) {
-                let fx = req.edit.original_fx;
+            if let Some(orig) = orig.as_ref().filter(|_| fill_heard) {
                 for (i, (o, v)) in sum.iter_mut().zip(orig).enumerate() {
-                    let t = req.start + (a + i) as f64 / rate;
-                    let fill = req.edit.fill_gain(t);
-                    if fill > 0.0 {
-                        // The compressor runs over the original from the pre-roll before the first fill sample (before
-                        // the start of the range in exact mode).
-                        let restart = match &self.curve {
-                            None => true,
-                            Some((_, last)) => !self.exact && t - last > 5.0 + drc::preroll_seconds(&fx),
-                        };
-                        if restart {
-                            let at = if self.exact { req.start } else { t };
-                            self.curve = Some((GainCurve::new(mix.clone(), &fx, GainCurve::preroll_sample(mix.rate(), at, &fx)), t));
-                        }
-                        let (curve, last) = self.curve.as_mut().unwrap();
-                        *o += v * fill * curve.gain_at(t);
-                        *last = t;
+                    if fills[i] > 0.0 {
+                        *o += v * fills[i] * gains[i];
                     }
                 }
             }

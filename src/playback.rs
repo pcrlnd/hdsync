@@ -1,6 +1,7 @@
 //! Playback, as in compare2: P plays only the second track, O both tracks
 //! mixed, L the original on the left and the second track on the right (the
-//! second track delayed and stretched as shown), Shift+P only the original.
+//! second track delayed and stretched as shown), Shift+P only the original. The original is heard with the
+//! edit's gain and compressor (`Edit::original_fx`), as are the gaps filled from it.
 
 use crate::config::StretchMode;
 use crate::cut::{Edit, Voice};
@@ -63,6 +64,26 @@ pub fn render(req: &Request) -> Vec<[f32; 2]> {
     if want(0) {
         mono[0] = if fill_heard { orig.clone() } else { orig.take() };
     }
+    // The gain of the original's gain and compressor, one curve for both uses: the original heard directly and its
+    // fills. The compressor runs over the original's mixdown from the pre-roll before the start (it catches up on
+    // the first sample that needs it), so its state has settled by the time anything is heard.
+    let fx = req.edit.original_fx;
+    let direct_fx = want(0) && !fx.is_neutral() && mono[0].is_some();
+    let fills: Vec<f32> = if fill_heard && orig.is_some() { (0..n).map(|i| req.edit.fill_gain(req.start + i as f64 / req.out_rate as f64)).collect() } else { Vec::new() };
+    let mut gains: Vec<f32> = Vec::new();
+    if let Some(mix) = req.tracks[0].as_ref().filter(|_| direct_fx || fills.iter().any(|f| *f > 0.0)) {
+        let mut curve = GainCurve::new(mix.clone(), &fx, GainCurve::preroll_sample(mix.rate(), req.start, &fx));
+        gains = (0..n)
+            .map(|i| if direct_fx || fills.get(i).is_some_and(|f| *f > 0.0) { curve.gain_at(req.start + i as f64 / req.out_rate as f64) } else { 1.0 })
+            .collect();
+        if direct_fx {
+            if let Some(m) = mono[0].as_mut() {
+                for (v, g) in m.iter_mut().zip(&gains) {
+                    *v *= g;
+                }
+            }
+        }
+    }
     if let Some(src) = req.tracks[1].as_ref().filter(|_| want(1)) {
         // Every voice (segment or repeat copy) that is audible somewhere in this stretch, with its gain at each
         // sample; each is computed only over the part of the buffer where it can be heard.
@@ -92,17 +113,10 @@ pub fn render(req: &Request) -> Vec<[f32; 2]> {
                 sum[i] += buf[i - part.start] * g as f32;
             }
         }
-        if let (Some(orig), Some(mix)) = (orig.as_ref().filter(|_| fill_heard), req.tracks[0].as_ref()) {
-            // The compressor of the fills runs over the original's mixdown from the pre-roll before the start (it
-            // catches up on the first fill sample), so its state has settled by the time the fill is heard.
-            let fx = req.edit.original_fx;
-            let from = GainCurve::preroll_sample(mix.rate(), req.start, &fx);
-            let mut curve = GainCurve::new(mix.clone(), &fx, from);
+        if let Some(orig) = orig.as_ref().filter(|_| fill_heard) {
             for (i, (o, v)) in sum.iter_mut().zip(orig).enumerate() {
-                let t = req.start + i as f64 / req.out_rate as f64;
-                let fill = req.edit.fill_gain(t);
-                if fill > 0.0 {
-                    *o += v * fill * curve.gain_at(t);
+                if fills[i] > 0.0 {
+                    *o += v * fills[i] * gains[i];
                 }
             }
         }
@@ -956,6 +970,118 @@ mod tests {
             mode,
             split: true,
         }
+    }
+
+    fn with_fx(which: Which, split: bool, fx: crate::drc::OriginalFx) -> Request {
+        let mut req = request(StretchMode::Untouched, which);
+        req.split = split;
+        req.edit.original_fx = fx;
+        req
+    }
+
+    fn middle(out: &[[f32; 2]]) -> std::ops::Range<usize> {
+        // Without the 5 ms ramps at both ends.
+        300..out.len() - 300
+    }
+
+    #[test]
+    fn the_default_fx_leaves_the_original_exactly_as_it_is() {
+        assert!(crate::drc::OriginalFx::default().is_neutral());
+        let req = with_fx(Which::Original, false, Default::default());
+        let out = render(&req);
+        let n = out.len();
+        let raw = read_resampled(req.tracks[0].as_ref().unwrap().as_ref(), req.start, 1.0, n, req.out_rate);
+        for i in middle(&out) {
+            assert_eq!(out[i], [raw[i], raw[i]], "at {i}");
+        }
+    }
+
+    #[test]
+    fn the_original_is_heard_with_the_static_gain_alone_mixed_and_split() {
+        let fx = crate::drc::OriginalFx { gain_db: 3.0, ..Default::default() };
+        let g = fx.static_gain();
+        assert!(!fx.is_neutral());
+        let neutral = |which, split| render(&with_fx(which, split, Default::default()));
+        let gained = |which, split| render(&with_fx(which, split, fx));
+        let (a, b) = (neutral(Which::Original, false), gained(Which::Original, false));
+        for i in middle(&a) {
+            assert!((b[i][0] - a[i][0] * g).abs() < 1e-6 && b[i][0] == b[i][1], "original alone at {i}");
+        }
+        // Both mixed: the original's half has the gain, the second track's not.
+        let (second, mixed_n, mixed_g) = (neutral(Which::Second, false), neutral(Which::Both, false), gained(Which::Both, false));
+        for i in middle(&a) {
+            let want = 0.5 * (a[i][0] * g + second[i][0]);
+            assert!((mixed_g[i][0] - want).abs() < 1e-6, "mixed at {i}: {} vs {want}", mixed_g[i][0]);
+            assert!((mixed_n[i][0] - 0.5 * (a[i][0] + second[i][0])).abs() < 1e-6);
+        }
+        // Split: left is the original with the gain, right the second track unchanged.
+        let (sn, sg) = (neutral(Which::Both, true), gained(Which::Both, true));
+        for i in middle(&a) {
+            assert!((sg[i][0] - sn[i][0] * g).abs() < 1e-6, "split left at {i}");
+            assert_eq!(sg[i][1], sn[i][1], "split right at {i}");
+        }
+        // Only the second track: nothing of the original is heard.
+        assert_eq!(gained(Which::Second, false), neutral(Which::Second, false));
+    }
+
+    #[test]
+    fn the_original_is_heard_with_the_compressor_curve_whatever_the_start() {
+        let fx = crate::drc::OriginalFx { drc: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() };
+        let render_at = |start: f64| {
+            let mut req = with_fx(Which::Original, false, fx);
+            req.start = start;
+            req.seconds = 1.0;
+            req
+        };
+        let req = render_at(4.0);
+        let out = render(&req);
+        // Raw times the curve's gain, the curve running from its pre-roll before the start.
+        let src = req.tracks[0].clone().unwrap();
+        let raw = read_resampled(src.as_ref(), req.start, 1.0, out.len(), req.out_rate);
+        let mut curve = GainCurve::new(src.clone(), &fx, GainCurve::preroll_sample(src.rate(), req.start, &fx));
+        for i in middle(&out) {
+            let want = raw[i] * curve.gain_at(req.start + i as f64 / req.out_rate as f64);
+            assert!((out[i][0] - want).abs() < 1e-6, "at {i}");
+        }
+        // The compressor really works: the level is lower than the raw one.
+        assert!(out[24_000][0].abs() < raw[24_000].abs() || raw[24_000].abs() < 1e-3);
+        // Another start, half a second later: the same sound at the same time.
+        let later = render(&render_at(4.5));
+        for j in 0..20_000usize {
+            let i = 24_000 + j;
+            if (500..out.len() - 300).contains(&i) && j < later.len() {
+                let k = j; // later starts 0.5 s = 24000 samples after: sample j of it is sample 24000 + j of the first
+                assert!((out[i][0] - later[k][0]).abs() < 2e-3 || k < 300, "start-independent at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fill_keeps_its_gain_and_the_direct_original_has_the_same() {
+        // The second track is cut at 1.5 s and the right part starts 0.5 s later; the gap is filled from the original.
+        let fill = GapFill { mode: GapMode::Original, crossfade: 0.01, ..GapFill::default() };
+        let fx = crate::drc::OriginalFx { gain_db: 3.0, ..Default::default() };
+        let g = fx.static_gain();
+        let edit = |fx| Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: fx };
+        let make = |which, split, fx| {
+            let mut req = request(StretchMode::Untouched, which);
+            req.split = split;
+            req.edit = edit(fx);
+            req
+        };
+        let (n, g_split) = (render(&make(Which::Both, true, Default::default())), render(&make(Which::Both, true, fx)));
+        let (s_n, s_g) = (render(&make(Which::Second, false, Default::default())), render(&make(Which::Second, false, fx)));
+        // Second alone and the right side of the split are the same, and the fill (middle of the gap) has the gain.
+        for i in 25_000..47_000 {
+            assert_eq!(g_split[i][1], s_g[i][1], "right side at {i}");
+            assert!((s_g[i][0] - s_n[i][0] * g).abs() < 1e-5, "fill at {i}");
+        }
+        // The direct original in the left side has the gain, everywhere.
+        let o_g = render(&make(Which::Original, false, fx));
+        for i in 0..g_split.len() {
+            assert_eq!(g_split[i][0], o_g[i][0], "left side at {i}");
+        }
+        assert!(n.len() == g_split.len());
     }
 
     #[test]

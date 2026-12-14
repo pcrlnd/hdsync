@@ -120,7 +120,7 @@ pub struct Edit {
     pub offsets: Vec<f64>,
     /// How each cut is filled when its join is a gap (`cuts.len()` entries).
     pub gaps: Vec<GapFill>,
-    /// Gain and compressor of every original fill.
+    /// Gain and compressor of the original (heard when it plays; used for every original fill, also in the export).
     pub original_fx: OriginalFx,
 }
 

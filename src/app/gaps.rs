@@ -127,13 +127,13 @@ fn fx_row(ui: &mut egui::Ui, caption: &str, value: &mut f64, range: (f64, f64), 
     changed
 }
 
-/// The gain and compressor (DRC) of the original track, which apply to every gap filled from the original
-/// (the controls of the Original popup in the bottom bar). The compressor's settings are greyed out while it is off.
+/// The gain and compressor (DRC) of the original track, heard whenever the original plays and used for every gap
+/// filled from it (the controls of the Original popup in the bottom bar). The compressor's settings are greyed out while it is off.
 /// True when something changed.
 pub(super) fn original_fx_controls(ui: &mut egui::Ui, fx: &mut OriginalFx) -> bool {
     let mut changed = false;
     let base = ui.scope_id();
-    let all = "Applies to every gap filled from the original, in playback and in the export";
+    let all = "Heard whenever the original plays, and used for the gaps filled from it, in playback and in the export (the export only has the fills)";
     egui::Grid::new(base.with("original_fx_gain_grid")).num_columns(2).show(ui, |ui| {
         changed |= fx_row(
             ui,
@@ -143,16 +143,16 @@ pub(super) fn original_fx_controls(ui: &mut egui::Ui, fx: &mut OriginalFx) -> bo
             0.1,
             1,
             " dB",
-            &format!("Gain of the original's fills, after the compressor (it does not change how hard it compresses). {all}"),
+            &format!("Gain of the original, after the compressor (it does not change how hard it compresses). {all}"),
         );
     });
     changed |= ui
         .checkbox(&mut fx.drc, "Compress (DRC)")
         .on_hover_text(format!(
-            "Dynamic range compressor on the original's fills. It listens to the original's mono mixdown. {all}. \
+            "Dynamic range compressor on the original. It listens to the original's mono mixdown. {all}. \
              Playback starts the compressor up to the pre-roll (10 x (attack + release), 1 to 30 s) before the play \
-             position, so it sounds like the export, which runs it from the start of the file. The panes show the \
-             compressed fills once the compressor's gain curve has been computed (the gain alone until then)"
+             position, so it sounds the same wherever it starts (the export runs it from the start of the file). The panes show the \
+             compressed original once the compressor's gain curve has been computed (the gain alone until then)"
         ))
         .changed();
     ui.add_enabled_ui(fx.drc, |ui| {

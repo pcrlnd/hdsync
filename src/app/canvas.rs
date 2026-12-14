@@ -1672,16 +1672,16 @@ impl PitchApp {
         if !parts.is_empty() {
             state += &format!(" {}", parts.join(" \u{b7} "));
         }
-        let tip = "Gain and compressor (DRC) of the original track: they apply to every gap filled from the original, \
-                   in playback and in the export. The level meter and the waveform show the original track and its fills with \
-                   them; the spectrogram shows the original unchanged";
+        let tip = "Gain and compressor (DRC) of the original track: heard whenever the original plays, and used for the \
+                   gaps filled from it, in playback and in the export. The level meter and the waveform show it; the \
+                   spectrogram shows the original unchanged";
         let stay_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         let enabled = self.tracks[0].is_some();
         ui.add_enabled_ui(enabled, |ui| {
             let response = egui::containers::menu::MenuButton::new(rich(icons::SLIDERS, icons::GREEN, &state, ui))
                 .config(stay_open)
                 .ui(ui, |ui| {
-                    ui.label(RichText::new("Original track (all fills)").strong());
+                    ui.label(RichText::new("Original track").strong());
                     self.match_button(ui);
                     self.original_fx_ui(ui, true);
                 })

@@ -1,4 +1,5 @@
-//! Gain and dynamic range compressor (DRC) of the original track's fills.
+//! Gain and dynamic range compressor (DRC) of the original track: heard whenever the original plays (playback only)
+//! and used for the gaps filled from it (playback and export).
 //!
 //! The compressor is a feed-forward gain computer: it listens to the original's mono mixdown (the upfront
 //! decoded [`SampleSource`] of track 1, at its own rate) and only returns the linear gain to apply at each
@@ -18,7 +19,7 @@ pub const KNEE_DB: (f64, f64) = (0.0, 24.0);
 pub const ATTACK_MS: (f64, f64) = (0.1, 200.0);
 pub const RELEASE_MS: (f64, f64) = (10.0, 2000.0);
 
-/// Gain and compressor settings applied to every gap filled from the original.
+/// Gain and compressor settings of the original track: heard whenever it plays, and used for every gap filled from it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OriginalFx {
     /// Output gain in dB (-24..=24), applied after the compressor.
@@ -59,6 +60,11 @@ impl OriginalFx {
             attack_ms: clamp(self.attack_ms, ATTACK_MS),
             release_ms: clamp(self.release_ms, RELEASE_MS),
         }
+    }
+
+    /// No gain and no compressor: the original is heard exactly as it is.
+    pub fn is_neutral(&self) -> bool {
+        !self.drc && self.static_gain() == 1.0
     }
 
     /// The static gain (linear), without the compressor.

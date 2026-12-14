@@ -1,3 +1,6 @@
+# hdsync 0.16.1 - 2026.12.14.:
+- the original's gain and compressor (DRC) are now heard whenever the original plays (alone, mixed or on the left side), not only in the gaps filled from it; the export does not change
+
 # hdsync 0.16.0 - 2026.12.14.:
 - gaps filled with Repeat: the audio before the gap is now copied into it with a crossfade at both ends, like the fill from the original (before, the next segment was started earlier, with one crossfade at the start of the gap); the crossfade can be set per gap and for new gaps (0 to 2000 ms, default 10 ms; it was fixed at 5 ms). Projects made by older versions keep their 5 ms, but their Repeat gaps use the new method too
 - gaps filled with Repeat: the number of repeats can be set (default 1): the copied audio gets shorter and plays that many times, crossfaded each time (110 ms gap, 10 ms crossfade, 2 repeats: the last 70 ms twice); it is limited so that the crossfades do not overlap, and raising the crossfade lowers it when needed

@@ -41,9 +41,9 @@ Lines starting with `#`, empty lines and unknown keys are ignored. Spaces around
 - `fps_in`, `fps_out`: the input and output frame rates as typed in the toolbar (`25`, `24000/1001`).
 - `pos`: position of the position line, in seconds, on the second track (the input).
 - `offset`: offset of the first segment, in seconds. A position `t` of the second track is at `u = t + offset` on the common timeline; the delay shown in the toolbar is `-offset`. Rounded to 1 ns.
-- `original_gain_db`: gain in dB (-24 to 24, default `0.0`) of every gap filled from the original, applied after the compressor.
-- `original_drc`: `on` or `off` (default `off`): the dynamic range compressor of the fills from the original.
-- `original_drc_threshold_db` (-60 to 0, default `-24.0`), `original_drc_ratio` (1 to 20, default `3.0`, meaning ratio:1), `original_drc_knee_db` (0 to 24, default `6.0`), `original_drc_attack_ms` (0.1 to 200, default `10.0`), `original_drc_release_ms` (10 to 2000, default `200.0`): the compressor's settings. Like the gain they apply to every gap filled from the original, in playback and in the export. The compressor listens to the original's mono mixdown.
+- `original_gain_db`: gain in dB (-24 to 24, default `0.0`) of the original track, applied after the compressor: heard whenever the original plays, and used for every gap filled from it.
+- `original_drc`: `on` or `off` (default `off`): the dynamic range compressor of the original.
+- `original_drc_threshold_db` (-60 to 0, default `-24.0`), `original_drc_ratio` (1 to 20, default `3.0`, meaning ratio:1), `original_drc_knee_db` (0 to 24, default `6.0`), `original_drc_attack_ms` (0.1 to 200, default `10.0`), `original_drc_release_ms` (10 to 2000, default `200.0`): the compressor's settings. Like the gain they are heard whenever the original plays, and used for every gap filled from it, in playback and in the export. The compressor listens to the original's mono mixdown.
 
 The seven `original_*` keys are optional: a file without them (written by an older version) opens with the defaults. Values outside the ranges are clamped.
 
