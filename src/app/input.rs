@@ -84,7 +84,7 @@ impl PitchApp {
             } else if is(Key::End) {
                 self.pos = len.unwrap_or(self.pos);
             } else if is(Key::Num0) {
-                if shift { self.select_segment(self.shift_target()); self.record_new(EditKind::Reset(self.active)); self.offset = 0.0 } else { self.pos = len.unwrap_or(self.pos) }
+                if shift { self.select_segment(self.shift_target()); self.record_new(EditKind::Reset(self.active)); self.offset = 0.0 } else { self.pos = 0.0 }
             } else if let Some(d) = digit {
                 if let Some(len) = len {
                     self.pos = len * 0.1 * (d + 1) as f64;

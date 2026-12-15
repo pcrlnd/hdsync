@@ -1,3 +1,9 @@
+# hdsync 0.19.0 - 2026.12.15.:
+- the comparison shows a thin dashed line in each track's colour where its audio starts and ends on the timeline (the second track's with its delay and stretch; a hidden track has none); the dashes are 20% line and 80% gap, and the second track's are shifted by half, so both show when they fall on the same place
+- the 0 key goes to the start (like Home), so 0 ... 9 go to 0%, 10% ... 90%; it went to the end before
+- File > Open video for preview... (and dropping or opening a video-only file) switches the video preview on if it is off; opening a project does not
+- Tools setup: when the built-in player is selected, a yellow note says it is experimental (smooth on Windows with H.264, laggy on macOS, untested on Linux) and recommends mpv
+
 # hdsync 0.18.0 - 2026.12.15.:
 - pitch setting for the second track in Resample and Untouched mode: the Pitch button after the speed factor shows the sox pitch value in cents and how many percent higher or lower it sounds (in Resample mode compared to both the resampled sound and the second track at its own frame rate); the value can be set in cents or percent, is heard while playing, shifts the second track's spectrogram, is exported with sox `pitch`, is saved in the project and can be undone; it is greyed out and not used in Time-stretch mode
 - Pitch popup in Resample mode: when the pitch is within 0.1% of the second track's original speed, a yellow note suggests switching to Time-stretch

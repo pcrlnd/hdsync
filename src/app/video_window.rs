@@ -250,7 +250,7 @@ impl PitchApp {
         };
         self.vid.external_job = None;
         match result {
-            Ok(Some(info)) => self.video_set_external(path, info),
+            Ok(Some(info)) => self.video_open_external(path, info),
             Ok(None) => self.error(format!("{}: no video stream in this file", path.display())),
             Err(e) => self.error(format!("{}: {e}", path.display())),
         }
@@ -263,6 +263,14 @@ impl PitchApp {
         }
         self.info(external_text(&path));
         self.vid.external = Some(External { path, info: Arc::new(info) });
+    }
+
+    /// The user opened `path` as the video: sets it and switches the preview on (a project's `video=` only sets it).
+    pub(super) fn video_open_external(&mut self, path: PathBuf, info: VideoInfo) {
+        self.video_set_external(path, info);
+        if !self.cfg.video_preview {
+            self.set_video_preview(true);
+        }
     }
 
     /// Forgets the external video; false when there was none.

@@ -641,6 +641,7 @@ impl PitchApp {
         }
 
         // Cuts, gaps, overlaps and the active segment; a click on a gap's label opens its settings.
+        self.paint_track_bounds(&painter, area, &time_x, light);
         let gap_labels = self.paint_cuts(&painter, area, bar_rect, timeline, &time_x, light, &small);
         for (j, rect) in gap_labels {
             let r = ui
@@ -1457,6 +1458,38 @@ impl PitchApp {
         gap_labels
     }
 
+    /// Dashed lines where each shown track's audio starts and ends on the timeline. The second track's start and end
+    /// that come from a deleted head or tail already have a line (see `paint_cuts`), so they are skipped here.
+    fn paint_track_bounds(&self, painter: &egui::Painter, area: Rect, time_x: &dyn Fn(f64) -> f32, light: bool) {
+        let [c1, _, c2] = self.sample_colors(self.cfg.color_scheme, light);
+        let mut lines: Vec<(f64, Color32, f32)> = Vec::new();
+        if self.is_shown(0) {
+            if let Some(len) = self.tracks[0].as_ref().and_then(|t| t.duration()) {
+                lines.push((0.0, c1, 0.0));
+                lines.push((len, c1, 0.0));
+            }
+        }
+        if self.is_shown(1) {
+            if let Some(len) = self.tracks[1].as_ref().and_then(|t| t.duration()) {
+                let (start, end) = track_bounds(&self.edit, self.cfg.stretch_mode, self.ratio, len);
+                if self.edit.head.is_none() {
+                    lines.push((start, c2, 10.0));
+                }
+                if self.edit.tail.is_none() {
+                    lines.push((end, c2, 10.0));
+                }
+            }
+        }
+        // 4 px dash, 16 px gap (20% line, 80% gap); the second track is shifted half a period, from the same top y.
+        for (t, color, offset) in lines {
+            let x = time_x(t);
+            if x >= area.left() && x <= area.right() {
+                let points = [Pos2::new(x, area.top()), Pos2::new(x, area.bottom())];
+                painter.extend(egui::Shape::dashed_line_with_offset(&points, Stroke::new(1.0, color.gamma_multiply(0.85)), &[4.0], &[16.0], offset));
+            }
+        }
+    }
+
     fn paint_track_labels(&self, ui: &egui::Ui, ctx: &egui::Context, painter: &egui::Painter, area: Rect, light: bool, small: &FontId, label_text: Color32) -> Vec<(usize, Rect)> {
         let mut eyes = Vec::new();
         let mut y = area.top() + 8.0;
@@ -1948,10 +1981,36 @@ fn plan_note_marks(notes: &[(i32, f32)], need: f32) -> Vec<(bool, bool)> {
     out
 }
 
+/// Timeline times where the second track's audio starts and ends as heard: the first segment's start and the last
+/// segment's end, each moved by its delay; without a head or tail they are the start and the end of the track (`len`
+/// seconds of source, mapped by the stretch mode and ratio).
+fn track_bounds(edit: &crate::cut::Edit, mode: crate::config::StretchMode, ratio: f64, len: f64) -> (f64, f64) {
+    let last = edit.len() - 1;
+    let start = edit.head.unwrap_or(0.0) - edit.offsets[0];
+    let end = edit.tail.unwrap_or_else(|| render::timeline_time(mode, ratio, len, 0.0)) - edit.offsets[last];
+    (start, end)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{bar_rows, drag_divider, gutter_slots, move_pane, pane_rows, plan_note_marks, METER, SPEC, WAVE};
-    use crate::config::Config;
+    use super::{bar_rows, drag_divider, gutter_slots, move_pane, pane_rows, plan_note_marks, track_bounds, METER, SPEC, WAVE};
+    use crate::config::{Config, StretchMode};
+
+    #[test]
+    fn track_bounds_follow_delay_stretch_and_head() {
+        let mut e = crate::cut::Edit::new(0.0);
+        assert_eq!(track_bounds(&e, StretchMode::Untouched, 1.0, 10.0), (0.0, 10.0));
+        // A positive offset reads the second track later, so it is heard earlier.
+        e.offsets[0] = 0.5;
+        assert_eq!(track_bounds(&e, StretchMode::Untouched, 1.0, 10.0), (-0.5, 9.5));
+        // Resample: the length shrinks by the ratio.
+        e.offsets[0] = -1.0;
+        assert_eq!(track_bounds(&e, StretchMode::Resample, 2.0, 10.0), (1.0, 6.0));
+        // A deleted head and tail.
+        e.head = Some(2.0);
+        e.tail = Some(4.0);
+        assert_eq!(track_bounds(&e, StretchMode::Resample, 2.0, 10.0), (3.0, 5.0));
+    }
 
     #[test]
     fn pane_rows_split_and_hide() {

@@ -151,6 +151,16 @@ fn video_grid(ui: &mut egui::Ui, g: &VideoGridIn, edit: &mut Option<String>) -> 
         });
         ui.label("");
         ui.end_row();
+        if g.player == VideoPlayer::Builtin {
+            ui.label("");
+            ui.scope(|ui| {
+                ui.set_width(MPV_COL_W);
+                let text = icons::prefixed(icons::TRIANGLE_ALERT, "Experimental: a simple preview window, not a real player. Smooth on Windows with H.264, laggy on macOS, untested on Linux. Use mpv for a reliable preview.");
+                ui.add(egui::Label::new(RichText::new(text).small().color(icons::YELLOW)).wrap());
+            });
+            ui.label("");
+            ui.end_row();
+        }
         ui.label("mpv location");
         (out.choose, out.auto, out.buttons_rect) = mpv_location_row(ui, g.id, edit, g.configured, g.shown, g.hint);
         ui.end_row();

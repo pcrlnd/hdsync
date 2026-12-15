@@ -463,7 +463,7 @@ impl PitchApp {
                 }
                 Ok(Opened::Video(path, info)) => match file_use(false, true, self.tracks[0].is_some()) {
                     FileUse::Refused(e) => self.error(format!("{}: {e}", path.display())),
-                    _ => self.video_set_external(path, info),
+                    _ => self.video_open_external(path, info),
                 },
                 Ok(Opened::Track(p)) => self.picker = Some(StreamPicker { slot, path: p.path, id: p.id, streams: p.streams, choice: 0 }),
                 Err(e) => self.error(e),
