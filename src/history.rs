@@ -19,6 +19,8 @@ pub enum Kind {
     Gap(usize),
     /// Changed the gain or compressor of the original's fills.
     OriginalFx,
+    /// Changed the pitch of the second track.
+    Pitch,
     Cut,
     Delete,
     /// Deleted segment `n` (0-based), leaving a gap.
@@ -37,6 +39,7 @@ impl Kind {
             Kind::Reset(k) => format!("reset delay of segment {}", k + 1),
             Kind::Gap(j) => format!("change gap {}", j + 1),
             Kind::OriginalFx => "change original gain/compressor".to_owned(),
+            Kind::Pitch => "change pitch".to_owned(),
             Kind::Cut => "cut".to_owned(),
             Kind::Delete => "remove cut".to_owned(),
             Kind::DeleteSegment(k) => format!("delete segment {}", k + 1),

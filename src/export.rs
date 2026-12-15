@@ -1,6 +1,6 @@
 //! Export: decodes the second track at full quality with ffmpeg, stretches it
 //! with sox (`speed` for Resample, `tempo` for Time-stretch, nothing for
-//! Untouched), applies the segments (to every channel) and encodes the result with ffmpeg (WAV, FLAC, AC-3,
+//! Untouched, and `pitch` for the pitch setting in Resample and Untouched), applies the segments (to every channel) and encodes the result with ffmpeg (WAV, FLAC, AC-3,
 //! E-AC-3, AAC or Opus, see `Settings`). With normalization the pipeline runs twice: the first pass only
 //! measures (nothing is written), the second applies one constant gain to the samples while encoding.
 
@@ -617,6 +617,8 @@ pub struct ListMeta {
     pub fps_in: String,
     pub fps_out: String,
     pub pos: f64,
+    /// The external video of the preview.
+    pub video: Option<PathBuf>,
 }
 
 /// Text of the project file (see `docs/project_file.md`).
@@ -625,6 +627,7 @@ pub fn project_text(job: &Job, meta: &ListMeta) -> String {
         original: job.original.as_ref().map(|(p, st)| (p.clone(), st.audio_index)),
         original_downmix: job.original.as_ref().and_then(|_| job.fill_downmix),
         second: (job.input.clone(), job.stream.audio_index),
+        video: job.original.as_ref().and(meta.video.clone()),
         stretch_mode: job.mode,
         fps_in: meta.fps_in.clone(),
         fps_out: meta.fps_out.clone(),
@@ -691,6 +694,22 @@ fn spawn(name: &'static str, cmd: &mut std::process::Command) -> Result<Proc, St
     cmd.spawn().map(|c| Proc::new(name, c)).map_err(|e| format!("cannot run {name}: {e}"))
 }
 
+/// The sox effects (name and arguments) that stretch and pitch the second track: Resample `speed <factor>`, Time-stretch
+/// `tempo <factor>`, then `pitch <cents>` in Resample and Untouched mode when the pitch is not 0. Empty when sox is not needed.
+pub(crate) fn sox_effects(mode: StretchMode, factor: f64, cents: f64) -> Vec<String> {
+    let mut args = Vec::new();
+    match mode {
+        StretchMode::Resample => args.extend(["speed".to_owned(), format!("{factor:.15}")]),
+        StretchMode::TimeStretch => args.extend(["tempo".to_owned(), format!("{factor:.15}")]),
+        StretchMode::Untouched => {}
+    }
+    let cents = crate::pitch::applied_cents(mode, cents);
+    if cents != 0.0 {
+        args.extend(["pitch".to_owned(), format!("{cents:.4}")]);
+    }
+    args
+}
+
 /// The length of the output in frames, for the progress: the output ends where the last segment ends, at the
 /// tail or the end of the track (`source_len`, seconds of the stretched second track), at the segment's offset.
 fn expected_frames(edit: &Edit, source_len: f64, rate: u32) -> u64 {
@@ -708,19 +727,16 @@ pub fn start(tools: &Tools, job: Job, ctx: eframe::egui::Context) -> Result<Runn
     if let Some(why) = job.settings.format.unavailable(channels, &job.stream.layout, rate) {
         return Err(format!("cannot export as {}: {why}", job.settings.format.label()));
     }
-    let stretch = match job.mode {
-        StretchMode::Resample => Some("speed"),
-        StretchMode::TimeStretch => Some("tempo"),
-        StretchMode::Untouched => None,
-    };
-    let sox = match (stretch, &tools.sox) {
-        (Some(_), None) => return Err("sox was not found: download it with Tools setup, or put it next to hdsync or add it to PATH".into()),
+    let stretch = sox_effects(job.mode, job.factor, job.edit.pitch_cents);
+    let sox = match (stretch.is_empty(), &tools.sox) {
+        (false, None) => return Err("sox was not found: download it with Tools setup, or put it next to hdsync or add it to PATH".into()),
         (_, sox) => sox.clone(),
     };
-    if stretch.is_some() && !(job.factor.is_finite() && job.factor > 0.0) {
+    if job.mode != StretchMode::Untouched && !(job.factor.is_finite() && job.factor > 0.0) {
         return Err("the frame rates are not valid".into());
     }
-    let speed = if stretch.is_some() { job.factor } else { 1.0 };
+    // The pitch keeps the length: only the stretch changes it.
+    let speed = if job.mode != StretchMode::Untouched { job.factor } else { 1.0 };
     let estimate = job
         .duration
         .map(|d| expected_frames(&job.edit, d / speed, rate))
@@ -736,7 +752,7 @@ pub fn start(tools: &Tools, job: Job, ctx: eframe::egui::Context) -> Result<Runn
     let state = (pass.clone(), pass_started.clone());
     std::thread::spawn(move || {
         let mut encoding = false;
-        let result = run(&tools, sox.as_deref(), stretch, &job, channels, &prog, &state, &mut encoding);
+        let result = run(&tools, sox.as_deref(), &stretch, &job, channels, &prog, &state, &mut encoding);
         // The output is only touched by the encoding pass (a failed measurement leaves an existing file alone).
         if result.is_err() && encoding {
             let _ = std::fs::remove_file(&job.output);
@@ -783,7 +799,7 @@ struct PassResult {
 fn run(
     tools: &Tools,
     sox: Option<&Path>,
-    stretch: Option<&str>,
+    stretch: &[String],
     job: &Job,
     channels: usize,
     progress: &Progress,
@@ -833,7 +849,7 @@ fn run(
 fn run_pass(
     tools: &Tools,
     sox: Option<&Path>,
-    stretch: Option<&str>,
+    stretch: &[String],
     job: &Job,
     channels: usize,
     progress: &Progress,
@@ -846,7 +862,7 @@ fn run_pass(
     dec.args(["-nostdin", "-hide_banner", "-v", "error", "-drc_scale", "0"]);
     dec.arg("-i").arg(&job.input);
     dec.args(["-map", &format!("0:a:{}", job.stream.audio_index), "-vn", "-sn", "-dn"]);
-    if stretch.is_some() {
+    if !stretch.is_empty() {
         dec.args(["-f", "sox", "-"]);
     } else {
         dec.args(["-c:a", "pcm_f32le", "-f", "f32le", "-"]);
@@ -857,13 +873,13 @@ fn run_pass(
     let dec_out = decoder.child.stdout.take().unwrap();
     procs.push(decoder);
 
-    // sox: the same as `sox -p ... speed|tempo factor`, but writing 32-bit float.
-    let source: Box<dyn Read + Send> = match (stretch, sox) {
-        (Some(effect), Some(sox)) => {
+    // sox: the same as `sox -p ... speed|tempo factor` (and `pitch cents`), but writing 32-bit float.
+    let source: Box<dyn Read + Send> = match (stretch.is_empty(), sox) {
+        (false, Some(sox)) => {
             let mut cmd = ffmpeg::command(sox);
             cmd.args(["-V1", "-t", "sox", "-"])
                 .args(["-t", "raw", "-e", "floating-point", "-b", "32", "-L", "-r", &rate.to_string(), "-c", &channels.to_string(), "-"])
-                .args([effect, &format!("{:.15}", job.factor)])
+                .args(stretch)
                 .stdin(Stdio::from(dec_out))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -1092,6 +1108,22 @@ mod tests {
         Some((tools, input, stream))
     }
 
+    #[test]
+    fn sox_effects_per_mode_and_pitch() {
+        let f = 25.0 / 24.0;
+        let factor = format!("{f:.15}");
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Without pitch: exactly the effects of before.
+        assert_eq!(sox_effects(StretchMode::Resample, f, 0.0), v(&["speed", &factor]));
+        assert_eq!(sox_effects(StretchMode::TimeStretch, f, 0.0), v(&["tempo", &factor]));
+        assert!(sox_effects(StretchMode::Untouched, f, 0.0).is_empty());
+        // With pitch.
+        assert_eq!(sox_effects(StretchMode::Resample, f, -71.6667), v(&["speed", &factor, "pitch", "-71.6667"]));
+        assert_eq!(sox_effects(StretchMode::Untouched, f, 38.0), v(&["pitch", "38.0000"]));
+        // Time-stretch keeps the pitch: the setting is not applied.
+        assert_eq!(sox_effects(StretchMode::TimeStretch, f, 38.0), v(&["tempo", &factor]));
+    }
+
     fn export(tools: &Tools, job: Job) -> f64 {
         let output = job.output.clone();
         let running = start(tools, job, eframe::egui::Context::default()).unwrap();
@@ -1118,14 +1150,14 @@ mod tests {
             println!("skipped: ffmpeg not found");
             return;
         };
-        let edit = Edit { cuts: vec![4.0], resume: vec![4.0], head: None, tail: None, offsets: vec![-0.1, 0.25], gaps: vec![GapFill::default()], original_fx: Default::default() };
+        let edit = Edit { cuts: vec![4.0], resume: vec![4.0], head: None, tail: None, offsets: vec![-0.1, 0.25], gaps: vec![GapFill::default()], original_fx: Default::default(), pitch_cents: 0.0 };
         let job = Job { input: input.clone(), stream: stream.clone(), mode: StretchMode::Untouched, factor: 1.0, edit, output: dir.join("untouched.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default() };
         let seconds = export(&tools, job);
         assert_eq!((seconds * 48000.0).round() as i64, 480_000 - 12_000);
 
         if tools.sox.is_some() {
             let factor = (24000.0 / 1001.0) / 25.0;
-            let edit = Edit { cuts: vec![5.0], resume: vec![5.0], head: None, tail: None, offsets: vec![0.5, 0.2], gaps: vec![GapFill::default()], original_fx: Default::default() };
+            let edit = Edit { cuts: vec![5.0], resume: vec![5.0], head: None, tail: None, offsets: vec![0.5, 0.2], gaps: vec![GapFill::default()], original_fx: Default::default(), pitch_cents: 0.0 };
             let job = Job { input, stream, mode: StretchMode::Resample, factor, edit, output: dir.join("resample.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default() };
             let seconds = export(&tools, job);
             assert!((seconds - (10.0 / factor - 0.2)).abs() < 0.002, "{seconds}");
@@ -1233,7 +1265,7 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
             stream: stream.clone(),
             mode: StretchMode::Untouched,
             factor: 1.0,
-            edit: Edit { cuts: vec![], resume: vec![], head: None, tail: None, offsets: vec![0.0], gaps: vec![], original_fx: Default::default() },
+            edit: Edit { cuts: vec![], resume: vec![], head: None, tail: None, offsets: vec![0.0], gaps: vec![], original_fx: Default::default(), pitch_cents: 0.0 },
             output: dir.join(name),
             duration: Some(10.0),
             original: None,
@@ -1345,12 +1377,12 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
     }
 
     fn meta() -> ListMeta {
-        ListMeta { fps_in: "25".into(), fps_out: "24000/1001".into(), pos: 12.5 }
+        ListMeta { fps_in: "25".into(), fps_out: "24000/1001".into(), pos: 12.5, video: None }
     }
 
     #[test]
     fn project_text_parses_back() {
-        let edit = Edit { cuts: vec![2.0], resume: vec![2.0], head: None, tail: None, offsets: vec![0.25, -0.1], gaps: vec![GapFill { mode: GapMode::Repeat, fade: 0.01, crossfade: 0.3, repeat_crossfade: 0.02, repeats: 1 }], original_fx: Default::default() };
+        let edit = Edit { cuts: vec![2.0], resume: vec![2.0], head: None, tail: None, offsets: vec![0.25, -0.1], gaps: vec![GapFill { mode: GapMode::Repeat, fade: 0.01, crossfade: 0.3, repeat_crossfade: 0.02, repeats: 1 }], original_fx: Default::default(), pitch_cents: 0.0 };
         let stream = AudioStream { audio_index: 1, codec: "flac".into(), channels: 2, sample_rate: 48000, layout: String::new(), profile: String::new(), language: String::new(), title: String::new(), duration: None };
         let orig = AudioStream { audio_index: 2, ..stream.clone() };
         let job = Job { input: std::env::temp_dir().join("b.mkv"), stream, mode: StretchMode::Resample, factor: 25.0 / 24.0, edit: edit.clone(), output: "o.wav".into(), duration: None, original: Some((std::env::temp_dir().join("a.mkv"), orig)), fill_downmix: None, original_mix: None, settings: Settings::default() };
@@ -1370,7 +1402,7 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
 
     #[test]
     fn project_text_has_only_the_project_data() {
-        let edit = Edit { cuts: vec![2.0], resume: vec![2.0], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.02, ..GapFill::default() }], original_fx: Default::default() };
+        let edit = Edit { cuts: vec![2.0], resume: vec![2.0], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.02, ..GapFill::default() }], original_fx: Default::default(), pitch_cents: 0.0 };
         let stream = AudioStream { audio_index: 0, codec: "flac".into(), channels: 2, sample_rate: 48000, layout: String::new(), profile: String::new(), language: String::new(), title: String::new(), duration: None };
         let job = Job { input: "a.mkv".into(), stream, mode: StretchMode::Untouched, factor: 1.0, edit, output: "o.wav".into(), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default() };
         let text = project_text(&job, &meta());
@@ -1406,7 +1438,7 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
             stream: stream.clone(),
             mode: StretchMode::Untouched,
             factor: 1.0,
-            edit: Edit { cuts: vec![4.0], resume: vec![4.0], head: None, tail: None, offsets: vec![0.0, -1.0], gaps: vec![fill], original_fx: Default::default() },
+            edit: Edit { cuts: vec![4.0], resume: vec![4.0], head: None, tail: None, offsets: vec![0.0, -1.0], gaps: vec![fill], original_fx: Default::default(), pitch_cents: 0.0 },
             output: dir.join(name),
             duration: Some(10.0),
             original,

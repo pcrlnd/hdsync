@@ -18,6 +18,7 @@ mod icons;
 mod macos_open;
 mod markup;
 mod match_fx;
+mod pitch;
 mod playback;
 mod project;
 mod render;

@@ -7,6 +7,7 @@ use crate::ffmpeg::{self, AudioStream, Tools};
 use crate::history::{History, Kind as EditKind};
 use crate::icons;
 use crate::render::{self, Renderer, View};
+use crate::pitch;
 use crate::search;
 use crate::source::{self, FileId, PcmSource, Progress, SampleSource};
 use crate::spectrum::ColumnCache;
@@ -45,6 +46,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MEDIA_EXTENSIONS: &[&str] = &[
     "ac3", "eac3", "ec3", "dts", "dtshd", "thd", "mlp", "truehd", "wav", "w64", "flac", "mka", "mkv", "mp4", "m4a",
     "mov", "ts", "m2ts", "mts", "vob", "mpg", "mpeg", "avi", "aac", "mp3", "mp2", "opus", "ogg", "wv", "aiff", "aif",
+    "webm", "m4v", "wmv", "h264", "264", "hevc", "h265",
+];
+
+/// The files of the File > Open video for preview dialog.
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mkv", "mp4", "m4v", "mov", "webm", "avi", "ts", "m2ts", "mts", "vob", "mpg", "mpeg", "wmv", "flv", "264", "h264",
+    "avc", "265", "h265", "hevc", "ivf", "obu", "y4m",
 ];
 
 struct Track {
@@ -120,11 +128,67 @@ struct StreamPicker {
     choice: usize,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum SearchStep {
     View,
     Millisecond,
     Sample,
+}
+
+/// An action that waits for a click in the comparison (action mode "where you click", see `ActionAt`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Pick {
+    /// C: cut the second track.
+    Cut,
+    /// S, Shift+S, Ctrl+S: search the delay.
+    Search(SearchStep),
+    /// T: match the pitch.
+    MatchPitch,
+}
+
+impl Pick {
+    /// The icon of the action, shown in the label that follows the mouse.
+    fn icon(self) -> &'static str {
+        match self {
+            Pick::Cut => icons::SCISSORS,
+            Pick::Search(_) => icons::SEARCH,
+            Pick::MatchPitch => icons::MUSIC,
+        }
+    }
+
+    /// The hint shown while the action waits for a click.
+    fn hint(self) -> &'static str {
+        match self {
+            Pick::Cut => "Click where to cut (Esc cancels)",
+            Pick::Search(_) => "Click where to search (wheel: range, Esc cancels)",
+            Pick::MatchPitch => "Click where to match the pitch (wheel: range, Esc cancels)",
+        }
+    }
+
+    /// Whether the action compares a range of columns (its size follows the wheel while the action waits).
+    fn uses_window(self) -> bool {
+        self != Pick::Cut
+    }
+}
+
+/// What pressing the key of an action does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyAction {
+    /// Wait for a click.
+    Arm(Pick),
+    /// The same key again: stop waiting.
+    Cancel,
+    /// Act at once at the position line.
+    Now(Pick),
+}
+
+/// What the key of `key` does in action mode `at` while `armed` waits for a click.
+fn key_action(at: crate::config::ActionAt, armed: Option<Pick>, key: Pick) -> KeyAction {
+    match at {
+        crate::config::ActionAt::Mouse | crate::config::ActionAt::Position => KeyAction::Now(key),
+        crate::config::ActionAt::Click if armed == Some(key) => KeyAction::Cancel,
+        crate::config::ActionAt::Click => KeyAction::Arm(key),
+    }
 }
 
 #[derive(PartialEq)]
@@ -169,7 +233,7 @@ pub struct PitchApp {
     tools: Option<Tools>,
     tracks: [Option<Track>; 2],
     pos: f64,
-    toolbar_widths: [f32; 3],
+    toolbar_widths: [f32; 4],
     controls_widths: [f32; 3],
     /// The pane whose label is being dragged to reorder the panes.
     pane_drag: Option<canvas::PaneDrag>,
@@ -187,6 +251,8 @@ pub struct PitchApp {
     last_complete: bool,
     last_submit: Instant,
     searching: Option<Receiver<Result<search::SearchResult, String>>>,
+    /// "Match pitch" running (see `start_pitch_match`).
+    pitch_matching: Option<Receiver<Result<pitch::Found, String>>>,
     /// "Match to second track" running (see `start_match`).
     matching: Option<MatchJob>,
     message: Option<(String, bool, Instant)>,
@@ -202,6 +268,10 @@ pub struct PitchApp {
     show_custom_colors: bool,
     /// Hue, saturation and value (0..1) of the three custom colours, kept so hue survives value 0 or saturation 0.
     custom_hsv: [[f32; 3]; 3],
+    /// Last measured size of the cache folder, when it was started, and the pending background measurement.
+    cache_size: Option<u64>,
+    cache_size_at: Option<Instant>,
+    cache_size_rx: Option<Receiver<u64>>,
     show_changelog: bool,
     changelog: ChangelogState,
     /// The Tools setup window and its state (kept while hidden so a download goes on).
@@ -229,12 +299,14 @@ pub struct PitchApp {
     active_pos: f64,
     /// Timeline time under the mouse pointer while it is over the comparison area.
     hover_t: Option<f64>,
-    /// Centre (timeline seconds) and start of the brief search-range flash shown when a search uses a centre other than the position line.
-    search_flash: Option<(f64, std::time::Instant)>,
+    /// Centre (timeline seconds), length (seconds) and start of the fading highlight that shows the range a search or pitch match uses.
+    search_flash: Option<(f64, f64, std::time::Instant, Pick)>,
+    /// Wheel notches not yet applied to the search window while an action waits for a click.
+    window_accum: f32,
     /// The segment the running search was started for.
     search_segment: usize,
-    /// Cut mode: the next click in the comparison cuts the second track there.
-    cut_mode: bool,
+    /// The action that waits for a click in the comparison (the next click does it there).
+    pick: Option<Pick>,
     /// The gap settings popup: the cut it is for and where it opens.
     gap_popup: Option<(usize, egui::Pos2)>,
     /// The last cut made (its position in `u`), where Backspace jumps to.
@@ -296,14 +368,17 @@ fn opening_resets_fx(old: Option<(&std::path::Path, usize)>, new_path: &std::pat
     old != Some((new_path, new_audio_index))
 }
 
-/// Puts the original's gain and compressor back to the defaults as one undo step (`before` is the edit to
-/// come back to); nothing is recorded when they already are the defaults. Returns whether it changed.
-fn reset_original_fx(edit: &mut Edit, before: &Edit, history: &mut History<Edit>) -> bool {
-    if edit.original_fx == OriginalFx::default() {
+/// Puts the original's gain and compressor and the second track's pitch back to the defaults as one undo step
+/// (`before` is the edit to come back to); nothing is recorded when they already are the defaults. Returns whether
+/// it changed.
+fn reset_fx_and_pitch(edit: &mut Edit, before: &Edit, history: &mut History<Edit>) -> bool {
+    let fx_set = edit.original_fx != OriginalFx::default();
+    if !fx_set && edit.pitch_cents == 0.0 {
         return false;
     }
-    history.record_new(EditKind::OriginalFx, before);
+    history.record_new(if fx_set { EditKind::OriginalFx } else { EditKind::Pitch }, before);
     edit.original_fx = OriginalFx::default();
+    edit.pitch_cents = 0.0;
     true
 }
 
@@ -354,7 +429,7 @@ impl PitchApp {
             tools,
             tracks: [None, None],
             pos: 0.0,
-            toolbar_widths: [0.0; 3],
+            toolbar_widths: [0.0; 4],
             controls_widths: [0.0; 3],
             pane_drag: None,
             offset: 0.0,
@@ -369,6 +444,7 @@ impl PitchApp {
             last_complete: true,
             last_submit: Instant::now(),
             searching: None,
+            pitch_matching: None,
             matching: None,
             message: None,
             picker: None,
@@ -385,8 +461,9 @@ impl PitchApp {
             active_pos: 0.0,
             hover_t: None,
             search_flash: None,
+            window_accum: 0.0,
             search_segment: 0,
-            cut_mode: false,
+            pick: None,
             gap_popup: None,
             last_cut: None,
             jump_back: None,
@@ -398,6 +475,9 @@ impl PitchApp {
             cont: None,
             play_range: None,
             opening: Opening::default(),
+            cache_size: None,
+            cache_size_at: None,
+            cache_size_rx: None,
             show_changelog: false,
             changelog: ChangelogState::Idle,
             show_tools: false,
@@ -731,13 +811,18 @@ impl PitchApp {
             let Some(track) = self.make_source(&path, &id, &stream, matched, &ctx) else { return };
             track
         };
-        let reset_fx = user && opening_resets_fx(self.tracks[slot].as_ref().map(|t| (t.path.as_path(), t.stream.audio_index)), &path, stream.audio_index);
+        let other = opening_resets_fx(self.tracks[slot].as_ref().map(|t| (t.path.as_path(), t.stream.audio_index)), &path, stream.audio_index);
+        let reset_fx = user && other;
+        if slot == 0 && other {
+            // The external video belongs to the original (a project sets its own after the tracks).
+            self.video_close_external();
+        }
         if let Some(old) = self.tracks[slot].take() {
             self.cache.forget_source(old.source.id());
         }
         if reset_fx && slot == 0 {
             let before = self.edit_snapshot();
-            reset_original_fx(&mut self.edit, &before, &mut self.history);
+            reset_fx_and_pitch(&mut self.edit, &before, &mut self.history);
         }
         self.shown[slot] = true;
         #[cfg(debug_assertions)]
@@ -750,6 +835,7 @@ impl PitchApp {
             self.history.clear();
             if reset_fx {
                 self.edit.original_fx = OriginalFx::default();
+                self.edit.pitch_cents = 0.0;
             }
         }
         if self.tracks.iter().all(Option::is_none) {
@@ -788,8 +874,11 @@ impl PitchApp {
             ..d
         };
         self.shown = [true, true];
+        self.video_close_external();
         let before = self.edit_snapshot();
-        reset_original_fx(&mut self.edit, &before, &mut self.history);
+        reset_fx_and_pitch(&mut self.edit, &before, &mut self.history);
+        // Its result would put the old pitch back.
+        self.pitch_matching = None;
         if let Some(job) = self.matching.take() {
             // Its result would put the old settings back.
             job.cancel.store(true, Ordering::Relaxed);
@@ -804,6 +893,7 @@ impl PitchApp {
         for slot in 0..2 {
             self.video_forget(slot);
         }
+        self.video_close_external();
         for t in self.tracks.iter_mut() {
             if let Some(old) = t.take() {
                 self.cache.forget_source(old.source.id());
@@ -818,7 +908,35 @@ impl PitchApp {
         self.offset = 0.0;
         self.clear_cuts();
         self.edit.original_fx = OriginalFx::default();
+        self.edit.pitch_cents = 0.0;
+        self.pitch_matching = None;
         self.history.clear();
+    }
+
+    /// Measure the cache folder on a background thread unless a measurement is running or (when not `force`)
+    /// the last one is younger than 2 seconds. Takes up a finished result.
+    fn refresh_cache_size(&mut self, ctx: &egui::Context, force: bool) {
+        if let Some(rx) = &self.cache_size_rx {
+            match rx.try_recv() {
+                Ok(n) => {
+                    self.cache_size = Some(n);
+                    self.cache_size_rx = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self.cache_size_rx = None,
+                Err(crossbeam_channel::TryRecvError::Empty) => return,
+            }
+        }
+        if !force && self.cache_size_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.cache_size_rx = Some(rx);
+        self.cache_size_at = Some(Instant::now());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(source::dir_size(&source::cache_dir()));
+            ctx.request_repaint();
+        });
     }
 
     fn clear_cache(&mut self) {
@@ -848,10 +966,10 @@ impl PitchApp {
 
     /// Back to one segment with the current offset.
     fn clear_cuts(&mut self) {
-        self.edit = Edit { original_fx: self.edit.original_fx, ..Edit::new(self.offset) };
+        self.edit = Edit { original_fx: self.edit.original_fx, pitch_cents: self.edit.pitch_cents, ..Edit::new(self.offset) };
         self.active = 0;
         self.active_pos = self.pos;
-        self.cut_mode = false;
+        self.pick = None;
         self.gap_popup = None;
         self.last_cut = None;
         self.jump_back = None;
@@ -932,7 +1050,7 @@ impl PitchApp {
     fn restore_edit(&mut self, edit: Edit, kind: EditKind) {
         self.edit = edit;
         self.gap_popup = None;
-        self.cut_mode = false;
+        self.pick = None;
         if let Some(u) = self.last_cut {
             if !self.edit.cuts.iter().any(|c| (c - u).abs() < 1e-9) {
                 self.last_cut = None;
@@ -970,24 +1088,82 @@ impl PitchApp {
         self.offset = self.edit.offsets[self.active];
     }
 
-    /// C / the scissors button: cuts at the position line, or switches cut mode on or off (see `Config::cut_at`).
-    fn toggle_cut_mode(&mut self) {
-        if self.cfg.cut_at == crate::config::CutAt::Position && !self.cut_mode {
-            if self.tracks[1].is_none() {
-                self.error("Open the second track to cut it.");
-            } else {
-                self.cut_at(self.pos);
+    /// The key or button of an action (see `Config::action_at`): waits for a click, stops waiting, or acts at once at
+    /// the position line.
+    fn press_pick(&mut self, key: Pick) {
+        match key_action(self.cfg.action_at, self.pick, key) {
+            KeyAction::Cancel => self.pick = None,
+            KeyAction::Now(pick) => {
+                let t = if self.cfg.action_at == crate::config::ActionAt::Mouse { self.hover_t.unwrap_or(self.pos) } else { self.pos };
+                self.run_pick(pick, t);
             }
-        } else if self.cut_mode {
-            self.cut_mode = false;
-        } else if self.tracks[1].is_none() {
-            self.error("Open the second track to cut it.");
-        } else {
-            self.cut_mode = true;
+            KeyAction::Arm(pick) => match self.pick_blocker(pick) {
+                Some(why) => self.error(why),
+                None => {
+                    self.pick = Some(pick);
+                    // The message bar shows the hint of the waiting action in its place.
+                    self.message = None;
+                }
+            },
         }
     }
 
-    /// A click in cut mode: cuts the second track at timeline time `t`.
+    /// Why `pick` cannot be armed now (None: it can).
+    fn pick_blocker(&self, pick: Pick) -> Option<&'static str> {
+        match pick {
+            Pick::Cut => self.tracks[1].is_none().then_some("Open the second track to cut it."),
+            Pick::Search(_) => self.search_blocker(),
+            Pick::MatchPitch => self.pitch_blocker(),
+        }
+    }
+
+    /// Does `pick` at timeline time `t`.
+    fn run_pick(&mut self, pick: Pick, t: f64) {
+        if let Some(why) = self.pick_blocker(pick) {
+            self.error(why);
+            return;
+        }
+        match pick {
+            Pick::Cut => self.cut_at(t),
+            Pick::Search(kind) => self.start_search_at(kind, t),
+            Pick::MatchPitch => self.start_pitch_match_at(t),
+        }
+    }
+
+    /// A click in the comparison while an action waits: does it at the clicked time `t`. A failed cut stays armed.
+    fn click_pick(&mut self, pick: Pick, t: f64) {
+        if pick != Pick::Cut {
+            self.pick = None;
+        }
+        self.run_pick(pick, t);
+    }
+
+    /// The search window in columns (`Config::search_window_columns`, limited to the allowed range).
+    fn search_window(&self) -> usize {
+        search::clamp_window(self.cfg.search_window_columns)
+    }
+
+    /// The wheel over the comparison while an action waits: `notches` (positive: up) resize the search window.
+    fn resize_search_window(&mut self, notches: f32) {
+        self.window_accum += notches;
+        let whole = self.window_accum.trunc();
+        self.window_accum -= whole;
+        if whole != 0.0 {
+            self.cfg.search_window_columns = search::step_window(self.search_window(), whole as i32);
+        }
+    }
+
+    /// The seconds `pick` compares around its time (None: it compares nothing).
+    fn pick_span(&self, pick: Pick) -> Option<f64> {
+        let step = match pick {
+            Pick::Cut => return None,
+            Pick::Search(kind) => self.search_step(kind),
+            Pick::MatchPitch => self.step(),
+        };
+        Some(search::span_seconds(self.search_window(), step))
+    }
+
+    /// Cuts the second track at timeline time `t`.
     fn cut_at(&mut self, t: f64) {
         self.sync_edit();
         let fill = self.cfg.new_gap_fill();
@@ -996,7 +1172,7 @@ impl PitchApp {
             Ok(j) => {
                 self.history.record_new(EditKind::Cut, &before);
                 self.cfg.remember_gap(&fill);
-                self.cut_mode = false;
+                self.pick = None;
                 self.gap_popup = None;
                 self.last_cut = Some(self.edit.cuts[j]);
                 self.recompute_active();
@@ -1289,7 +1465,8 @@ impl PitchApp {
             self.error("ffmpeg was not found.");
             return;
         }
-        if self.cfg.stretch_mode != StretchMode::Untouched && self.tools.as_ref().is_some_and(|t| t.sox.is_none()) {
+        let needs_sox = self.cfg.stretch_mode != StretchMode::Untouched || pitch::applied_cents(self.cfg.stretch_mode, self.edit.pitch_cents) != 0.0;
+        if needs_sox && self.tools.as_ref().is_some_and(|t| t.sox.is_none()) {
             self.error_download("sox was not found: download it with Tools setup, or put it next to hdsync or add it to PATH.");
             return;
         }
@@ -1364,7 +1541,7 @@ impl PitchApp {
     }
 
     fn list_meta(&self) -> export::ListMeta {
-        export::ListMeta { fps_in: self.cfg.input_fps.clone(), fps_out: self.cfg.output_fps.clone(), pos: self.pos }
+        export::ListMeta { fps_in: self.cfg.input_fps.clone(), fps_out: self.cfg.output_fps.clone(), pos: self.pos, video: self.video_external_path().map(Path::to_path_buf) }
     }
 
     /// Ctrl+Shift+E: writes only the project file.
@@ -1404,7 +1581,8 @@ impl PitchApp {
 
     /// The part of opening a project that changes the app, once its files are read and probed (see
     /// `opening::load_project`): both tracks with their stored streams, the stretch settings, the cuts and the position.
-    fn apply_project(&mut self, load: opening::ProjectLoad) -> Result<(), String> {
+    /// Returns a warning (the stored external video could not be opened) when the rest was opened.
+    fn apply_project(&mut self, load: opening::ProjectLoad) -> Result<Option<String>, String> {
         let project = load.project;
         // The downmix choice comes from the file (none: asked when needed). The second track goes first, and an
         // old original is dropped, so the original is decoded once, matched to the new second track.
@@ -1436,7 +1614,10 @@ impl PitchApp {
         self.edit = project.edit;
         self.pos = project.pos;
         self.recompute_active();
-        Ok(())
+        if let (Some((path, info)), true) = (load.video, self.tracks[0].is_some()) {
+            self.video_set_external(path, info);
+        }
+        Ok(load.video_error)
     }
 
     fn poll_export(&mut self) {
@@ -1486,38 +1667,55 @@ impl PitchApp {
 
     // ---------------------------------------------------------------- search
 
-    fn start_search(&mut self, kind: SearchStep) {
-        if self.searching.is_some() {
-            return;
-        }
+    /// Why a search cannot start now (None: it can).
+    fn search_blocker(&self) -> Option<&'static str> {
         if self.tracks.iter().any(Option::is_none) {
-            self.error("Open two tracks to search for the delay.");
-            return;
+            return Some("Open two tracks to search for the delay.");
         }
         if self.original_waiting() {
-            self.error("The original waits for the downmix choice.");
-            return;
+            return Some("The original waits for the downmix choice.");
         }
-        let step = match kind {
+        if self.searching.is_some() {
+            return Some("A search is running");
+        }
+        if self.pitch_matching.is_some() {
+            return Some("Matching the pitch is running");
+        }
+        None
+    }
+
+    /// The seconds per column of a search of `kind`.
+    fn search_step(&self, kind: SearchStep) -> f64 {
+        match kind {
             SearchStep::View => self.step(),
             SearchStep::Millisecond => 0.001,
             SearchStep::Sample => 1.0 / self.tracks[0].as_ref().map_or(48000, |t| t.source.rate()) as f64,
-        };
+        }
+    }
+
+    /// Searches the delay around timeline time `t`, for the segment at `t`, on a thread; `poll_search` applies the result.
+    fn start_search_at(&mut self, kind: SearchStep, t: f64) {
+        if let Some(why) = self.search_blocker() {
+            self.error(why);
+            return;
+        }
+        let step = self.search_step(kind);
+        let window = self.search_window();
         let (tx, rx) = crossbeam_channel::bounded(1);
         let cache = self.cache.clone();
         let tracks = self.sources();
-        // The search works on the selected segment only (the one Shift + arrows would move).
-        let k = self.shift_target();
+        // The search works on the segment at `t` only (the one Shift + arrows would move).
+        let k = self.edit.active_at(t);
         self.select_segment(k);
         self.search_segment = k;
         let mut view = self.view();
-        // Compare around the mouse, or around the position line when the mouse is not over the picture.
-        view.pos = self.hover_t.unwrap_or(self.pos);
-        self.search_flash = Some((view.pos, std::time::Instant::now()));
-        view.edit = Edit::new(self.offset);
+        view.pos = t;
+        self.search_flash = Some((t, search::span_seconds(window, step), std::time::Instant::now(), Pick::Search(kind)));
+        // The second track is compared as heard, with the pitch setting.
+        view.edit = Edit { pitch_cents: self.edit.pitch_cents, ..Edit::new(self.offset) };
         let ctx = self.ctx_handle();
         std::thread::spawn(move || {
-            let _ = tx.send(search::run(&cache, &tracks, &view, step));
+            let _ = tx.send(search::run(&cache, &tracks, &view, step, window));
             ctx.request_repaint();
         });
         self.searching = Some(rx);
@@ -1537,6 +1735,67 @@ impl PitchApp {
                 }
                 Err(e) => self.error(e),
             }
+        }
+    }
+
+    // ---------------------------------------------------------------- pitch
+
+    /// Why "Match pitch to original" cannot run now (None: it can).
+    pub(super) fn pitch_blocker(&self) -> Option<&'static str> {
+        if self.cfg.stretch_mode == StretchMode::TimeStretch {
+            return Some("Pitch is not used in Time-stretch mode");
+        }
+        if self.tracks.iter().any(Option::is_none) {
+            return Some("Open both tracks first");
+        }
+        if self.original_waiting() {
+            return Some("The original waits for the downmix choice");
+        }
+        if self.searching.is_some() {
+            return Some("A search is running");
+        }
+        if self.pitch_matching.is_some() {
+            return Some("Matching the pitch is running");
+        }
+        None
+    }
+
+    /// Measures the pitch difference of the tracks over the span of a search, around timeline time `centre` and for
+    /// the segment there, on a thread; `poll_pitch_match` applies the result.
+    fn start_pitch_match_at(&mut self, centre: f64) {
+        if let Some(why) = self.pitch_blocker() {
+            self.error(why);
+            return;
+        }
+        let k = self.edit.active_at(centre);
+        self.select_segment(k);
+        let span = search::span_seconds(self.search_window(), self.step());
+        self.search_flash = Some((centre, span, std::time::Instant::now(), Pick::MatchPitch));
+        let mut view = self.view();
+        view.edit = Edit::new(self.offset);
+        let tracks = self.sources();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = self.ctx_handle();
+        std::thread::spawn(move || {
+            let _ = tx.send(pitch::run(&tracks, &view, centre, span));
+            ctx.request_repaint();
+        });
+        self.pitch_matching = Some(rx);
+    }
+
+    /// Applies the result of the pitch match: the setting becomes the found shift (one undo step).
+    fn poll_pitch_match(&mut self) {
+        let Some(rx) = &self.pitch_matching else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        self.pitch_matching = None;
+        match result {
+            Ok(found) => {
+                let cents = pitch::clamp_cents(found.cents);
+                self.record_new(EditKind::Pitch);
+                self.edit.pitch_cents = cents;
+                self.info(format!("Match pitch: {cents:+.2} cents ({:+.2}%)", pitch::percent(cents)));
+            }
+            Err(e) => self.error(e),
         }
     }
 
@@ -1733,6 +1992,7 @@ impl eframe::App for PitchApp {
         self.apply_theme(&ctx);
         self.apply_view(&ctx);
         self.poll_search();
+        self.poll_pitch_match();
         self.poll_match(&ctx);
         self.poll_export();
         self.poll_play();
@@ -1797,6 +2057,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keys_in_each_action_mode() {
+        use crate::config::ActionAt::{Click, Mouse, Position};
+        let s = Pick::Search(SearchStep::View);
+        // Where you click: arm, cancel with the same key, switch with another.
+        assert_eq!(key_action(Click, None, Pick::Cut), KeyAction::Arm(Pick::Cut));
+        assert_eq!(key_action(Click, Some(Pick::Cut), Pick::Cut), KeyAction::Cancel);
+        assert_eq!(key_action(Click, Some(Pick::Cut), s), KeyAction::Arm(s));
+        assert_eq!(key_action(Click, Some(s), Pick::Search(SearchStep::Sample)), KeyAction::Arm(Pick::Search(SearchStep::Sample)));
+        assert_eq!(key_action(Click, Some(s), Pick::MatchPitch), KeyAction::Arm(Pick::MatchPitch));
+        // The other modes act at once and never cancel.
+        for at in [Mouse, Position] {
+            assert_eq!(key_action(at, None, s), KeyAction::Now(s));
+            assert_eq!(key_action(at, Some(s), s), KeyAction::Now(s));
+            assert_eq!(key_action(at, None, Pick::MatchPitch), KeyAction::Now(Pick::MatchPitch));
+        }
+    }
+
+    #[test]
     fn opening_resets_the_fx_only_for_another_track() {
         use std::path::Path;
         let a = Path::new("/a.mkv");
@@ -1811,16 +2089,40 @@ mod tests {
         let mut history: History<Edit> = History::default();
         let mut edit = Edit::new(0.0);
         let same = edit.clone();
-        assert!(!reset_original_fx(&mut edit, &same, &mut history));
+        assert!(!reset_fx_and_pitch(&mut edit, &same, &mut history));
         assert!(!history.can_undo());
         edit.original_fx = OriginalFx { gain_db: 4.0, drc: true, ratio: 8.0, ..OriginalFx::default() };
         let changed = edit.original_fx;
         let before = edit.clone();
-        assert!(reset_original_fx(&mut edit, &before, &mut history));
+        assert!(reset_fx_and_pitch(&mut edit, &before, &mut history));
         assert_eq!(edit.original_fx, OriginalFx::default());
         assert_eq!(history.undo_kind(), Some(EditKind::OriginalFx));
         let (back, kind) = history.undo(&edit).unwrap();
         assert_eq!((back.original_fx, kind), (changed, EditKind::OriginalFx));
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn reset_of_the_pitch_is_one_undo_step_with_the_fx() {
+        let mut history: History<Edit> = History::default();
+        // only the pitch is set: its own kind
+        let mut edit = Edit::new(0.0);
+        edit.pitch_cents = -71.5;
+        let before = edit.clone();
+        assert!(reset_fx_and_pitch(&mut edit, &before, &mut history));
+        assert_eq!(edit.pitch_cents, 0.0);
+        assert_eq!(history.undo_kind(), Some(EditKind::Pitch));
+        let (back, _) = history.undo(&edit).unwrap();
+        assert_eq!(back.pitch_cents, -71.5);
+        // both are set: one step that brings both back
+        history.clear();
+        edit.pitch_cents = 20.0;
+        edit.original_fx.gain_db = 3.0;
+        let before = edit.clone();
+        assert!(reset_fx_and_pitch(&mut edit, &before, &mut history));
+        assert_eq!((edit.pitch_cents, edit.original_fx), (0.0, OriginalFx::default()));
+        let (back, kind) = history.undo(&edit).unwrap();
+        assert_eq!((back.pitch_cents, back.original_fx.gain_db, kind), (20.0, 3.0, EditKind::OriginalFx));
         assert!(!history.can_undo());
     }
 

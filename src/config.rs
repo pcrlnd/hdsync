@@ -274,13 +274,15 @@ impl GapLast {
     }
 }
 
-/// How C and the scissors button cut the second track.
+/// Where C, S (all variants) and T act.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum CutAt {
-    /// Switch to the cut tool: one click cuts where you click.
+pub enum ActionAt {
+    /// The key arms the action: the next click in the comparison does it at the clicked time.
     Click,
-    /// Cut at once at the position line.
+    /// The key acts at once at the mouse (at the position line when the mouse is not over the comparison).
+    Mouse,
+    /// The key acts at once at the position line.
     Position,
 }
 
@@ -362,8 +364,11 @@ pub struct Config {
     pub step_unit: StepUnit,
     /// Steps of Left / Right, Up / Down, PgUp / PgDn and [ / ] (also with Shift), in `step_unit`.
     pub move_steps: [f64; 4],
-    /// Where C and the scissors button cut: where you click, or at the position line.
-    pub cut_at: CutAt,
+    /// Where C, S and T act: where you click, or at the position line. Older configs call this `cut_at`.
+    #[serde(alias = "cut_at")]
+    pub action_at: ActionAt,
+    /// Columns of the first track the delay search compares and the pitch match looks at (64 to 4096).
+    pub search_window_columns: usize,
     /// What new gaps get: `repeat`, `silence`, `original` (with the settings below) or `last` (the settings of the
     /// gap created or edited last).
     pub gap_default: GapDefault,
@@ -473,7 +478,8 @@ impl Default for Config {
             pane_order: default_pane_order(),
             step_unit: StepUnit::Columns,
             move_steps: DEFAULT_MOVE_STEPS,
-            cut_at: CutAt::Click,
+            action_at: ActionAt::Click,
+            search_window_columns: crate::search::WINDOW,
             gap_default: GapDefault::Silence,
             gap_menu_mode: crate::cut::GapMode::Silence,
             gap_fade_ms: 10.0,
@@ -749,6 +755,20 @@ mod tests {
         // Missing keys (older configs) give the defaults.
         let old: Config = toml::from_str("video_preview = true").unwrap();
         assert_eq!((old.video_player, old.video_decoding), (VideoPlayer::Mpv, VideoDecoding::Gpu));
+    }
+
+    #[test]
+    fn old_cut_at_key_becomes_action_at() {
+        assert_eq!(Config::default().action_at, ActionAt::Click);
+        let old: Config = toml::from_str("cut_at = \"position\"").unwrap();
+        assert_eq!(old.action_at, ActionAt::Position);
+        let new: Config = toml::from_str("action_at = \"position\"").unwrap();
+        assert_eq!(new.action_at, ActionAt::Position);
+        let mouse: Config = toml::from_str("action_at = \"mouse\"").unwrap();
+        assert_eq!(mouse.action_at, ActionAt::Mouse);
+        let text = toml::to_string_pretty(&old).unwrap();
+        assert!(text.contains("action_at = \"position\"") && !text.contains("cut_at"));
+        assert_eq!(Config::default().search_window_columns, 512);
     }
 
     #[test]

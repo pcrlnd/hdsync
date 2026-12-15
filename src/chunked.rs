@@ -6,7 +6,7 @@
 use crate::config::StretchMode;
 use crate::cut::Voice;
 use crate::drc::{self, GainCurve};
-use crate::playback::{read_resampled_part, render_second, resample_part, Request, Which, STRETCH_POST, STRETCH_PRE};
+use crate::playback::{read_resampled_part, render_second, resample_part, stretch_geometry, Plan, Request, Which, STRETCH_POST, STRETCH_PRE};
 use crate::source::SampleSource;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -186,18 +186,15 @@ struct Stretched {
 
 impl Stretched {
     /// As `render_second` does for the whole buffer from `origin`.
-    fn new(req: &Request, src: &dyn SampleSource, offset: f64, origin: usize, n: usize, until: usize) -> Self {
+    fn new(req: &Request, plan: Plan, src: &dyn SampleSource, offset: f64, origin: usize, n: usize, until: usize) -> Self {
         let rate = src.rate();
         let (t0, seconds) = if origin == 0 {
             (req.start + offset, req.seconds)
         } else {
             (req.start + offset + origin as f64 / req.out_rate as f64, (n - origin) as f64 / req.out_rate as f64)
         };
-        let len_out = (seconds * rate as f64).round() as usize + 8;
-        let len_in = (len_out as f64 * req.ratio).round() as usize;
-        let first = (t0 * req.ratio * rate as f64).floor() as i64;
-        let frac = t0 * req.ratio * rate as f64 - first as f64;
-        Self { origin, wsola: Wsola::new(rate, first, len_in.max(1), len_out), x0: frac / req.ratio, step: rate as f64 / req.out_rate as f64, until }
+        let g = stretch_geometry(plan, t0, seconds, rate, req.out_rate);
+        Self { origin, wsola: Wsola::new(rate, g.first, g.len_in.max(1), g.len_out), x0: g.x0, step: g.step, until }
     }
 
     /// The samples of frames `part` (absolute), as `render_second` returns them.
@@ -363,10 +360,11 @@ impl Chunker {
         }
         if let Some(src) = req.tracks[1].as_ref().filter(|_| self.want(1)) {
             let mut sum = vec![0f32; len];
+            let plan = req.plan();
             for voice in req.edit.voices_in(ta - PAD, tb + PAD) {
                 let (lo, hi) = req.edit.voice_range(voice);
-                let (pre, post) = match (req.mode, voice) {
-                    (StretchMode::TimeStretch, Voice::Repeat { .. }) => (STRETCH_PRE, STRETCH_POST),
+                let (pre, post) = match (plan, voice) {
+                    (Some(_), Voice::Repeat { .. }) => (STRETCH_PRE, STRETCH_POST),
                     _ => (0.0, 0.0),
                 };
                 let from = (((lo - req.start - pre) * rate).floor() - 2.0).clamp(0.0, self.n as f64) as usize;
@@ -376,16 +374,16 @@ impl Chunker {
                     continue;
                 }
                 let offset = req.edit.voice_offset(voice);
-                let buf: Vec<f32> = match (req.mode, voice) {
-                    (StretchMode::TimeStretch, Voice::Segment(k)) => {
+                let buf: Vec<f32> = match (plan, voice) {
+                    (Some(plan), Voice::Segment(k)) => {
                         let st = self.stretch.entry(k).or_insert_with(|| {
                             let origin = if self.exact { 0 } else { a.saturating_sub((WARMUP * rate) as usize) };
-                            Stretched::new(req, src.as_ref(), offset, origin, self.n, to)
+                            Stretched::new(req, plan, src.as_ref(), offset, origin, self.n, to)
                         });
                         // A voice that is heard from the middle of the range, in exact mode, runs from its start.
                         st.render(src.as_ref(), s..e)
                     }
-                    (StretchMode::TimeStretch, Voice::Repeat { .. }) => {
+                    (Some(_), Voice::Repeat { .. }) => {
                         let (base, buf) = self.copies.entry(voice_key(voice)).or_insert_with(|| (from, render_second(req, src.as_ref(), offset, from..to, false)));
                         buf[s - *base..e - *base].to_vec()
                     }
@@ -560,6 +558,24 @@ pub(crate) mod tests {
                 let whole = render(&req);
                 for size in [1531, 6000, 48_000, 200_000] {
                     assert_same(&whole, &chunked(&req, size, true), &format!("{mode:?} {which:?} split {split} chunk {size}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunks_are_the_same_as_one_render_with_a_pitch_shift() {
+        for mode in [StretchMode::Untouched, StretchMode::Resample] {
+            for cents in [-80.0, 150.0] {
+                let mut edit = busy_edit();
+                edit.pitch_cents = cents;
+                for (which, split) in [(Which::Second, false), (Which::Both, true)] {
+                    let req = request(mode, which, split, edit.clone());
+                    assert!(req.plan().is_some());
+                    let whole = render(&req);
+                    for size in [1531, 48_000, 200_000] {
+                        assert_same(&whole, &chunked(&req, size, true), &format!("{mode:?} {cents} cents {which:?} chunk {size}"));
+                    }
                 }
             }
         }

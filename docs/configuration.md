@@ -44,7 +44,8 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `show_position_line` | Draw the position line at the centre of the comparison area | `true` |
 | `step_unit` | Unit of `move_steps`: `columns` or `ms` | `columns` |
 | `move_steps` | Steps of Left / Right, Up / Down, PgUp / PgDn and [ / ] | `[1, 10, 100, 1000]` |
-| `cut_at` | Where C and the scissors button cut: `click` (switch to the cut tool, one click cuts there) or `position` (cut at once at the position line) | `click` |
+| `action_at` | Where C, S and T act (the Mode button): `click` (the key waits for a click in the comparison, which does it there), `mouse` (at once at the mouse, at the position line when the mouse is not over the comparison) or `position` (at once at the position line). The old name `cut_at` (`click` or `position`) is still read | `click` |
+| `search_window_columns` | Columns of the first track the delay search compares and the pitch match looks at (64 to 4096); the mouse wheel changes it while S or T wait for a click | `512` |
 | `gap_default` | What new gaps get: `repeat`, `silence`, `original` (with the settings below) or `last` (the settings of the gap created or edited last) | `silence` |
 | `gap_menu_mode` | The mode the menu shows while `gap_default` is `last`: the one chosen last among the first three | `silence` |
 | `gap_fade_ms` | Silence at new gaps: fade-out of the left segment and fade-in of the right one in ms (0 to 500) | `10.0` |

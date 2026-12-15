@@ -46,6 +46,53 @@ pub struct Request {
     pub split: bool,
 }
 
+/// How a voice of the second track is time-corrected with the stretcher (WSOLA): Time-stretch always, Resample and
+/// Untouched when the edit has a pitch shift (the pitch is changed by reading faster or slower, and the stretcher
+/// brings the timing back).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Plan {
+    /// Seconds of the source heard per second, the timing of the mode (`ratio`, or 1 when untouched).
+    pub speed: f64,
+    /// The factor the frequencies of the source are multiplied by in what is heard.
+    pub pitch: f64,
+}
+
+impl Request {
+    /// The stretch the second track's voices get, `None` when they are only resampled.
+    pub(crate) fn plan(&self) -> Option<Plan> {
+        let p = crate::pitch::applied_factor(self.mode, self.edit.pitch_cents);
+        match self.mode {
+            StretchMode::TimeStretch => Some(Plan { speed: self.ratio, pitch: 1.0 }),
+            _ if p == 1.0 => None,
+            StretchMode::Resample => Some(Plan { speed: self.ratio, pitch: self.ratio * p }),
+            StretchMode::Untouched => Some(Plan { speed: 1.0, pitch: p }),
+        }
+    }
+}
+
+/// Where a stretched voice reads and how it is resampled afterwards (see [`stretch_geometry`]).
+pub(crate) struct StretchGeometry {
+    /// Source frame of the first input sample, and the number of input samples.
+    pub first: i64,
+    pub len_in: usize,
+    /// Length of the stretched signal, at the source's rate.
+    pub len_out: usize,
+    /// Position of output sample 0 in the stretched signal, and the step per output sample.
+    pub x0: f64,
+    pub step: f64,
+}
+
+/// The geometry of the stretch of `seconds` of the output from `t0` (the start in the source's own time before
+/// `plan.speed`): the input is `speed` source seconds per output second, stretched by `speed / pitch` so that
+/// reading it `pitch` times faster gives the timing of the mode with the pitch of the plan.
+pub(crate) fn stretch_geometry(plan: Plan, t0: f64, seconds: f64, rate: u32, out_rate: u32) -> StretchGeometry {
+    let len_out = (seconds * rate as f64 * plan.pitch).round() as usize + 8;
+    let len_in = (len_out as f64 * (plan.speed / plan.pitch)).round() as usize;
+    let first = (t0 * plan.speed * rate as f64).floor() as i64;
+    let frac = t0 * plan.speed * rate as f64 - first as f64;
+    StretchGeometry { first, len_in, len_out, x0: frac / (plan.speed / plan.pitch), step: rate as f64 / out_rate as f64 * plan.pitch }
+}
+
 /// Stereo frames at `out_rate`.
 pub fn render(req: &Request) -> Vec<[f32; 2]> {
     let n = (req.seconds * req.out_rate as f64).round().max(1.0) as usize;
@@ -89,12 +136,13 @@ pub fn render(req: &Request) -> Vec<[f32; 2]> {
         // sample; each is computed only over the part of the buffer where it can be heard.
         let mut sum = vec![0f32; n];
         let rate = req.out_rate as f64;
+        let plan = req.plan();
         for voice in req.edit.voices_in(req.start, req.start + req.seconds) {
             let (lo, hi) = req.edit.voice_range(voice);
             // The time-stretch of a copy runs over its own part of the buffer, with room before and after for
             // the stretch to settle (the other voices need no more than a few samples for the resampler).
-            let (pre, post) = match (req.mode, voice) {
-                (StretchMode::TimeStretch, Voice::Repeat { .. }) => (STRETCH_PRE, STRETCH_POST),
+            let (pre, post) = match (plan, voice) {
+                (Some(_), Voice::Repeat { .. }) => (STRETCH_PRE, STRETCH_POST),
                 _ => (0.0, 0.0),
             };
             let from = (((lo - req.start - pre) * rate).floor() - 2.0).clamp(0.0, n as f64) as usize;
@@ -103,7 +151,7 @@ pub fn render(req: &Request) -> Vec<[f32; 2]> {
                 continue;
             }
             // The time-stretch of the segments stays over the whole buffer, as it always was.
-            let partial = req.mode != StretchMode::TimeStretch || matches!(voice, Voice::Repeat { .. });
+            let partial = plan.is_none() || matches!(voice, Voice::Repeat { .. });
             let part = if partial { from..to } else { 0..n };
             let whole = part == (0..n);
             let buf = render_second(req, src.as_ref(), req.edit.voice_offset(voice), part.clone(), whole);
@@ -145,28 +193,25 @@ pub fn render(req: &Request) -> Vec<[f32; 2]> {
         .collect()
 }
 
-/// The second track read with one offset, as the mono samples `part` of the buffer at `out_rate`. Time-stretch
-/// stretches the part on its own unless `whole` (the part is the whole buffer).
+/// The second track read with one offset, as the mono samples `part` of the buffer at `out_rate`. A stretched voice
+/// (see [`Plan`]) is stretched over the part on its own unless `whole` (the part is the whole buffer).
 pub(crate) fn render_second(req: &Request, src: &dyn SampleSource, offset: f64, part: std::ops::Range<usize>, whole: bool) -> Vec<f32> {
     let t0 = req.start + offset;
-    match req.mode {
-        StretchMode::Untouched => read_resampled_part(src, t0, 1.0, part, req.out_rate),
-        StretchMode::Resample => read_resampled_part(src, t0 * req.ratio, req.ratio, part, req.out_rate),
-        StretchMode::TimeStretch => {
-            // Read at the source's rate, stretch to the output length, then resample.
-            let (t0, seconds) = if whole { (t0, req.seconds) } else { (t0 + part.start as f64 / req.out_rate as f64, part.len() as f64 / req.out_rate as f64) };
-            let n = part.len();
-            let rate = src.rate();
-            let len_out = (seconds * rate as f64).round() as usize + 8;
-            let len_in = (len_out as f64 * req.ratio).round() as usize;
-            let first = (t0 * req.ratio * rate as f64).floor() as i64;
-            let mut raw = vec![0f32; len_in.max(1)];
-            src.read(first, &mut raw, true);
-            let stretched = wsola(&raw, len_out, rate);
-            let frac = t0 * req.ratio * rate as f64 - first as f64;
-            resample(&stretched, frac / req.ratio, rate as f64 / req.out_rate as f64, n)
-        }
-    }
+    let Some(plan) = req.plan() else {
+        return match req.mode {
+            StretchMode::Resample => read_resampled_part(src, t0 * req.ratio, req.ratio, part, req.out_rate),
+            _ => read_resampled_part(src, t0, 1.0, part, req.out_rate),
+        };
+    };
+    // Read at the source's rate, stretch to the output length, then resample (by the pitch of the plan).
+    let (t0, seconds) = if whole { (t0, req.seconds) } else { (t0 + part.start as f64 / req.out_rate as f64, part.len() as f64 / req.out_rate as f64) };
+    let n = part.len();
+    let rate = src.rate();
+    let g = stretch_geometry(plan, t0, seconds, rate, req.out_rate);
+    let mut raw = vec![0f32; g.len_in.max(1)];
+    src.read(g.first, &mut raw, true);
+    let stretched = wsola(&raw, g.len_out, rate);
+    resample(&stretched, g.x0, g.step, n)
 }
 
 /// `n` samples at `out_rate`, starting at `t0` seconds of `src` and advancing `speed` seconds of it per second.
@@ -1062,7 +1107,7 @@ mod tests {
         let fill = GapFill { mode: GapMode::Original, crossfade: 0.01, ..GapFill::default() };
         let fx = crate::drc::OriginalFx { gain_db: 3.0, ..Default::default() };
         let g = fx.static_gain();
-        let edit = |fx| Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: fx };
+        let edit = |fx| Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: fx, pitch_cents: 0.0 };
         let make = |which, split, fx| {
             let mut req = request(StretchMode::Untouched, which);
             req.split = split;
@@ -1263,6 +1308,66 @@ mod tests {
     }
 
     #[test]
+    fn pitch_shift_moves_the_frequency_and_keeps_the_timing() {
+        let right = |f: &[[f32; 2]]| f[middle(f)].iter().map(|x| x[1]).collect::<Vec<_>>();
+        for mode in [StretchMode::Untouched, StretchMode::Resample] {
+            let plain = render(&request(mode, Which::Second));
+            let base = if mode == StretchMode::Resample { 440.0 * 0.96 } else { 440.0 };
+            assert!((freq(&right(&plain), 48_000) - base).abs() < 2.0);
+            for cents in [-300.0, 71.67, 700.0] {
+                let mut req = request(mode, Which::Second);
+                req.edit.pitch_cents = cents;
+                let out = render(&req);
+                assert_eq!(out.len(), plain.len(), "{mode:?} {cents}");
+                let want = base * 2f64.powf(cents / 1200.0);
+                let got = freq(&right(&out), 48_000);
+                assert!((got - want).abs() < 0.01 * want, "{mode:?} {cents} cents: {got} Hz, wanted {want}");
+                let rms = |v: &[f32]| (v.iter().map(|s| s * s).sum::<f32>() / v.len() as f32).sqrt();
+                assert!((rms(&right(&out)) - rms(&right(&plain))).abs() < 0.05, "{mode:?} {cents}: level");
+            }
+        }
+    }
+
+    #[test]
+    fn pitch_shift_keeps_a_delay_and_a_cut_where_they_are() {
+        // The same cut and delay with and without a pitch shift: the second track's sound starts at the same frame.
+        let mut req = request(StretchMode::Untouched, Which::Second);
+        let fill = GapFill { mode: GapMode::Silence, fade: 0.02, ..GapFill::default() };
+        req.edit = Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default(), pitch_cents: 0.0 };
+        let plain = render(&req);
+        req.edit.pitch_cents = 120.0;
+        let shifted = render(&req);
+        let rms = |v: &[[f32; 2]], a: usize, b: usize| (v[a..b].iter().map(|s| s[1] * s[1]).sum::<f32>() / (b - a) as f32).sqrt();
+        for (a, b) in [(1_000, 18_000), (26_000, 46_000), (54_000, 90_000)] {
+            let (p, s) = (rms(&plain, a, b), rms(&shifted, a, b));
+            assert!((p - s).abs() < 0.05 || (p < 1e-6) == (s < 1e-6), "{a}..{b}: {p} vs {s}");
+        }
+        assert_eq!(plain.len(), shifted.len());
+    }
+
+    #[test]
+    fn no_pitch_is_the_plain_read_and_time_stretch_ignores_it() {
+        // Untouched and Resample without a pitch shift are the plain resampled read, as they always were.
+        for mode in [StretchMode::Untouched, StretchMode::Resample] {
+            let req = request(mode, Which::Second);
+            assert!(req.plan().is_none());
+            let n = 96_000;
+            let speed = if mode == StretchMode::Resample { 0.96 } else { 1.0 };
+            let raw = read_resampled(req.tracks[1].as_ref().unwrap().as_ref(), req.start * speed, speed, n, req.out_rate);
+            let out = render(&req);
+            for i in middle(&out) {
+                assert_eq!(out[i][1], raw[i], "{mode:?} {i}");
+            }
+        }
+        // Time-stretch keeps the setting but does not apply it.
+        let plain = render(&request(StretchMode::TimeStretch, Which::Second));
+        let mut req = request(StretchMode::TimeStretch, Which::Second);
+        req.edit.pitch_cents = 300.0;
+        assert_eq!(req.plan(), Some(Plan { speed: 0.96, pitch: 1.0 }));
+        assert!(render(&req) == plain);
+    }
+
+    #[test]
     fn second_track_plays_the_original_in_a_gap_filled_from_it() {
         // Gap from 1.5 s to 2.0 s filled from the original (a 440 Hz sine), the second track is silent.
         struct Silent;
@@ -1287,7 +1392,7 @@ mod tests {
         let mut req = request(StretchMode::Untouched, Which::Second);
         req.tracks[1] = Some(Arc::new(Silent));
         let fill = GapFill { mode: GapMode::Original, crossfade: 0.1, ..GapFill::default() };
-        req.edit = Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default() };
+        req.edit = Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default(), pitch_cents: 0.0 };
         let out = render(&req);
         let rms = |a: usize, b: usize| (out[a..b].iter().map(|s| s[1] * s[1]).sum::<f32>() / (b - a) as f32).sqrt();
         assert!(rms(0, 18_000) < 1e-6, "before the fill");
@@ -1354,7 +1459,7 @@ mod tests {
     #[test]
     fn repeat_gap_plays_the_same_samples_as_the_export() {
         let fill = GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.02, ..GapFill::default() };
-        let edit = Edit { cuts: vec![0.100], resume: vec![0.100], head: None, tail: None, offsets: vec![0.0, -0.060], gaps: vec![fill], original_fx: Default::default() };
+        let edit = Edit { cuts: vec![0.100], resume: vec![0.100], head: None, tail: None, offsets: vec![0.0, -0.060], gaps: vec![fill], original_fx: Default::default(), pitch_cents: 0.0 };
         let exported = played_equals_exported(&edit);
         assert!((110..150).any(|i| exported[i].abs() > 0.1));
     }
@@ -1391,7 +1496,7 @@ mod tests {
         // Gap 100 .. 170 ms, 20 ms crossfades: L = (110 + 2 * 20) / 3 = 50 ms, three copies (whole frames, so the
         // player, which interpolates, and the export read the same samples).
         let fill = GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.02, repeats: 3, ..GapFill::default() };
-        let edit = Edit { cuts: vec![0.100], resume: vec![0.100], head: None, tail: None, offsets: vec![0.0, -0.070], gaps: vec![fill], original_fx: Default::default() };
+        let edit = Edit { cuts: vec![0.100], resume: vec![0.100], head: None, tail: None, offsets: vec![0.0, -0.070], gaps: vec![fill], original_fx: Default::default(), pitch_cents: 0.0 };
         assert_eq!(edit.joins()[0].repeat.unwrap().count, 3);
         let exported = played_equals_exported(&edit);
         assert!((110..160).any(|i| exported[i].abs() > 0.1));
@@ -1417,7 +1522,7 @@ mod tests {
         // A 440 Hz sine, gap 1.5 .. 2.0 s, 4 repeats with 20 ms crossfades.
         let fill = GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.02, repeats: 4, ..GapFill::default() };
         let mut req = request(StretchMode::TimeStretch, Which::Second);
-        req.edit = Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default() };
+        req.edit = Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default(), pitch_cents: 0.0 };
         assert_eq!(req.edit.joins()[0].repeat.unwrap().count, 4);
         let out = render(&req);
         let right: Vec<f32> = out.iter().map(|x| x[1]).collect();
@@ -1441,7 +1546,7 @@ mod tests {
     fn second_track_is_silent_in_a_gap() {
         // The second track is cut at 1.5 s and the right part starts 0.5 s later: a gap from 1.5 s to 2.0 s.
         let mut req = request(StretchMode::Untouched, Which::Second);
-        req.edit = Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![GapFill::default()], original_fx: Default::default() };
+        req.edit = Edit { cuts: vec![1.5], resume: vec![1.5], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![GapFill::default()], original_fx: Default::default(), pitch_cents: 0.0 };
         let out = render(&req);
         let rms = |a: usize, b: usize| (out[a..b].iter().map(|s| s[1] * s[1]).sum::<f32>() / (b - a) as f32).sqrt();
         assert!(rms(0, 20_000) > 0.3, "before the gap");

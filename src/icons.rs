@@ -50,9 +50,15 @@ pub const SCALING: &str = "\u{e2ec}";
 pub const GIT_COMPARE: &str = "\u{e553}";
 pub const SCROLL_TEXT: &str = "\u{e45f}";
 pub const CIRCLE_X: &str = "\u{e084}";
+/// Lucide `music-4` (a note).
+pub const MUSIC: &str = "\u{e34c}";
 pub const SLIDERS: &str = "\u{e29a}";
 pub const TYPE: &str = "\u{e198}";
 pub const PAINTBRUSH: &str = "\u{e2e7}";
+/// Lucide `search` (a magnifier).
+pub const SEARCH: &str = "\u{e151}";
+/// Lucide `mouse-pointer-click`.
+pub const MOUSE_POINTER_CLICK: &str = "\u{e120}";
 pub const SCISSORS: &str = "\u{e14e}";
 pub const FILE_OUTPUT: &str = "\u{e0c8}";
 pub const FILE_INPUT: &str = "\u{e0c5}";

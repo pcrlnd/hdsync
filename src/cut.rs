@@ -122,6 +122,8 @@ pub struct Edit {
     pub gaps: Vec<GapFill>,
     /// Gain and compressor of the original (heard when it plays; used for every original fill, also in the export).
     pub original_fx: OriginalFx,
+    /// Pitch shift of the second track in cents (see `pitch`): heard, drawn and exported in Resample and Untouched mode only.
+    pub pitch_cents: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,7 +330,7 @@ impl Join {
 impl Edit {
     /// One segment with `offset`, no cuts.
     pub fn new(offset: f64) -> Self {
-        Self { cuts: Vec::new(), resume: Vec::new(), head: None, tail: None, offsets: vec![offset], gaps: Vec::new(), original_fx: OriginalFx::default() }
+        Self { cuts: Vec::new(), resume: Vec::new(), head: None, tail: None, offsets: vec![offset], gaps: Vec::new(), original_fx: OriginalFx::default(), pitch_cents: 0.0 }
     }
 
     /// Whether any audio was removed (a segment was deleted): a join with `resume > cuts`, a `head` or a `tail`.
@@ -934,7 +936,7 @@ mod tests {
     const RATE: u32 = 1000;
 
     fn edit(cuts: &[f64], offsets: &[f64]) -> Edit {
-        Edit { cuts: cuts.to_vec(), resume: cuts.to_vec(), head: None, tail: None, offsets: offsets.to_vec(), gaps: vec![GapFill::default(); cuts.len()], original_fx: OriginalFx::default() }
+        Edit { cuts: cuts.to_vec(), resume: cuts.to_vec(), head: None, tail: None, offsets: offsets.to_vec(), gaps: vec![GapFill::default(); cuts.len()], original_fx: OriginalFx::default(), pitch_cents: 0.0 }
     }
 
     fn filled(cuts: &[f64], offsets: &[f64], fill: GapFill) -> Edit {

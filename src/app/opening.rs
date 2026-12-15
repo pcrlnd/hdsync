@@ -3,7 +3,7 @@
 //! the results here. See `Queue` for the order and replacement rules.
 
 use super::{PitchApp, StreamPicker};
-use crate::ffmpeg::{self, AudioStream, Tools};
+use crate::ffmpeg::{self, AudioStream, Tools, VideoInfo};
 use crate::project::{self, Project};
 use crate::source::FileId;
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -18,6 +18,22 @@ pub(super) struct Probed {
     pub streams: Vec<AudioStream>,
 }
 
+/// What a file turned out to be.
+pub(super) enum Opened {
+    Track(Probed),
+    /// A file without audio but with video.
+    Video(PathBuf, VideoInfo),
+}
+
+/// What is done with a file that was opened by the user.
+#[derive(Debug, PartialEq)]
+pub(super) enum FileUse {
+    Track,
+    ExternalVideo,
+    /// Nothing; the error to show.
+    Refused(String),
+}
+
 /// A track of a project: the file, its identity and the stored audio stream.
 pub(super) struct Picked {
     pub path: PathBuf,
@@ -30,6 +46,10 @@ pub(super) struct ProjectLoad {
     pub project: Project,
     pub original: Option<Picked>,
     pub second: Picked,
+    /// The stored external video, probed.
+    pub video: Option<(PathBuf, VideoInfo)>,
+    /// Why the stored external video was not opened.
+    pub video_error: Option<String>,
 }
 
 /// Files that came in together (dropped, from the command line, from the OS), looked at for a project file.
@@ -39,14 +59,53 @@ pub(super) struct Classified {
     pub project: Option<PathBuf>,
     /// From the command line: the files go to the tracks in the order given.
     pub cmdline: bool,
+    /// The first two files, probed together (none for a project; `None` too without ffmpeg).
+    pub probed: Option<Vec<TrackResult>>,
 }
 
-pub(super) type TrackResult = Result<Probed, String>;
+/// What a file of a batch turned out to be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Kind {
+    Audio,
+    VideoOnly,
+    /// Not usable (its probe failed).
+    Neither,
+}
 
-/// Probes `path` and takes its identity.
+/// What is done with the files that came in together.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Plan {
+    /// (file number, track slot) of the audio files.
+    pub tracks: Vec<(usize, usize)>,
+    /// The file that becomes the external video.
+    pub video: Option<usize>,
+    /// (file number, message) of video files that are not used.
+    pub refused: Vec<(usize, String)>,
+}
+
+pub(super) type TrackResult = Result<Opened, String>;
+
+/// What to do with a file: an audio file is a track; one with only video is the external video when an
+/// original is open (it is the original's picture), else it is refused.
+pub(super) fn file_use(has_audio: bool, has_video: bool, original_open: bool) -> FileUse {
+    match (has_audio, has_video, original_open) {
+        (true, _, _) => FileUse::Track,
+        (false, true, true) => FileUse::ExternalVideo,
+        (false, true, false) => FileUse::Refused(format!("{}; open the original first to use it as the video", ffmpeg::NO_AUDIO)),
+        (false, false, _) => FileUse::Refused(ffmpeg::NO_AUDIO.to_owned()),
+    }
+}
+
+/// Probes `path` and takes its identity; a file without audio is looked at for video.
 fn probe_file(tools: &Tools, path: &Path) -> TrackResult {
-    let streams = ffmpeg::probe(tools, path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Probed { path: path.to_path_buf(), id: FileId::of(path), streams })
+    match ffmpeg::probe(tools, path) {
+        Ok(streams) => Ok(Opened::Track(Probed { path: path.to_path_buf(), id: FileId::of(path), streams })),
+        Err(e) if e == ffmpeg::NO_AUDIO => match ffmpeg::probe_video_external(tools, path) {
+            Ok(Some(info)) => Ok(Opened::Video(path.to_path_buf(), info)),
+            _ => Err(format!("{}: {e}", path.display())),
+        },
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 /// Reads a project and probes its files. Everything is checked here, so on an error nothing is changed.
@@ -75,13 +134,75 @@ fn load_project(tools: Option<Tools>, list: &Path) -> Result<ProjectLoad, String
     };
     let original = project.original.as_ref().map(|(p, s)| open(p, *s)).transpose()?;
     let second = open(&project.second.0, project.second.1)?;
-    Ok(ProjectLoad { project, original, second })
+    // A video that cannot be opened does not stop the project.
+    let video = project.video.as_ref().map(|p| {
+        let path = find(p)?;
+        match ffmpeg::probe_video_external(&tools, &path) {
+            Ok(Some(info)) => Ok((path, info)),
+            Ok(None) => Err(format!("{} has no video stream", path.display())),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    });
+    let (video, video_error) = match video {
+        Some(Ok(v)) => (Some(v), None),
+        Some(Err(e)) => (None, Some(format!("The video of the project was not opened: {e}"))),
+        None => (None, None),
+    };
+    Ok(ProjectLoad { project, original, second, video, video_error })
 }
 
-fn classify(paths: Vec<PathBuf>, cmdline: bool) -> Classified {
-    let project = paths.iter().find(|p| project::is_project(p)).cloned();
-    Classified { paths, project, cmdline }
+/// Probes the first two of `paths` at the same time.
+fn probe_all(tools: &Tools, paths: &[PathBuf]) -> Vec<TrackResult> {
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = paths.iter().take(2).map(|p| s.spawn(|| probe_file(tools, p))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("open thread ended unexpectedly".to_owned()))).collect()
+    })
 }
+
+fn classify(tools: Option<Tools>, paths: Vec<PathBuf>, cmdline: bool) -> Classified {
+    let project = paths.iter().find(|p| project::is_project(p)).cloned();
+    let probed = tools.filter(|_| project.is_none()).map(|t| probe_all(&t, &paths));
+    Classified { paths, project, cmdline, probed }
+}
+
+fn kind_of(result: &TrackResult) -> Kind {
+    match result {
+        Ok(Opened::Track(_)) => Kind::Audio,
+        Ok(Opened::Video(..)) => Kind::VideoOnly,
+        Err(_) => Kind::Neither,
+    }
+}
+
+/// Decides for files that came in together, after all of them are probed: the audio files go to the tracks
+/// (see `drop_slots`; from the command line in the order given), and the first video-only file becomes the
+/// external video when there is an original (open, or among these files), whatever the order of the files.
+/// `original_taken`: the original is loaded or being opened.
+pub(super) fn plan_batch(kinds: &[Kind], cmdline: bool, original_taken: bool) -> Plan {
+    let audio: Vec<usize> = (0..kinds.len()).filter(|&i| kinds[i] == Kind::Audio).collect();
+    let slots: Vec<usize> = if cmdline { (0..audio.len()).collect() } else { drop_slots(audio.len(), original_taken) };
+    let mut plan = Plan { tracks: audio.into_iter().zip(slots).collect(), ..Plan::default() };
+    let original = original_taken || plan.tracks.iter().any(|t| t.1 == 0);
+    for i in (0..kinds.len()).filter(|&i| kinds[i] == Kind::VideoOnly) {
+        if plan.video.is_some() || plan.refused.iter().any(|r| r.0 < i) {
+            plan.refused.push((i, "only the first video file is used for the preview".to_owned()));
+        } else if let FileUse::Refused(e) = file_use(false, true, original) {
+            plan.refused.push((i, e));
+        } else {
+            plan.video = Some(i);
+        }
+    }
+    plan
+}
+
+/// An already known result, as a job result.
+fn ready(result: TrackResult) -> Receiver<TrackResult> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let _ = tx.send(result);
+    rx
+}
+
+/// The queue slot of the external video (not a track).
+const VIDEO_SLOT: usize = 2;
 
 /// The tracks that dropped files go to: with two or more files both, the first to the original; a single file
 /// to the original when it is empty (nothing loaded and nothing opening there), else to the second track.
@@ -259,7 +380,8 @@ impl PitchApp {
             return;
         }
         let label = paths.iter().take(2).map(|p| file_label(p)).collect::<Vec<_>>().join(", ");
-        let rx = spawn_job(self.ctx.clone(), move || classify(paths, cmdline));
+        let tools = self.tools.clone();
+        let rx = spawn_job(self.ctx.clone(), move || classify(tools, paths, cmdline));
         self.opening.classify.push_back((label, rx));
     }
 
@@ -315,7 +437,12 @@ impl PitchApp {
                 let list = list.clone();
                 self.opening.project = None;
                 match result.and_then(|load| self.apply_project(load)) {
-                    Ok(()) => self.info(format!("Opened project {}", list.display())),
+                    Ok(warning) => {
+                        self.info(format!("Opened project {}", list.display()));
+                        if let Some(w) = warning {
+                            self.error(w);
+                        }
+                    }
                     Err(e) => self.error(format!("{}: {e}", list.display())),
                 }
             }
@@ -330,11 +457,15 @@ impl PitchApp {
             let blocked = self.picker.is_some() || self.opening.project.is_some();
             let Some((slot, result)) = self.opening.tracks.next_ready(blocked) else { break };
             match result {
-                Ok(p) if p.streams.len() == 1 => {
+                Ok(Opened::Track(p)) if p.streams.len() == 1 => {
                     let stream = p.streams.into_iter().next().unwrap();
                     self.load_track(slot, p.path, p.id, stream);
                 }
-                Ok(p) => self.picker = Some(StreamPicker { slot, path: p.path, id: p.id, streams: p.streams, choice: 0 }),
+                Ok(Opened::Video(path, info)) => match file_use(false, true, self.tracks[0].is_some()) {
+                    FileUse::Refused(e) => self.error(format!("{}: {e}", path.display())),
+                    _ => self.video_set_external(path, info),
+                },
+                Ok(Opened::Track(p)) => self.picker = Some(StreamPicker { slot, path: p.path, id: p.id, streams: p.streams, choice: 0 }),
                 Err(e) => self.error(e),
             }
         }
@@ -345,14 +476,30 @@ impl PitchApp {
             self.open_project(&list);
             return;
         }
-        let n = c.paths.len().min(2);
-        let slots = if c.cmdline {
-            (0..n).collect()
-        } else {
-            drop_slots(n, self.tracks[0].is_some() || self.opening.tracks.busy(0))
+        let Some(probed) = c.probed else {
+            self.error("ffmpeg was not found, so files cannot be opened.");
+            return;
         };
-        for (slot, path) in slots.into_iter().zip(c.paths) {
-            self.open_path(slot, path);
+        let kinds: Vec<Kind> = probed.iter().map(kind_of).collect();
+        let plan = plan_batch(&kinds, c.cmdline, self.tracks[0].is_some() || self.opening.tracks.busy(0));
+        let mut results: Vec<Option<TrackResult>> = probed.into_iter().map(Some).collect();
+        if let Some(dir) = c.paths.first().and_then(|p| p.parent()) {
+            self.cfg.last_dir = dir.to_string_lossy().into_owned();
+        }
+        for i in (0..kinds.len()).filter(|&i| kinds[i] == Kind::Neither) {
+            if let Some(Err(e)) = results[i].take() {
+                self.error(e);
+            }
+        }
+        for (i, slot) in plan.tracks.iter().copied().chain(plan.video.map(|i| (i, VIDEO_SLOT))) {
+            let Some(result) = results.get_mut(i).and_then(Option::take) else { continue };
+            if self.picker.as_ref().is_some_and(|p| p.slot == slot) {
+                self.picker = None;
+            }
+            self.opening.tracks.push(slot, file_label(&c.paths[i]), ready(result));
+        }
+        for (i, message) in plan.refused {
+            self.error(format!("{}: {message}", c.paths[i].display()));
         }
     }
 }
@@ -450,6 +597,42 @@ mod tests {
         assert_eq!(drop_slots(2, true), [0, 1]);
         assert_eq!(drop_slots(1, false), [0]);
         assert_eq!(drop_slots(1, true), [1]);
+    }
+
+    #[test]
+    fn a_file_is_a_track_the_external_video_or_refused() {
+        assert_eq!(file_use(true, false, false), FileUse::Track);
+        assert_eq!(file_use(true, true, true), FileUse::Track);
+        assert_eq!(file_use(false, true, true), FileUse::ExternalVideo);
+        let FileUse::Refused(e) = file_use(false, true, false) else { panic!("refused") };
+        assert_eq!(e, "no audio stream in this file; open the original first to use it as the video");
+        assert_eq!(file_use(false, false, true), FileUse::Refused("no audio stream in this file".into()));
+    }
+
+    #[test]
+    fn a_batch_of_audio_and_video_files() {
+        use Kind::*;
+        let refused = |i: usize, m: &str| (i, m.to_owned());
+        // The video file first or last: the audio file is the original, the video file the external video.
+        let both = Plan { tracks: vec![(1, 0)], video: Some(0), refused: vec![] };
+        assert_eq!(plan_batch(&[VideoOnly, Audio], false, false), both);
+        assert_eq!(plan_batch(&[VideoOnly, Audio], true, false), both);
+        let both = Plan { tracks: vec![(0, 0)], video: Some(1), refused: vec![] };
+        assert_eq!(plan_batch(&[Audio, VideoOnly], false, false), both);
+        assert_eq!(plan_batch(&[Audio, VideoOnly], true, false), both);
+        // With an original open the audio file is the second track.
+        assert_eq!(plan_batch(&[VideoOnly, Audio], false, true), Plan { tracks: vec![(1, 1)], video: Some(0), refused: vec![] });
+        // A video file alone: the external video with an original, else the refusal.
+        assert_eq!(plan_batch(&[VideoOnly], false, true), Plan { tracks: vec![], video: Some(0), refused: vec![] });
+        let no_original = "no audio stream in this file; open the original first to use it as the video";
+        assert_eq!(plan_batch(&[VideoOnly], false, false), Plan { tracks: vec![], video: None, refused: vec![refused(0, no_original)] });
+        // Two video files: the first is used.
+        let only_first = "only the first video file is used for the preview";
+        assert_eq!(plan_batch(&[VideoOnly, VideoOnly], false, true), Plan { tracks: vec![], video: Some(0), refused: vec![refused(1, only_first)] });
+        assert_eq!(plan_batch(&[VideoOnly, VideoOnly], true, false).refused, [refused(0, no_original), refused(1, only_first)]);
+        // Two audio files as before; a file that failed takes no slot.
+        assert_eq!(plan_batch(&[Audio, Audio], false, true), Plan { tracks: vec![(0, 0), (1, 1)], video: None, refused: vec![] });
+        assert_eq!(plan_batch(&[Neither, Audio], false, false).tracks, [(1, 0)]);
     }
 
     #[test]

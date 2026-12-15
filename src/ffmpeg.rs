@@ -246,6 +246,9 @@ fn num(v: &Value) -> Option<f64> {
     }
 }
 
+/// The error of `probe` for a file without audio.
+pub const NO_AUDIO: &str = "no audio stream in this file";
+
 pub fn probe(tools: &Tools, file: &Path) -> Result<Vec<AudioStream>, String> {
     let out = command(&tools.ffprobe)
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-select_streams", "a"])
@@ -287,7 +290,7 @@ pub fn probe(tools: &Tools, file: &Path) -> Result<Vec<AudioStream>, String> {
         });
     }
     if streams.is_empty() {
-        return Err("no audio stream in this file".into());
+        return Err(NO_AUDIO.into());
     }
     Ok(streams)
 }
@@ -343,6 +346,21 @@ pub fn probe_video(tools: &Tools, file: &Path, audio_index: usize) -> Result<Opt
     }
     let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe output: {e}"))?;
     Ok(video_from_json(&json, audio_index))
+}
+
+/// Like `probe_video` for a video file of its own (the original's audio is in another file): its pictures are
+/// timed as if it started together with the original's audio, see `VideoInfo::as_external`.
+pub fn probe_video_external(tools: &Tools, file: &Path) -> Result<Option<VideoInfo>, String> {
+    Ok(probe_video(tools, file, 0)?.map(VideoInfo::as_external))
+}
+
+impl VideoInfo {
+    /// The info for a file whose audio is not the one played: picture time P belongs to source time
+    /// `P - container_start`, as if the audio had started with the container.
+    pub fn as_external(mut self) -> Self {
+        self.audio_start = self.container_start;
+        self
+    }
 }
 
 fn video_from_json(json: &Value, audio_index: usize) -> Option<VideoInfo> {
@@ -457,5 +475,26 @@ mod video_probe_tests {
         assert_eq!(video_from_json(&json, 0).unwrap().audio_start, 0.5);
         let audio_only: Value = serde_json::from_str(r#"{"streams":[{"index":0,"codec_type":"audio"}],"format":{}}"#).unwrap();
         assert!(video_from_json(&audio_only, 0).is_none());
+    }
+
+    #[test]
+    fn an_external_video_starts_with_the_original_audio() {
+        let json: Value = serde_json::from_str(
+            r#"{"streams":[{"index":0,"codec_type":"video","width":1920,"height":1080,"r_frame_rate":"25","start_time":"1.0"}],
+              "format":{"start_time":"0.5"}}"#,
+        )
+        .unwrap();
+        let v = video_from_json(&json, 0).unwrap().as_external();
+        assert_eq!((v.start, v.container_start, v.audio_start), (1.0, 0.5, 0.5));
+        // Picture time P is source time P - container_start (the picture file time 1.0 is source 0.5, in mpv time 0.5).
+        assert_eq!(crate::mpv::mpv_of_source(&v, 0.5), 0.5);
+        assert_eq!(crate::mpv::source_of_mpv(&v, 0.5), 0.5);
+        assert_eq!(crate::video::frame_source_time(&v, 0), 0.5);
+        assert_eq!(crate::video::frame_index(&v, 0.5), Some(0));
+        assert_eq!(crate::video::frame_index(&v, 0.54), Some(1));
+        assert_eq!(crate::video::frame_index(&v, 0.49), None);
+        // A container that starts at 0: source time and picture time are the same.
+        let z = VideoInfo { start: 0.0, container_start: 0.0, audio_start: 7.0, ..v }.as_external();
+        assert_eq!((crate::mpv::mpv_of_source(&z, 3.0), crate::video::frame_index(&z, 2.0)), (3.0, Some(50)));
     }
 }

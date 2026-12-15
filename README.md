@@ -2,7 +2,7 @@
 
 # hdsync
 
-Sync a dub to the original audio track: compare them on an overlaid spectrogram and waveform, find the speed change and delay, cut and realign, and export.
+Sync a dub to the original audio track: compare them on an overlaid spectrogram and waveform, find the speed change and delay, cut and realign, check it against the picture with the video preview, and export.
 
 ![img](assets/image.webp)
 
@@ -27,7 +27,9 @@ Options, install locations and manual downloads: [docs/install.md](docs/install.
 - compares a dub to the original audio with overlaid spectrogram, levels and waveform
 - fixes speed differences (PAL, NTSC, 24 or any custom frame rate) with resampling or pitch-preserving time-stretch
 - sets the delay by hand or searches for it, and plays both tracks together or original left / dub right to check, for 5 s or (Space) until stopped, with edits heard while it plays
-- shows the picture of files with video in mpv (started by hdsync and kept in sync with the sound, also following what you do in mpv) or in a built-in window, moving in sync with the sound while playing (V)
+- [video preview](docs/manual.md#video-preview) (V): shows the picture of files with video, in sync with the sound while playing, in one of two players:
+  - mpv, started and controlled by hdsync; seeking, stepping, pausing and playing in mpv is followed too
+  - a built-in window that needs no extra player, decoding on the graphics card or the processor; if only the dub has video, it shows that with the cuts and delays applied
 - cuts the dub so each part can be moved or deleted separately, with different ways to fill the gaps:
   - silence with configurable fade-in/fade-out
   - repeating the dub from before the gap, with configurable crossfade and number of repeats

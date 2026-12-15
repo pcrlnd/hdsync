@@ -19,6 +19,7 @@
 use crate::config::StretchMode;
 use crate::export::FillDownmix;
 use crate::cut::{self, Edit, GapFill, GapMode, OriginalFx};
+use crate::pitch;
 use std::path::{Path, PathBuf};
 
 /// The project file extension and the default name's extension. The only place it is spelled out.
@@ -46,6 +47,8 @@ pub struct Project {
     pub original_downmix: Option<FillDownmix>,
     /// The second track's file and audio stream index.
     pub second: (PathBuf, usize),
+    /// The external video file for the preview (it takes the place of the original's own video).
+    pub video: Option<PathBuf>,
     pub stretch_mode: StretchMode,
     pub fps_in: String,
     pub fps_out: String,
@@ -96,6 +99,9 @@ pub fn write(p: &Project) -> String {
         s += &format!("original_downmix={}\n", if d == FillDownmix::Dolby { "dolby" } else { "ffmpeg" });
     }
     s += &format!("second={}\nsecond_stream={}\n", abs(&p.second.0).display(), p.second.1);
+    if let Some(video) = &p.video {
+        s += &format!("video={}\n", abs(video).display());
+    }
     s += &format!("stretch_mode={}\nfps_in={}\nfps_out={}\n", mode_name(p.stretch_mode), p.fps_in.trim(), p.fps_out.trim());
     s += &format!("pos={:?}\n", p.pos);
     s += &format!("offset={:?}\n", ns(p.edit.offsets[0]));
@@ -110,6 +116,9 @@ pub fn write(p: &Project) -> String {
     s += &format!("original_drc_threshold_db={:?}\noriginal_drc_ratio={:?}\n", fx.threshold_db, fx.ratio);
     s += &format!("original_drc_knee_db={:?}\noriginal_drc_attack_ms={:?}\n", fx.knee_db, fx.attack_ms);
     s += &format!("original_drc_release_ms={:?}\n", fx.release_ms);
+    if p.edit.pitch_cents != 0.0 {
+        s += &format!("pitch_cents={:?}\n", pitch::clamp_cents(p.edit.pitch_cents));
+    }
     let mut rows: Vec<Vec<String>> = Vec::new();
     for (i, c) in p.edit.cuts.iter().enumerate() {
         let g = p.edit.gaps.get(i).copied().unwrap_or_default();
@@ -198,12 +207,14 @@ pub fn parse(text: &str) -> Result<Project, String> {
     let (mut original, mut original_stream) = (None, 0usize);
     let mut original_downmix = None;
     let (mut second, mut second_stream) = (None, 0usize);
+    let mut video = None;
     let (mut mode, mut fps_in, mut fps_out) = (None, None, None);
     let mut pos = 0.0f64;
     let mut cut_lines: Vec<&str> = Vec::new();
     let mut offsets = Vec::new();
     let (mut start, mut end) = (None, None);
     let mut fx = OriginalFx::default();
+    let mut pitch_cents = 0.0;
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() || line.starts_with('#') {
@@ -223,6 +234,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
             }
             "second" => second = Some(PathBuf::from(v)),
             "second_stream" => second_stream = num("second_stream", v)?,
+            "video" => video = Some(PathBuf::from(v)),
             "stretch_mode" => mode = Some(mode_from(v.trim()).ok_or_else(|| format!("unknown stretch mode: {v}"))?),
             "fps_in" => fps_in = Some(v.trim().to_owned()),
             "fps_out" => fps_out = Some(v.trim().to_owned()),
@@ -231,6 +243,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
             "offset" => offsets.push(num::<f64>("offset", v)?),
             "start" => start = Some(num::<f64>("start", v)?),
             "end" => end = Some(num::<f64>("end", v)?),
+            "pitch_cents" => pitch_cents = num("pitch_cents", v)?,
             "original_gain_db" => fx.gain_db = num("original_gain_db", v)?,
             "original_drc" => {
                 fx.drc = match v.trim() {
@@ -325,11 +338,12 @@ pub fn parse(text: &str) -> Result<Project, String> {
         original: original.map(|p| (p, original_stream)),
         original_downmix,
         second: (second, second_stream),
+        video,
         stretch_mode: mode.ok_or("the project has no stretch mode")?,
         fps_in: fps_in.ok_or("the project has no input frame rate")?,
         fps_out: fps_out.ok_or("the project has no output frame rate")?,
         pos,
-        edit: Edit { cuts, resume, head: start, tail: end, offsets, gaps, original_fx: fx.clamped() },
+        edit: Edit { cuts, resume, head: start, tail: end, offsets, gaps, original_fx: fx.clamped(), pitch_cents: pitch::clamp_cents(pitch_cents) },
     })
 }
 
@@ -347,6 +361,7 @@ mod tests {
             original: Some((std::env::temp_dir().join("a b.mkv"), 2)),
             original_downmix: Some(FillDownmix::Dolby),
             second: (std::env::temp_dir().join("b.ac3"), 1),
+            video: Some(std::env::temp_dir().join("v w.mkv")),
             stretch_mode: StretchMode::TimeStretch,
             fps_in: "25".into(),
             fps_out: "24000/1001".into(),
@@ -355,6 +370,7 @@ mod tests {
                 cuts: vec![2.0, 5.0 / 3.0 + 4.0, 9.123456789], resume: vec![2.0, 5.0 / 3.0 + 4.0, 9.123456789], head: None, tail: None, offsets: vec![-0.1, 0.25 / 3.0, 1e-9, -2.5],
                 gaps,
                 original_fx: OriginalFx { gain_db: -3.5, drc: true, threshold_db: -30.25, ratio: 4.5, knee_db: 0.0, attack_ms: 0.5, release_ms: 750.0 },
+                pitch_cents: -71.66666666666667,
             },
         }
     }
@@ -393,6 +409,20 @@ mod tests {
     }
 
     #[test]
+    fn the_external_video_is_written_only_when_set_and_old_projects_have_none() {
+        let p = sample();
+        let text = write(&p);
+        let line = format!("video={}\n", abs(p.video.as_ref().unwrap()).display());
+        assert!(text.contains(&line), "{text}");
+        assert_eq!(parse(&text).unwrap().video, p.video);
+        let without = Project { video: None, ..p };
+        let text = write(&without);
+        assert!(!text.contains("video="), "{text}");
+        assert_eq!(parse(&text).unwrap().video, None);
+        assert_eq!(parse(EXAMPLE).unwrap().video, None);
+    }
+
+    #[test]
     fn writes_the_real_join_kind() {
         let gap = GapFill { mode: GapMode::Silence, fade: 0.02, ..GapFill::default() };
         let mut p = sample();
@@ -404,6 +434,7 @@ mod tests {
             offsets: vec![0.1, 0.1 - 0.5000000000000002, 0.1 - 0.5000000000000002 + 0.09999999999999887, 0.0, 0.0],
             gaps: vec![gap; 4],
             original_fx: OriginalFx::default(),
+            pitch_cents: 0.0,
         };
         p.edit.offsets[3] = p.edit.offsets[2] - 1e-10;
         p.edit.offsets[4] = p.edit.offsets[3] + 0.3;
@@ -440,6 +471,7 @@ mod tests {
             original: Some((PathBuf::from("X:\\code\\hdsync\\test\\eng.ec3"), 0)),
             original_downmix: None,
             second: (PathBuf::from("X:\\code\\hdsync\\test\\hun_pal_tempo.wav"), 0),
+            video: None,
             stretch_mode: StretchMode::Resample,
             fps_in: "25".into(),
             fps_out: "24000/1001".into(),
@@ -452,6 +484,7 @@ mod tests {
                 offsets: vec![0.0, -0.5, -0.99625],
                 gaps: vec![GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.005, ..GapFill::default() }; 2],
                 original_fx: OriginalFx::default(),
+                pitch_cents: 0.0,
             },
         }
     }
@@ -557,6 +590,23 @@ cut=3.5037500228732825, 00:00:04.004s, 0.49625, repeat, 0.005, 1
         let wild = EXAMPLE.replace("original_gain_db=0.0", "original_gain_db=99").replace("original_drc=off", "original_drc=on").replace("original_drc_ratio=3.0", "original_drc_ratio=0.2");
         let fx = parse(&wild).unwrap().edit.original_fx;
         assert_eq!((fx.gain_db, fx.drc, fx.ratio), (24.0, true, 1.0));
+    }
+
+    #[test]
+    fn pitch_is_written_only_when_set_and_read_back() {
+        // not written at 0, and a file without the key reads as 0
+        assert!(!EXAMPLE.contains("pitch_cents"));
+        assert!(!write(&example()).contains("pitch_cents"));
+        assert_eq!(parse(EXAMPLE).unwrap().edit.pitch_cents, 0.0);
+        // written and read back exactly
+        let mut p = example();
+        p.edit.pitch_cents = 38.123456789;
+        let text = write(&p);
+        assert!(text.contains("pitch_cents=38.123456789\n"), "{text}");
+        assert_eq!(parse(&text).unwrap().edit.pitch_cents, 38.123456789);
+        // outside the range it is clamped
+        let wild = EXAMPLE.replace("offset=0.0\n", "offset=0.0\npitch_cents=5000\n");
+        assert_eq!(parse(&wild).unwrap().edit.pitch_cents, 1200.0);
     }
 
     const OLD_HDSYNC_FIRST_LINE: &str = "# .hdsync file documentation: https://github.com/pcrlnd/hdsync/blob/main/project_file.md";

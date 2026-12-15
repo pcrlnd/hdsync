@@ -161,6 +161,34 @@ pub fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("hdsync")
 }
 
+/// Sum of the file sizes in `dir`, recursing into subfolders. A missing folder counts as 0.
+pub fn dir_size(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Binary-unit size label: `512 B`, `1.50 KiB`, `12.34 MiB`, `8.89 GiB`, `1.20 TiB`.
+pub fn bytes_label(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{v:.2} {}", UNITS[i])
+}
+
 /// What identifies a file for the cache name: canonical path, length and modified time. Taken once when the
 /// file is opened (on a background thread: it touches the disk) and kept with the track.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -309,6 +337,31 @@ fn le_to_i16(bytes: &[u8], out: &mut Vec<i16>) {
 }
 
 /// Like `start_upfront_id`, taking the file's identity from the disk now.
+#[cfg(test)]
+mod bytes_label_tests {
+    use super::bytes_label;
+
+    #[test]
+    fn units_and_boundaries() {
+        assert_eq!(bytes_label(0), "0 B");
+        assert_eq!(bytes_label(512), "512 B");
+        assert_eq!(bytes_label(1023), "1023 B");
+        assert_eq!(bytes_label(1024), "1.00 KiB");
+        assert_eq!(bytes_label(1536), "1.50 KiB");
+        assert_eq!(bytes_label(1024 * 1024), "1.00 MiB");
+        assert_eq!(bytes_label((12.34 * 1048576.0) as u64 + 1), "12.34 MiB");
+        assert_eq!(bytes_label(1024 * 1024 * 1024), "1.00 GiB");
+        assert_eq!(bytes_label((8.89 * 1073741824.0) as u64 + 1), "8.89 GiB");
+        assert_eq!(bytes_label(1u64 << 40), "1.00 TiB");
+        assert_eq!(bytes_label((1.2 * 1099511627776.0) as u64 + 1), "1.20 TiB");
+    }
+
+    #[test]
+    fn missing_dir_is_zero() {
+        assert_eq!(super::dir_size(std::path::Path::new("/nonexistent/hdsync-x")), 0);
+    }
+}
+
 #[cfg(test)]
 pub fn start_upfront(
     tools: &Tools,

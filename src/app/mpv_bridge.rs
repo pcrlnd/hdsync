@@ -3,6 +3,7 @@
 //! on the sound. While nothing plays, mpv shows the picture at hdsync's position line, and what the user does in
 //! mpv (seeks, steps, pause, play) moves hdsync.
 
+use super::video_window::VideoSource;
 use super::PitchApp;
 use crate::config::VideoPlayer;
 use crate::ffmpeg::VideoInfo;
@@ -206,7 +207,7 @@ impl PitchApp {
     /// The player to show the video with: the setting, the built-in one for a video that only the second track
     /// has and when mpv is not found. `None` while mpv is still being looked for.
     pub(super) fn video_pick_player(&mut self) -> Active {
-        let slot = self.video_slot();
+        let slot = self.video_source().map(|s| s.slot);
         if !self.cfg.video_preview || slot.is_none() {
             self.mpv.missing_told = false;
             return Active::None;
@@ -275,17 +276,17 @@ impl PitchApp {
         self.debug_mpv_frame();
     }
 
-    /// Starts mpv for the original's file, or loads another file into the running one. False: no mpv now.
+    /// Starts mpv for the original's video (its file, or the external video), or loads another file into the running one. False: no mpv now.
     fn mpv_ensure(&mut self) -> bool {
-        let Some(track) = self.tracks[0].as_ref() else {
-            self.mpv.bridge = None;
+        let Some(VideoSource { path, info, .. }) = self.video_source().filter(|s| s.slot == 0) else {
+            if self.tracks[0].is_none() {
+                self.mpv.bridge = None;
+            }
             return false;
         };
-        let path = track.path.clone();
-        let Some(info) = self.vid_info(0) else { return false };
         if let Some(b) = self.mpv.bridge.as_mut() {
             if b.path != path || *b.info != *info {
-                // Another original: loaded into the running mpv, paused, at the position line.
+                // Another original or video: loaded into the running mpv, paused, at the position line.
                 b.client.cancel_scheduled();
                 b.phase = Phase::Idle;
                 let now = b.now();

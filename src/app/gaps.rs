@@ -253,7 +253,7 @@ mod tests {
 
     /// A 110 ms gap between two long segments.
     fn edit(fill: GapFill) -> Edit {
-        Edit { cuts: vec![5.0], resume: vec![5.0], head: None, tail: None, offsets: vec![0.0, -0.110], gaps: vec![fill], original_fx: Default::default() }
+        Edit { cuts: vec![5.0], resume: vec![5.0], head: None, tail: None, offsets: vec![0.0, -0.110], gaps: vec![fill], original_fx: Default::default(), pitch_cents: 0.0 }
     }
 
     #[test]

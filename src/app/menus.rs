@@ -2,10 +2,12 @@
 
 use super::canvas::{format_step, format_time};
 use super::changelog::newer_version;
-use super::{ChangelogState, PitchApp, VERSION};
-use crate::config::{ColorScheme, Envelope, FontChoice, IconStyle, NoteMarks, StretchMode, Theme};
+use super::{ChangelogState, Pick, PitchApp, VERSION};
+use crate::config::{ActionAt, ColorScheme, Envelope, FontChoice, IconStyle, NoteMarks, StretchMode, Theme};
 use crate::fps;
+use crate::history::Kind as EditKind;
 use crate::icons::{self, icon};
+use crate::pitch;
 use crate::source;
 use eframe::egui::{self, Align, Align2, Color32, Layout, Pos2, RichText, Sense, Vec2, WidgetText, text::LayoutJob};
 use std::time::Duration;
@@ -87,6 +89,23 @@ impl PitchApp {
                 if ui.button(rich(icons::FOLDER_OPEN, icons::AMBER, "Open project...", ui)).clicked() {
                     ui.close();
                     self.open_project_dialog();
+                }
+                let has_original = self.tracks[0].is_some();
+                let video = ui.add_enabled(has_original, egui::Button::new(rich(icons::MONITOR, icons::SKY, "Open video for preview...", ui)));
+                let video = if has_original {
+                    video.on_hover_text("A video file of its own for the preview, when the original's audio and video are separate files")
+                } else {
+                    video.on_disabled_hover_text("Open the original first")
+                };
+                if video.clicked() {
+                    ui.close();
+                    self.video_dialog();
+                }
+                if let Some(name) = self.video_external_name() {
+                    if ui.button(rich(icons::FILE_X, icons::ROSE, &format!("Close external video ({name})"), ui)).clicked() {
+                        self.video_close_external();
+                        ui.close();
+                    }
                 }
                 ui.separator();
                 let can_export = self.tracks[1].is_some() && self.exporting.is_none();
@@ -217,9 +236,13 @@ impl PitchApp {
                     let check = egui::Checkbox::new(&mut on, rich(icons::MONITOR, icons::SKY, "Video preview (V)", ui));
                     let r = ui.add_enabled(available || self.cfg.video_preview, check);
                     let r = if available || self.cfg.video_preview {
-                        r.on_hover_text("The picture of the video in mpv (or the built-in window), moving in sync with the sound while playing; the player is chosen in Tools setup")
+                        let text = "The picture of the video in mpv (or the built-in window), moving in sync with the sound while playing; the player is chosen in Tools setup";
+                        match self.video_external_name() {
+                            Some(name) => r.on_hover_text(format!("{text}\nShowing the external video {name}")),
+                            None => r.on_hover_text(text),
+                        }
                     } else {
-                        r.on_disabled_hover_text("No open file has video")
+                        r.on_disabled_hover_text("No open file has video (File > Open video for preview adds a video file for the original)")
                     };
                     if r.changed() {
                         self.set_video_preview(on);
@@ -250,8 +273,14 @@ impl PitchApp {
                 let in_use = self.tools.as_ref().map_or("ffmpeg: not found".to_owned(), |t| t.ffmpeg.display().to_string());
                 ui.label(RichText::new(in_use).small().weak());
                 ui.separator();
-                if ui.button(rich(icons::TRASH, icons::ROSE, "Clear cache folder", ui)).clicked() {
+                self.refresh_cache_size(&ctx, false);
+                let clear_label = match self.cache_size {
+                    Some(n) => format!("Clear cache folder ({})", source::bytes_label(n)),
+                    None => "Clear cache folder".to_owned(),
+                };
+                if ui.button(rich(icons::TRASH, icons::ROSE, &clear_label, ui)).clicked() {
                     self.clear_cache();
+                    self.refresh_cache_size(&ctx, true);
                     ui.close();
                 }
                 ui.label(RichText::new(source::cache_dir().display().to_string()).small().weak());
@@ -288,55 +317,32 @@ impl PitchApp {
     }
 
     pub(super) fn toolbar(&mut self, ui: &mut egui::Ui) {
-        let [stretch_w, edit_w, status_w] = self.toolbar_widths;
+        let [stretch_w, pitch_w, edit_w, status_w] = self.toolbar_widths;
         let avail = ui.available_width();
         let gap = ui.spacing().item_spacing.x * 2.0 + 6.0;
         // Every line is one row of this fixed height (as tall as an fps editor: 2 px inner margin + 1 px
         // stroke on each side), so all items centre on the same line.
         let row_h = ui.spacing().interact_size.y + 6.0;
-        let mut widths = [0.0_f32; 3];
-        if stretch_w + gap + edit_w + 16.0 + status_w <= avail {
-            // One line: stretch, edit, status on the right.
-            let rect = toolbar_row(ui, row_h);
-            let mut left = toolbar_ui(ui, rect, "tb_line1", Layout::left_to_right(Align::Center));
-            widths[0] = Self::measured(&mut left, self, Self::stretch_controls);
-            left.separator();
-            widths[1] = Self::measured(&mut left, self, Self::edit_controls);
-            let mut right = toolbar_ui(ui, rect, "tb_status", Layout::right_to_left(Align::Center));
-            widths[2] = Self::measured(&mut right, self, Self::status);
-        } else if stretch_w + gap + edit_w <= avail {
-            // Stretch and edit on line 1, status on line 2.
-            let rect = toolbar_row(ui, row_h);
-            let mut left = toolbar_ui(ui, rect, "tb_line1", Layout::left_to_right(Align::Center));
-            widths[0] = Self::measured(&mut left, self, Self::stretch_controls);
-            left.separator();
-            widths[1] = Self::measured(&mut left, self, Self::edit_controls);
-            let rect = toolbar_row(ui, row_h);
-            let mut right = toolbar_ui(ui, rect, "tb_status", Layout::right_to_left(Align::Center));
-            widths[2] = Self::measured(&mut right, self, Self::status);
-        } else if edit_w + 16.0 + status_w <= avail {
-            // Line 1: stretch; line 2: edit on the left, status on the right.
-            let rect = toolbar_row(ui, row_h);
-            let mut left = toolbar_ui(ui, rect, "tb_line1", Layout::left_to_right(Align::Center));
-            widths[0] = Self::measured(&mut left, self, Self::stretch_controls);
-            let rect = toolbar_row(ui, row_h);
-            let mut left = toolbar_ui(ui, rect, "tb_line2", Layout::left_to_right(Align::Center));
-            widths[1] = Self::measured(&mut left, self, Self::edit_controls);
-            let mut right = toolbar_ui(ui, rect, "tb_status", Layout::right_to_left(Align::Center));
-            widths[2] = Self::measured(&mut right, self, Self::status);
-        } else {
-            // Stretch, edit, then status (right-aligned), each on its own line.
-            let rect = toolbar_row(ui, row_h);
-            let mut left = toolbar_ui(ui, rect, "tb_line1", Layout::left_to_right(Align::Center));
-            widths[0] = Self::measured(&mut left, self, Self::stretch_controls);
-            let rect = toolbar_row(ui, row_h);
-            let mut left = toolbar_ui(ui, rect, "tb_line2", Layout::left_to_right(Align::Center));
-            widths[1] = Self::measured(&mut left, self, Self::edit_controls);
-            let rect = toolbar_row(ui, row_h);
-            let mut right = toolbar_ui(ui, rect, "tb_status", Layout::right_to_left(Align::Center));
-            widths[2] = Self::measured(&mut right, self, Self::status);
+        let groups: [fn(&mut Self, &mut egui::Ui); 3] = [Self::stretch_controls, Self::pitch_button, Self::edit_controls];
+        let (lines, status_inline) = flow(&[stretch_w, pitch_w, edit_w], status_w, avail, gap);
+        let mut widths = [0.0_f32; 4];
+        let mut rect = egui::Rect::NOTHING;
+        for (n, line) in lines.iter().enumerate() {
+            rect = toolbar_row(ui, row_h);
+            let mut left = toolbar_ui(ui, rect, &format!("tb_line{n}"), Layout::left_to_right(Align::Center));
+            for (k, &g) in line.iter().enumerate() {
+                if k > 0 {
+                    left.separator();
+                }
+                widths[g] = Self::measured(&mut left, self, groups[g]);
+            }
         }
-        if (0..3).any(|i| (widths[i] - self.toolbar_widths[i]).abs() > 0.5) {
+        if !status_inline {
+            rect = toolbar_row(ui, row_h);
+        }
+        let mut right = toolbar_ui(ui, rect, "tb_status", Layout::right_to_left(Align::Center));
+        widths[3] = Self::measured(&mut right, self, Self::status);
+        if (0..4).any(|i| (widths[i] - self.toolbar_widths[i]).abs() > 0.5) {
             self.toolbar_widths = widths;
             ui.ctx().request_repaint();
         }
@@ -407,6 +413,120 @@ impl PitchApp {
         }
     }
 
+    /// The pitch button after the ratio: shows the pitch setting of the second track and opens a popup (it stays open
+    /// while you edit in it and closes on a click outside, Esc or the button again). Greyed out in Time-stretch mode,
+    /// which keeps the pitch.
+    fn pitch_button(&mut self, ui: &mut egui::Ui) {
+        let (mode, cents) = (self.cfg.stretch_mode, self.edit.pitch_cents);
+        let (fps_in, fps_out) = (&self.cfg.input_fps, &self.cfg.output_fps);
+        let text = pitch::button_text(mode, cents, self.ratio);
+        let tip = pitch::hover_text(mode, cents, self.ratio, fps_in, fps_out);
+        let stay_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        ui.add_enabled_ui(mode != StretchMode::TimeStretch, |ui| {
+            egui::containers::menu::MenuButton::new(rich(icons::MUSIC, icons::VIOLET, &text, ui))
+                .config(stay_open)
+                .ui(ui, |ui| self.pitch_popup(ui))
+                .0
+                .on_hover_text(&tip)
+                .on_disabled_hover_text(&tip);
+        });
+    }
+
+    /// The contents of the pitch popup: the setting as cents and as percentages (all edit the same value), Reset and
+    /// Match pitch to original.
+    fn pitch_popup(&mut self, ui: &mut egui::Ui) {
+        let resample = self.cfg.stretch_mode == StretchMode::Resample;
+        let ratio = self.ratio;
+        let cents = self.edit.pitch_cents;
+        let mut new = cents;
+        ui.label(RichText::new("Pitch of second track").strong());
+        let grid = egui::Grid::new("pitch_grid").num_columns(2).show(ui, |ui| {
+            let limit = pitch::LIMIT_CENTS;
+            let mut c = cents;
+            ui.label("sox pitch");
+            if ui.add(egui::DragValue::new(&mut c).speed(0.1).fixed_decimals(2).range(-limit..=limit).suffix(" cents")).changed() {
+                new = pitch::clamp_cents(c);
+            }
+            ui.end_row();
+            let (lo, hi) = (pitch::percent(-limit), pitch::percent(limit));
+            let mut p = pitch::percent(cents);
+            ui.label(if resample { "% compared to the resampled sound" } else { "% change" });
+            if ui.add(egui::DragValue::new(&mut p).speed(0.01).fixed_decimals(2).range(lo..=hi).suffix("%")).changed() {
+                new = pitch::cents_from_percent(p);
+            }
+            ui.end_row();
+            if resample {
+                let (lo, hi) = (pitch::total_percent(-limit, ratio), pitch::total_percent(limit, ratio));
+                let mut t = pitch::total_percent(cents, ratio);
+                ui.label("% compared to original speed");
+                if ui.add(egui::DragValue::new(&mut t).speed(0.01).fixed_decimals(2).range(lo..=hi).suffix("%")).changed() {
+                    new = pitch::cents_from_total_percent(t, ratio);
+                }
+                ui.end_row();
+            }
+        });
+        if pitch::suggests_time_stretch(self.cfg.stretch_mode, new, ratio) {
+            // Wraps to the width of the grid, so the popup does not grow for it.
+            ui.scope(|ui| {
+                ui.set_max_width(grid.response.rect.width());
+                let note = icons::prefixed(icons::TRIANGLE_ALERT, "About the original pitch: you should probably switch to Time-stretch");
+                ui.add(egui::Label::new(RichText::new(note).color(icons::YELLOW)).wrap());
+            });
+        }
+        if super::canvas::popup_button(ui, "Reset".into(), cents != 0.0).on_hover_text("Sets the pitch back to 0").clicked() {
+            self.record_new(EditKind::Pitch);
+            self.edit.pitch_cents = 0.0;
+        } else if new != cents {
+            // A drag is one undo step, a typed value or a click on its own.
+            if ui.ctx().input(|i| i.pointer.any_down()) {
+                self.record_held(EditKind::Pitch);
+            } else {
+                self.record_new(EditKind::Pitch);
+            }
+            self.edit.pitch_cents = new;
+        }
+        if ui.ctx().input(|i| i.pointer.any_released()) {
+            self.end_gesture();
+        }
+        ui.separator();
+        self.match_pitch_button(ui);
+    }
+
+    /// "Match pitch to original (T)" at the bottom of the pitch popup. The popup stays open.
+    fn match_pitch_button(&mut self, ui: &mut egui::Ui) {
+        let blocker = self.pitch_blocker();
+        let text = if self.pitch_matching.is_some() { "Matching pitch\u{2026}" } else { "Match pitch to original (T)" };
+        let response = super::canvas::popup_button(ui, rich(icons::MUSIC, icons::VIOLET, text, ui), blocker.is_none());
+        let response = match blocker {
+            Some(why) => response.on_disabled_hover_text(why),
+            None => response.on_hover_text(
+                "Measures the pitch difference of the two tracks around a time (where you click, the mouse or the position line, \
+                 see the Mode button), over the range a search looks at, and sets the pitch of the second track to match the original",
+            ),
+        };
+        if response.clicked() {
+            self.press_pick(Pick::MatchPitch);
+        }
+    }
+
+    /// The "Mode" popup: where C, S and T act. Stays open while you choose.
+    fn mode_button(&mut self, ui: &mut egui::Ui) {
+        egui::containers::menu::MenuButton::new(rich(icons::MOUSE_POINTER_CLICK, icons::AMBER, "Mode", ui)).config(stay_open_menu()).ui(ui, |ui| {
+            let at = &mut self.cfg.action_at;
+            ui.radio_value(at, ActionAt::Click, "Action where you click")
+                .on_hover_text("C, S and T: click in the comparison where to cut, search or match the pitch (Esc cancels)");
+            ui.radio_value(at, ActionAt::Mouse, "Action at mouse position")
+                .on_hover_text("C, S and T act at once at the mouse (at the position line when the mouse is not over the comparison)");
+            ui.radio_value(at, ActionAt::Position, "Action at position line")
+                .on_hover_text("C, S and T act at once at the position line");
+            if *at != ActionAt::Click {
+                self.pick = None;
+            }
+        })
+        .0
+        .on_hover_text("Where C, S and T act");
+    }
+
     fn edit_controls(&mut self, ui: &mut egui::Ui) {
         let n = self.edit.cuts.len();
         let text = match n {
@@ -415,32 +535,24 @@ impl PitchApp {
             n => format!("Export ({n} cuts)"),
         };
         let can_export = self.tracks[1].is_some() && self.exporting.is_none();
+        let applied = pitch::applied_cents(self.cfg.stretch_mode, self.edit.pitch_cents);
+        let pitched = if applied != 0.0 { format!(", pitch {applied:+.2}") } else { String::new() };
         let how = match self.cfg.stretch_mode {
-            StretchMode::Resample => format!("stretched with sox speed {:.6}", self.ratio),
+            StretchMode::Resample => format!("stretched with sox speed {:.6}{}", self.ratio, pitched),
             StretchMode::TimeStretch => format!("stretched with sox tempo {:.6}", self.ratio),
+            StretchMode::Untouched if applied != 0.0 => format!("not stretched, pitch shifted with sox pitch {applied:+.2}"),
             StretchMode::Untouched => "not stretched".to_owned(),
         };
-        let by_position = self.cfg.cut_at == crate::config::CutAt::Position;
-        let cut_btn = egui::Button::new(rich(icons::SCISSORS, icons::AMBER, "Cut", ui)).selected(self.cut_mode);
-        let tip = if by_position {
-            "C: cuts the second track at the position line, into segments that can be moved separately"
-        } else {
-            "C: cut mode. Click in the comparison to cut the second track there into segments that can be moved separately (Esc leaves cut mode)"
+        let cut_btn = egui::Button::new(rich(icons::SCISSORS, icons::AMBER, "Cut", ui)).selected(self.pick == Some(Pick::Cut));
+        let tip = match self.cfg.action_at {
+            ActionAt::Click => "C: click in the comparison to cut the second track there into segments that can be moved separately (Esc cancels)",
+            ActionAt::Mouse => "C: cuts the second track at the mouse (at the position line when the mouse is not over the comparison), into segments that can be moved separately",
+            ActionAt::Position => "C: cuts the second track at the position line, into segments that can be moved separately",
         };
         if ui.add_enabled(self.tracks[1].is_some(), cut_btn).on_hover_text(tip).clicked() {
-            self.toggle_cut_mode();
+            self.press_pick(Pick::Cut);
         }
-        // Stays open while you edit things in it; closes on a click outside, Esc or the button again.
-        let stay_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-        egui::containers::menu::MenuButton::new(icon(icons::SLIDERS, icons::AMBER)).config(stay_open).ui(ui, |ui| {
-            ui.radio_value(&mut self.cfg.cut_at, crate::config::CutAt::Click, "Cut where you click")
-                .on_hover_text("C or the scissors button switch to the cut tool; one click cuts there");
-            ui.radio_value(&mut self.cfg.cut_at, crate::config::CutAt::Position, "Cut at the position line")
-                .on_hover_text("C or the scissors button cut at once at the position line");
-            if self.cfg.cut_at == crate::config::CutAt::Position {
-                self.cut_mode = false;
-            }
-            ui.separator();
+        egui::containers::menu::MenuButton::new(icon(icons::SLIDERS, icons::AMBER)).config(stay_open_menu()).ui(ui, |ui| {
             ui.label(RichText::new("New gaps default").strong())
                 .on_hover_text("How the gaps of new cuts are filled; each gap can be changed by clicking its label");
             let last = self.cfg.gap_default == crate::config::GapDefault::Last;
@@ -456,7 +568,8 @@ impl PitchApp {
             });
         })
         .0
-        .on_hover_text("How C and the scissors button cut");
+        .on_hover_text("How new cuts are filled");
+        self.mode_button(ui);
         let hover = format!(
             "Audio and project (Ctrl+E): writes the second track from its original file, {how}, with its segments placed as shown (gaps are filled as set for each gap, overlaps are crossfaded), in the format set in the export window (WAV, FLAC, AC-3, E-AC-3, AAC or Opus, optionally normalized), with a .hdsync project file next to it. Project only (Ctrl+Shift+E): writes just the project file, which can be opened again"
         );
@@ -563,6 +676,11 @@ impl PitchApp {
                 ui.label("searching");
                 ui.spinner();
             }
+            if self.pitch_matching.is_some() {
+                ui.add_space(8.0);
+                ui.label("matching pitch");
+                ui.spinner();
+            }
             let mut cancel = false;
             let mut open_tools = false;
             if let Some(job) = &self.exporting {
@@ -605,7 +723,10 @@ impl PitchApp {
                     }
                 }
                 (None, None) => {
-                    ui.label(RichText::new("F1: keyboard shortcuts").weak());
+                    match self.pick {
+                        Some(pick) => ui.label(pick.hint()),
+                        None => ui.label(RichText::new("F1: keyboard shortcuts").weak()),
+                    };
                 }
             });
             if open_tools {
@@ -617,6 +738,11 @@ impl PitchApp {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
     }
+}
+
+/// Menu button config: stays open while you edit things in it; closes on a click outside, Esc or the button again.
+fn stay_open_menu() -> egui::containers::menu::MenuConfig {
+    egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 }
 
 fn fps_editor(ui: &mut egui::Ui, id: &str, caption: &str, text: &mut String, hint: &str) -> bool {
@@ -664,6 +790,31 @@ fn fps_editor(ui: &mut egui::Ui, id: &str, caption: &str, text: &mut String, hin
     changed
 }
 
+/// Spacing between the last group of a line and the right-aligned status.
+const STATUS_SPACING: f32 = 16.0;
+
+/// Breaks the toolbar groups (by width, in order) into lines: a group goes on the current line while it fits
+/// (`gap` between groups), otherwise it starts a new line; a group wider than `avail` still gets a line of its own.
+/// The bool says whether the status fits right-aligned on the last line (otherwise it gets a line of its own).
+fn flow(widths: &[f32], status_w: f32, avail: f32, gap: f32) -> (Vec<Vec<usize>>, bool) {
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    let mut used = 0.0_f32;
+    for (i, &w) in widths.iter().enumerate() {
+        match lines.last_mut() {
+            Some(line) if used + gap + w <= avail => {
+                line.push(i);
+                used += gap + w;
+            }
+            _ => {
+                lines.push(vec![i]);
+                used = w;
+            }
+        }
+    }
+    let inline = lines.is_empty() || used + STATUS_SPACING + status_w <= avail;
+    (lines, inline)
+}
+
 /// Allocates a full-width toolbar row of fixed height.
 fn toolbar_row(ui: &mut egui::Ui, row_h: f32) -> egui::Rect {
     ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover()).0
@@ -672,4 +823,36 @@ fn toolbar_row(ui: &mut egui::Ui, row_h: f32) -> egui::Rect {
 /// A ui filling `rect`, whose items centre on the rect's middle.
 fn toolbar_ui(ui: &mut egui::Ui, rect: egui::Rect, salt: &str, layout: Layout) -> egui::Ui {
     ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(rect).layout(layout))
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::flow;
+
+    #[test]
+    fn all_on_one_line() {
+        assert_eq!(flow(&[100.0, 50.0, 200.0], 80.0, 600.0, 10.0), (vec![vec![0, 1, 2]], true));
+    }
+
+    #[test]
+    fn pitch_moves_next_to_edit() {
+        // 100 + 10 + 50 = 160 fits, + 10 + 200 = 370 does not; pitch + edit never fit together with stretch.
+        assert_eq!(flow(&[100.0, 50.0, 200.0], 80.0, 300.0, 10.0).0, vec![vec![0, 1], vec![2]]);
+        assert_eq!(flow(&[200.0, 50.0, 40.0], 20.0, 250.0, 10.0), (vec![vec![0], vec![1, 2]], true));
+    }
+
+    #[test]
+    fn edit_wraps_alone() {
+        assert_eq!(flow(&[100.0, 50.0, 200.0], 20.0, 250.0, 10.0), (vec![vec![0, 1], vec![2]], true));
+    }
+
+    #[test]
+    fn status_on_its_own_line() {
+        assert_eq!(flow(&[100.0, 50.0, 40.0], 80.0, 220.0, 10.0), (vec![vec![0, 1, 2]], false));
+    }
+
+    #[test]
+    fn group_wider_than_window() {
+        assert_eq!(flow(&[100.0, 500.0, 40.0], 80.0, 300.0, 10.0), (vec![vec![0], vec![1], vec![2]], true));
+    }
 }

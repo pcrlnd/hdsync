@@ -1,7 +1,7 @@
 //! Keyboard, mouse-zoom and drag-and-drop handling.
 
 use super::canvas::{freq_span, freq_window};
-use super::{PitchApp, SearchStep};
+use super::{Pick, PitchApp, SearchStep};
 use crate::history::Kind as EditKind;
 use crate::config::{Envelope, PlayMode, StepUnit};
 use crate::playback::Which;
@@ -96,9 +96,11 @@ impl PitchApp {
             } else if is(Key::R) && !ctrl {
                 self.cfg.stretch_mode = self.cfg.stretch_mode.next();
             } else if is(Key::S) {
-                self.start_search(if ctrl { SearchStep::Sample } else if shift { SearchStep::Millisecond } else { SearchStep::View });
+                self.press_pick(Pick::Search(if ctrl { SearchStep::Sample } else if shift { SearchStep::Millisecond } else { SearchStep::View }));
+            } else if is(Key::T) && !ctrl && !shift && !modifiers.alt {
+                self.press_pick(Pick::MatchPitch);
             } else if is(Key::C) && !ctrl {
-                if shift { self.select_segment(self.shift_target()); self.align_with_previous() } else { self.toggle_cut_mode() }
+                if shift { self.select_segment(self.shift_target()); self.align_with_previous() } else { self.press_pick(Pick::Cut) }
             } else if is(Key::Backspace) {
                 self.jump_to_cut();
             } else if is(Key::Delete) {
@@ -118,7 +120,7 @@ impl PitchApp {
                     // Escape cancels a pane drag and nothing else.
                     d.cancelled = true;
                 } else {
-                    self.cut_mode = false;
+                    self.pick = None;
                     self.stop_play();
                 }
             } else if is(Key::Space) {

@@ -10,8 +10,7 @@ use crate::video::{self, Frame, Platform, Spec, Stream};
 use crate::ffmpeg::{self, VideoInfo};
 use crossbeam_channel::Receiver;
 use eframe::egui::{self, Color32, Key, Pos2, Rect, TextureHandle, TextureOptions, Vec2, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId};
-#[cfg(debug_assertions)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +22,22 @@ enum Probe {
     None,
     Pending(Receiver<Result<Option<VideoInfo>, String>>),
     Done(Option<Arc<VideoInfo>>),
+}
+
+/// A video file of its own that takes the place of the original's video (see `ffmpeg::probe_video_external`).
+struct External {
+    path: PathBuf,
+    info: Arc<VideoInfo>,
+}
+
+/// The file being probed after it was chosen as the external video.
+type ExternalJob = Receiver<(PathBuf, Result<Option<VideoInfo>, String>)>;
+
+/// The video that is shown: the file, its info and the track whose timeline its pictures follow.
+pub(super) struct VideoSource {
+    pub slot: usize,
+    pub path: PathBuf,
+    pub info: Arc<VideoInfo>,
 }
 
 /// The pictures of one file.
@@ -67,6 +82,9 @@ pub(super) struct PlayWait {
 
 pub(super) struct VideoUi {
     probes: [Probe; 2],
+    /// The external video of the original, once probed.
+    external: Option<External>,
+    external_job: Option<ExternalJob>,
     runtime: Option<Runtime>,
     shown: Shown,
     texture: Option<TextureHandle>,
@@ -90,6 +108,8 @@ impl VideoUi {
     pub fn new() -> Self {
         Self {
             probes: [Probe::None, Probe::None],
+            external: None,
+            external_job: None,
             runtime: None,
             shown: Shown::default(),
             texture: None,
@@ -116,6 +136,21 @@ fn still_after_stop(had_stream: bool, has_picture: bool) -> bool {
 /// The moment of a wanted still: the one it was asked for, else the position line when it is made.
 fn still_moment(asked: Option<f64>, pos: f64) -> f64 {
     asked.unwrap_or(pos)
+}
+
+/// The track whose timeline the video follows: the original's with an external video, else the first track that
+/// has video (the original's, then the second track's).
+fn video_slot_of(external: bool, has_video: [bool; 2]) -> Option<usize> {
+    if external { Some(0) } else { (0..2).find(|&s| has_video[s]) }
+}
+
+/// The text for the message bar when an external video was set.
+fn external_text(path: &Path) -> String {
+    format!("Video for the preview: {}", file_name(path))
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 const VIEWPORT: &str = "hdsync_video";
@@ -166,9 +201,84 @@ impl PitchApp {
         self.vid.probes[slot] = Probe::Pending(rx);
     }
 
-    /// The tracks were swapped: their videos go with them.
+    /// The tracks were swapped: their videos go with them; the external video belonged to the old original and is
+    /// closed.
     pub(super) fn video_swap(&mut self) {
         self.vid.probes.swap(0, 1);
+        if self.video_close_external() {
+            self.info("The external video was closed with the swap");
+        }
+    }
+
+    /// The file dialog of File > Open video for preview.
+    pub(super) fn video_dialog(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Open video for the preview").add_filter("Video", super::VIDEO_EXTENSIONS).add_filter("All files", &["*"]);
+        if !self.cfg.last_dir.is_empty() && Path::new(&self.cfg.last_dir).is_dir() {
+            dialog = dialog.set_directory(&self.cfg.last_dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.video_choose(path);
+        }
+    }
+
+    /// Probes `path` in the background; `video_poll_probes` makes it the external video when it has a picture.
+    fn video_choose(&mut self, path: PathBuf) {
+        let Some(tools) = self.tools.clone() else {
+            self.error("ffmpeg was not found, so files cannot be opened.");
+            return;
+        };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = ffmpeg::probe_video_external(&tools, &path);
+            let _ = tx.send((path, result));
+            ctx.request_repaint();
+        });
+        self.vid.external_job = Some(rx);
+    }
+
+    /// Takes in the answer of `video_choose`.
+    fn video_poll_external(&mut self) {
+        let Some(rx) = &self.vid.external_job else { return };
+        let (path, result) = match rx.try_recv() {
+            Ok(r) => r,
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.vid.external_job = None;
+                return;
+            }
+        };
+        self.vid.external_job = None;
+        match result {
+            Ok(Some(info)) => self.video_set_external(path, info),
+            Ok(None) => self.error(format!("{}: no video stream in this file", path.display())),
+            Err(e) => self.error(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// Makes `path` the video of the preview in place of the original's own. The players switch over at once.
+    pub(super) fn video_set_external(&mut self, path: PathBuf, info: VideoInfo) {
+        if let Some(dir) = path.parent() {
+            self.cfg.last_dir = dir.to_string_lossy().into_owned();
+        }
+        self.info(external_text(&path));
+        self.vid.external = Some(External { path, info: Arc::new(info) });
+    }
+
+    /// Forgets the external video; false when there was none.
+    pub(super) fn video_close_external(&mut self) -> bool {
+        self.vid.external_job = None;
+        self.vid.external.take().is_some()
+    }
+
+    /// The external video's file.
+    pub(super) fn video_external_path(&self) -> Option<&Path> {
+        self.vid.external.as_ref().map(|e| e.path.as_path())
+    }
+
+    /// The name of the external video's file, for the menus.
+    pub(super) fn video_external_name(&self) -> Option<String> {
+        self.video_external_path().map(file_name)
     }
 
     /// Forgets the video of `slot` (the track was closed).
@@ -177,6 +287,7 @@ impl PitchApp {
     }
 
     fn video_poll_probes(&mut self) {
+        self.video_poll_external();
         for slot in 0..2 {
             let Probe::Pending(rx) = &self.vid.probes[slot] else { continue };
             match rx.try_recv() {
@@ -204,14 +315,21 @@ impl PitchApp {
         }
     }
 
-    /// The track whose video is shown: the original's, else the second track's.
-    pub(super) fn video_slot(&self) -> Option<usize> {
-        (0..2).find(|&s| matches!(self.vid.probes[s], Probe::Done(Some(_))) && self.tracks[s].is_some())
+    /// The video that is shown: the external one, else the original's, else the second track's.
+    pub(super) fn video_source(&self) -> Option<VideoSource> {
+        let has = |s: usize| matches!(self.vid.probes[s], Probe::Done(Some(_))) && self.tracks[s].is_some();
+        let external = self.vid.external.as_ref().filter(|_| self.tracks[0].is_some());
+        let slot = video_slot_of(external.is_some(), [has(0), has(1)])?;
+        if let Some(e) = external {
+            return Some(VideoSource { slot, path: e.path.clone(), info: e.info.clone() });
+        }
+        let info = self.vid_info(slot)?;
+        Some(VideoSource { slot, path: self.tracks[slot].as_ref()?.path.clone(), info })
     }
 
-    /// Some open file has video.
+    /// Some video can be shown.
     pub(super) fn video_available(&self) -> bool {
-        self.video_slot().is_some()
+        self.video_source().is_some()
     }
 
     fn video_probing(&self) -> bool {
@@ -230,12 +348,9 @@ impl PitchApp {
 
     /// Makes the pictures match the setting and the files.
     fn video_sync_runtime(&mut self) {
-        let want = if self.vid.active == Active::Builtin { self.video_slot() } else { None };
-        let have = self.vid.runtime.as_ref().map(|r| (r.slot, r.info.clone()));
-        let same = match (want, &have) {
-            (Some(s), Some((hs, hi))) => {
-                s == *hs && matches!(&self.vid.probes[s], Probe::Done(Some(i)) if Arc::ptr_eq(i, hi)) && self.tracks[s].as_ref().is_some_and(|t| t.path == self.vid.runtime.as_ref().unwrap().spec.path)
-            }
+        let want = if self.vid.active == Active::Builtin { self.video_source() } else { None };
+        let same = match (&want, &self.vid.runtime) {
+            (Some(w), Some(r)) => w.slot == r.slot && Arc::ptr_eq(&w.info, &r.info) && w.path == r.spec.path,
             (None, None) => true,
             _ => false,
         };
@@ -249,11 +364,10 @@ impl PitchApp {
         self.vid.shown = Shown::default();
         self.vid.uploaded = None;
         self.vid.texture = None;
-        let (Some(slot), Some(tools)) = (want, self.tools.as_ref()) else { return };
-        let Probe::Done(Some(info)) = &self.vid.probes[slot] else { return };
-        let Some(track) = self.tracks[slot].as_ref() else { return };
-        let spec = Spec { ffmpeg: tools.ffmpeg.clone(), path: track.path.clone(), info: info.clone(), out: video::out_size(info), platform: Platform::current(), decoding: self.cfg.video_decoding, epoch: video::epoch() };
-        self.vid.runtime = Some(Runtime { slot, info: info.clone(), spec, stream: None, still_wanted: Some(None), still: None, startup: Duration::ZERO });
+        let (Some(source), Some(tools)) = (want, self.tools.as_ref()) else { return };
+        let (slot, info) = (source.slot, source.info);
+        let spec = Spec { ffmpeg: tools.ffmpeg.clone(), path: source.path, info: info.clone(), out: video::out_size(&info), platform: Platform::current(), decoding: self.cfg.video_decoding, epoch: video::epoch() };
+        self.vid.runtime = Some(Runtime { slot, info, spec, stream: None, still_wanted: Some(None), still: None, startup: Duration::ZERO });
     }
 
     /// The decoding setting changed while a video is open: what failed or was picked is forgotten, the picture is
@@ -455,6 +569,8 @@ impl PitchApp {
         if let (true, Some(p), true) = (self.vid.debug.active() && self.vid.debug.mode.as_deref() != Some("bridge"), self.vid.debug.fixed_pos, !self.vid.debug.cont_ran) {
             self.pos = p;
         }
+        #[cfg(debug_assertions)]
+        self.debug_extvideo();
         self.video_poll_probes();
         self.mpv_search_poll();
         self.vid.active = self.video_pick_player();
@@ -728,6 +844,8 @@ pub(super) struct DebugVideo {
     stopped: Option<(Instant, Option<i64>)>,
     /// The last line saying what the hook waits for.
     last_beat: Instant,
+    /// HDSYNC_DEBUG_EXTVIDEO: the external video to set once the original is open.
+    ext_video: Option<PathBuf>,
     /// `bridge` mode: the scripted user of mpv.
     pub(super) script: super::mpv_bridge::debug::Script,
 }
@@ -746,6 +864,7 @@ impl DebugVideo {
             cont_ran: false,
             stopped: None,
             last_beat: Instant::now(),
+            ext_video: std::env::var_os("HDSYNC_DEBUG_EXTVIDEO").map(PathBuf::from),
             script: Default::default(),
         }
     }
@@ -802,6 +921,20 @@ impl PitchApp {
         self.vid.debug.diffs.push(shown - src);
     }
 
+    /// HDSYNC_DEBUG_EXTVIDEO: sets the external video as soon as the files given on the command line are open.
+    fn debug_extvideo(&mut self) {
+        if self.vid.debug.ext_video.is_some() && self.tracks[0].is_some() && !self.opening_busy() {
+            if let Some(path) = self.vid.debug.ext_video.take() {
+                self.video_choose(path);
+            }
+        }
+    }
+
+    /// The hook's external video is still to come.
+    fn debug_extvideo_pending(&self) -> bool {
+        self.vid.debug.ext_video.is_some() || self.vid.external_job.is_some()
+    }
+
     fn debug_video(&mut self, ctx: &egui::Context) {
         let Some(mode) = self.vid.debug.mode.clone() else { return };
         // cont:SECS plays until stopped for SECS seconds (then as play:SECS:stop).
@@ -809,7 +942,7 @@ impl PitchApp {
             Some(r) => (format!("play:{r}:stop"), true),
             None => (mode, false),
         };
-        let loaded = !self.opening_busy() && self.tracks.iter().flatten().all(|t| t.progress.as_ref().is_none_or(|p| p.is_finished()));
+        let loaded = !self.opening_busy() && !self.debug_extvideo_pending() && self.tracks.iter().flatten().all(|t| t.progress.as_ref().is_none_or(|p| p.is_finished()));
         let ready = loaded && self.debug_picture_ready();
         if ready && self.vid.debug.first_picture.is_none() {
             self.vid.debug.first_picture = Some(Instant::now());
@@ -989,6 +1122,16 @@ mod tests {
         assert_eq!(upload_mode_from(Some("lift")), m(false, true));
         assert_eq!(upload_mode_from(None), m(true, true));
         assert_eq!(upload_mode_from(Some("x")), m(true, true));
+    }
+
+    #[test]
+    fn the_external_video_takes_the_place_of_the_originals() {
+        assert_eq!(video_slot_of(true, [false, true]), Some(0));
+        assert_eq!(video_slot_of(true, [true, true]), Some(0));
+        assert_eq!(video_slot_of(false, [true, true]), Some(0));
+        assert_eq!(video_slot_of(false, [false, true]), Some(1));
+        assert_eq!(video_slot_of(false, [false, false]), None);
+        assert_eq!(external_text(Path::new("/x/y/a.mkv")), "Video for the preview: a.mkv");
     }
 
     #[test]

@@ -79,9 +79,17 @@ impl View {
         second_time(self.mode, self.ratio, t, offset)
     }
 
-    /// How many source samples go into one FFT window, relative to its length.
+    /// How many source samples go into one FFT window, relative to its length: the factor the second track's
+    /// pitch is moved by when heard (Resample's speed, and the pitch setting in Resample and Untouched mode).
     pub fn squeeze(&self, track: usize) -> f64 {
-        if track == 1 && self.mode == StretchMode::Resample { self.ratio } else { 1.0 }
+        if track != 1 {
+            return 1.0;
+        }
+        let pitch = crate::pitch::applied_factor(self.mode, self.edit.pitch_cents);
+        match self.mode {
+            StretchMode::Resample => self.ratio * pitch,
+            _ => pitch,
+        }
     }
 
     /// Timeline time of column `c` out of `cols`.
@@ -837,6 +845,26 @@ mod tests {
         [Some(a), Some(b)]
     }
 
+    #[test]
+    fn squeeze_follows_the_heard_pitch() {
+        let mut v = mem_view(0.0);
+        v.ratio = 0.96;
+        let p = 2f64.powf(100.0 / 1200.0);
+        for (mode, cents, want) in [
+            (StretchMode::Resample, 0.0, 0.96),
+            (StretchMode::Resample, 100.0, 0.96 * p),
+            (StretchMode::Untouched, 0.0, 1.0),
+            (StretchMode::Untouched, 100.0, p),
+            // Time-stretch keeps the setting but does not apply it.
+            (StretchMode::TimeStretch, 100.0, 1.0),
+        ] {
+            v.mode = mode;
+            v.edit.pitch_cents = cents;
+            assert_eq!(v.squeeze(1), want, "{mode:?} {cents}");
+            assert_eq!(v.squeeze(0), 1.0);
+        }
+    }
+
     fn mem_view(pos: f64) -> View {
         View {
             pos,
@@ -878,7 +906,7 @@ mod tests {
         let mut view = mem_view(1.0);
         let fill = GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.1, ..GapFill::default() };
         // Gap from 1.0 s to 1.5 s; the copy is read with offset -0.6 s.
-        view.edit = Edit { cuts: vec![1.0], resume: vec![1.0], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default() };
+        view.edit = Edit { cuts: vec![1.0], resume: vec![1.0], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![fill], original_fx: Default::default(), pitch_cents: 0.0 };
         let src = tracks[1].as_ref().unwrap();
         let parts = column_parts(&view, 1, 1.25, src.as_ref(), None, None);
         assert_eq!(parts.len(), 1);
@@ -918,7 +946,7 @@ mod tests {
         use crate::cut::{GapFill, GapMode};
         let tracks = mem_tracks();
         let fill = GapFill { mode: GapMode::Original, crossfade: 0.2, ..GapFill::default() };
-        let edit = Edit { cuts: vec![8.0], resume: vec![8.0], head: None, tail: None, offsets: vec![0.0, -1.0], gaps: vec![fill], original_fx: Default::default() };
+        let edit = Edit { cuts: vec![8.0], resume: vec![8.0], head: None, tail: None, offsets: vec![0.0, -1.0], gaps: vec![fill], original_fx: Default::default(), pitch_cents: 0.0 };
         let render_with = |tracks: &Tracks, shown: [bool; 2]| {
             let mut req = hidden_req(8.5, 100, tracks, shown);
             req.view.edit = edit.clone();

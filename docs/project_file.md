@@ -37,6 +37,7 @@ Lines starting with `#`, empty lines and unknown keys are ignored. Spaces around
 - `original`, `original_stream`: absolute path and audio stream number of the original track. Left out when there is no original.
 - `original_downmix`: `ffmpeg` or `dolby` (optional): how the original's channels are brought to the second track's when it has more of them (ffmpeg's `-ac N`, or the Dolby coefficients). A project without it makes hdsync ask when it is needed.
 - `second`, `second_stream`: the same for the second track.
+- `video`: absolute path of the external video for the preview (optional, only written when one is set, see the Video preview section of the [manual](manual.md)). It takes the place of the original's own video. If the file is missing when the project is opened, the message bar says so and the rest of the project opens normally. Older projects have none.
 - `stretch_mode`: `resample`, `time-stretch` or `untouched`.
 - `fps_in`, `fps_out`: the input and output frame rates as typed in the toolbar (`25`, `24000/1001`).
 - `pos`: position of the position line, in seconds, on the second track (the input).
@@ -44,6 +45,8 @@ Lines starting with `#`, empty lines and unknown keys are ignored. Spaces around
 - `original_gain_db`: gain in dB (-24 to 24, default `0.0`) of the original track, applied after the compressor: heard whenever the original plays, and used for every gap filled from it.
 - `original_drc`: `on` or `off` (default `off`): the dynamic range compressor of the original.
 - `original_drc_threshold_db` (-60 to 0, default `-24.0`), `original_drc_ratio` (1 to 20, default `3.0`, meaning ratio:1), `original_drc_knee_db` (0 to 24, default `6.0`), `original_drc_attack_ms` (0.1 to 200, default `10.0`), `original_drc_release_ms` (10 to 2000, default `200.0`): the compressor's settings. Like the gain they are heard whenever the original plays, and used for every gap filled from it, in playback and in the export. The compressor listens to the original's mono mixdown.
+
+- `pitch_cents`: the pitch shift of the second track in cents (-1200 to 1200, written only when it is not `0`; a file without it reads as 0). It is what sox's `pitch` effect takes and is used in Resample and Untouched mode (the export runs `sox speed <factor> pitch <cents>`, or `sox pitch <cents>`); Time-stretch keeps the value but does not apply it. Values outside the range are clamped. Versions before 0.18.0 ignore the key and play without the shift.
 
 The seven `original_*` keys are optional: a file without them (written by an older version) opens with the defaults. Values outside the ranges are clamped.
 

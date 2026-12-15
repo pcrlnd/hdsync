@@ -796,6 +796,7 @@ mod tests {
             offsets: vec![0.0, -3.0],
             gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.0, crossfade: 0.2, repeat_crossfade: 0.01, repeats: 1 }],
             original_fx: OriginalFx::default(),
+            pitch_cents: 0.0,
         };
         let cut = |x: &[f32]| -> Vec<f32> {
             let (a, b) = (20 * RATE as usize, 23 * RATE as usize);
@@ -822,6 +823,7 @@ mod tests {
             offsets: vec![0.0, -3.0],
             gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.0, crossfade: 0.2, repeat_crossfade: 0.01, repeats: 1 }],
             original_fx: OriginalFx::default(),
+            pitch_cents: 0.0,
         };
         let r = usable_ranges(&edit, StretchMode::Untouched, 1.0, 100.0, 100.0);
         assert_eq!(r.len(), 2, "{r:?}");
@@ -839,6 +841,7 @@ mod tests {
             offsets: vec![0.0; 3],
             gaps: vec![silence; 2],
             original_fx: OriginalFx::default(),
+            pitch_cents: 0.0,
         };
         let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
         // The middle segment deleted, a gap of 20 s: neither it nor the gap is used.

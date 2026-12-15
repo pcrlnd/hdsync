@@ -1,6 +1,6 @@
 //! The spectrogram canvas (ruler, axes, level meter, overview bar, labels, controls) and its helpers.
 
-use super::{PitchApp, RenderKey};
+use super::{Pick, PitchApp, RenderKey};
 use super::menus::rich;
 use crate::config::{Config, NoteMarks, PlayMode, StepUnit};
 use crate::playback::Which;
@@ -66,13 +66,39 @@ fn nice_step(target: f64) -> f64 {
     [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * base).find(|s| *s >= target * 0.9999).unwrap_or(10.0 * base)
 }
 
+/// A length of time for the label of the range a search compares: "5.1 s", or "40 ms" below a second.
+fn format_span(seconds: f64) -> String {
+    if seconds < 1.0 { format!("{:.0} ms", seconds * 1000.0) } else { format!("{seconds:.1} s") }
+}
+
 /// Rounded box behind the track labels and the decoding indicator.
 fn paint_label_box(painter: &egui::Painter, rect: Rect, light: bool) {
+    paint_label_box_faded(painter, rect, light, 1.0);
+}
+
+/// `paint_label_box` with all its alpha multiplied by `opacity` (0 to 1).
+fn paint_label_box_faded(painter: &egui::Painter, rect: Rect, light: bool, opacity: f32) {
     let bg = if light { Color32::from_white_alpha(215) } else { Color32::from_black_alpha(170) };
-    painter.rect_filled(rect, 5.0, bg);
+    painter.rect_filled(rect, 5.0, bg.gamma_multiply(opacity));
     if light {
-        painter.rect_stroke(rect, 5.0, Stroke::new(1.0, Color32::from_black_alpha(40)), egui::StrokeKind::Inside);
+        painter.rect_stroke(rect, 5.0, Stroke::new(1.0, Color32::from_black_alpha(40).gamma_multiply(opacity)), egui::StrokeKind::Inside);
     }
+}
+
+/// A full-width, centred button with the normal button look for the contents of a popup (menu popups draw buttons
+/// without a frame).
+pub(super) fn popup_button(ui: &mut egui::Ui, label: egui::WidgetText, enabled: bool) -> egui::Response {
+    ui.scope(|ui| {
+        let normal = ui.ctx().global_style();
+        let style = ui.style_mut();
+        style.spacing.button_padding = normal.spacing.button_padding;
+        style.visuals.widgets.inactive = normal.visuals.widgets.inactive;
+        style.visuals.widgets.hovered = normal.visuals.widgets.hovered;
+        style.visuals.widgets.active = normal.visuals.widgets.active;
+        let button = egui::Button::new((egui::Atom::grow(), label, egui::Atom::grow())).frame(true);
+        ui.add_enabled(enabled, button)
+    })
+    .inner
 }
 
 pub(super) fn step_seconds(zoom: i32) -> f64 {
@@ -441,12 +467,12 @@ impl PitchApp {
             .filter(|p| area.contains(*p))
             .map(|p| view.pos + ((p.x - area.left()) as f64 * ppp as f64 - (cols / 2) as f64) * view.step);
         // Mouse: drag moves the picture, Shift+drag moves the second track.
-        self.mouse_input(ui, &response, blocked || self.cut_mode, area, cols, ppp, &view);
-        // Cut mode: one click cuts at the clicked time.
-        if self.cut_mode && response.clicked_by(egui::PointerButton::Primary) {
+        self.mouse_input(ui, &response, blocked || self.pick.is_some(), area, cols, ppp, &view);
+        // An action waits for a click: the click does it at the clicked time.
+        if let Some(pick) = self.pick.filter(|_| response.clicked_by(egui::PointerButton::Primary)) {
             if let Some(p) = response.interact_pointer_pos().filter(|p| area.contains(*p)) {
                 let c = (p.x - area.left()) as f64 * ppp as f64;
-                self.cut_at(view.pos + (c - (cols / 2) as f64) * view.step);
+                self.click_pick(pick, view.pos + (c - (cols / 2) as f64) * view.step);
             }
         }
         self.sync_edit();
@@ -626,39 +652,31 @@ impl PitchApp {
             }
         }
 
-        // Cut mode: crosshair and a preview line at the mouse.
-        if self.cut_mode {
+        // An action waits for a click: crosshair, the range it compares and a preview line at the mouse.
+        if let Some(pick) = self.pick {
             if let Some(p) = response.hover_pos().filter(|p| area.contains(*p)) {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                 // Keep the note line clear while the pointer is in the note tick strip.
                 if !note_strip_hover {
-                    let c = if light { Color32::from_rgb(0xC2, 0x41, 0x0C) } else { icons::AMBER };
-                    painter.line_segment([Pos2::new(p.x, area.top()), Pos2::new(p.x, area.bottom())], Stroke::new(1.0, c));
                     let col = (p.x - area.left()) as f64 * ppp as f64;
                     let t = view.pos + (col - (cols / 2) as f64) * view.step;
-                    let galley = painter.layout_no_wrap(icons::prefixed(icons::SCISSORS, &format_time(t, true)), small.clone(), c);
-                    let x = if p.x + 8.0 + galley.size().x + 6.0 > area.right() { p.x - 8.0 - galley.size().x - 6.0 } else { p.x + 8.0 };
-                    let r = Rect::from_min_size(Pos2::new(x, p.y - galley.size().y - 8.0), galley.size() + Vec2::new(6.0, 2.0));
-                    paint_label_box(&painter, r, light);
-                    painter.galley(r.min + Vec2::new(3.0, 1.0), galley, c);
+                    let span = self.pick_span(pick);
+                    Self::paint_pick_preview(&painter, area, pick, span, t, p, 1.0, &time_x, &small, light);
                 }
             }
         }
 
         // Position line (playhead) and the search range.
         self.paint_position_lines(&painter, area, &col_x, cols, light);
-        if let Some((centre, t0)) = self.search_flash {
+        if let Some((centre, span, t0, pick)) = self.search_flash {
             let age = t0.elapsed().as_secs_f32();
             if age >= 1.0 {
                 self.search_flash = None;
             } else {
-                let c = icons::VIOLET.gamma_multiply(1.0 - age);
-                for side in [-256.0, 256.0] {
-                    let x = time_x(centre + side * view.step);
-                    if x > area.left() && x < area.right() {
-                        painter.add(egui::Shape::dashed_line(&[Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.5, c), 4.0, 4.0));
-                    }
-                }
+                // The same highlight as while the action waited for the click, fading out.
+                let h = small.size + 4.0;
+                let p = Pos2::new(time_x(centre), area.top() + h + 8.0);
+                Self::paint_pick_preview(&painter, area, pick, Some(span), centre, p, 1.0 - age, &time_x, &small, light);
                 ctx.request_repaint();
             }
         }
@@ -789,7 +807,7 @@ impl PitchApp {
             self.end_gesture();
         }
         if response.hover_pos().is_some_and(|p| area.contains(p)) {
-            let (scroll, zoom, shift, notches) = ui.input(|i| {
+            let (scroll, zoom, shift, plain, notches) = ui.input(|i| {
                 // egui has no raw scroll delta, so read the wheel events directly.
                 // Shift may turn vertical wheel motion into horizontal, so sum both axes.
                 let mut notches = 0.0f32;
@@ -803,7 +821,7 @@ impl PitchApp {
                         };
                     }
                 }
-                (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift, notches)
+                (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift, !i.modifiers.any(), notches)
             });
             let anchor = response.hover_pos().map(|p| ((p.x - area.left()) * ppp) as f64);
             if zoom != 1.0 {
@@ -816,6 +834,9 @@ impl PitchApp {
                     self.zoom_at(-1, anchor, cols);
                     self.zoom_accum += 0.12;
                 }
+            } else if plain && self.pick.is_some_and(Pick::uses_window) {
+                // An action waits for a click: the plain wheel resizes the range it will compare.
+                self.resize_search_window(notches);
             } else if shift {
                 // Shift+wheel zooms the time axis, one level per notch.
                 if notches != 0.0 {
@@ -1204,6 +1225,48 @@ impl PitchApp {
                 }
             }
             painter.text(Pos2::new(full.left() + 4.0, env_rect.top() + 2.0), Align2::LEFT_TOP, "dB", small.clone(), weak);
+    }
+
+    /// The highlight of an action: the range it compares (`span`, search and pitch match), a line at `p.x` (the time
+    /// `t`) and a label with the action's icon, the time and the range length. Drawn at the mouse while the action
+    /// waits for a click (`opacity` 1) and fading out after it ran (`opacity` from 1 to 0).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_pick_preview(painter: &egui::Painter, area: Rect, pick: Pick, span: Option<f64>, t: f64, p: Pos2, opacity: f32, time_x: &dyn Fn(f64) -> f32, font: &FontId, light: bool) {
+        let c = match (pick, light) {
+            (Pick::Cut, true) => Color32::from_rgb(0xC2, 0x41, 0x0C),
+            (Pick::Cut, false) => icons::AMBER,
+            (Pick::Search(_), true) => Color32::from_rgb(0x0E, 0x74, 0x90),
+            (Pick::Search(_), false) => icons::CYAN,
+            (Pick::MatchPitch, true) => Color32::from_rgb(0x6D, 0x28, 0xD9),
+            (Pick::MatchPitch, false) => icons::VIOLET,
+        }
+        .gamma_multiply(opacity);
+        let base = c;
+        if let Some(span) = span {
+            let (x0, x1) = (time_x(t - span / 2.0).max(area.left()), time_x(t + span / 2.0).min(area.right()));
+            if x1 > x0 {
+                painter.rect_filled(Rect::from_min_max(Pos2::new(x0, area.top()), Pos2::new(x1, area.bottom())), 0.0, base.gamma_multiply(0.12));
+            }
+            for ex in [time_x(t - span / 2.0), time_x(t + span / 2.0)] {
+                if ex >= area.left() && ex <= area.right() {
+                    painter.line_segment([Pos2::new(ex, area.top()), Pos2::new(ex, area.bottom())], Stroke::new(1.0, c));
+                }
+            }
+        }
+        if p.x >= area.left() && p.x <= area.right() {
+            painter.line_segment([Pos2::new(p.x, area.top()), Pos2::new(p.x, area.bottom())], Stroke::new(1.0, c));
+        }
+        let mut text = format_time(t, true);
+        if let Some(span) = span {
+            text = format!("{text} \u{b7} {}", format_span(span));
+        }
+        let galley = painter.layout_no_wrap(icons::prefixed(pick.icon(), &text), font.clone(), c);
+        let x = if p.x + 8.0 + galley.size().x + 6.0 > area.right() { p.x - 8.0 - galley.size().x - 6.0 } else { p.x + 8.0 };
+        let r = Rect::from_min_size(Pos2::new(x, p.y - galley.size().y - 8.0), galley.size() + Vec2::new(6.0, 2.0));
+        if r.right() >= area.left() && r.left() <= area.right() {
+            paint_label_box_faded(painter, r, light, opacity);
+            painter.galley(r.min + Vec2::new(3.0, 1.0), galley, c);
+        }
     }
 
     fn paint_position_lines(&self, painter: &egui::Painter, area: Rect, col_x: &dyn Fn(f64) -> f32, cols: usize, light: bool) {
@@ -1702,19 +1765,7 @@ impl PitchApp {
         let blocker = self.match_blocker();
         let text = if self.matching.is_some() { "Matching\u{2026}" } else { "Match to second track" };
         let label = rich(icons::GAUGE, icons::GREEN, text, ui);
-        // Menu popups draw buttons without frame: restore the normal button look, centred, full width.
-        let response = ui
-            .scope(|ui| {
-                let normal = ui.ctx().global_style();
-                let style = ui.style_mut();
-                style.spacing.button_padding = normal.spacing.button_padding;
-                style.visuals.widgets.inactive = normal.visuals.widgets.inactive;
-                style.visuals.widgets.hovered = normal.visuals.widgets.hovered;
-                style.visuals.widgets.active = normal.visuals.widgets.active;
-                let button = egui::Button::new((egui::Atom::grow(), label, egui::Atom::grow())).frame(true);
-                ui.add_enabled(blocker.is_none(), button)
-            })
-            .inner;
+        let response = popup_button(ui, label, blocker.is_none());
         ui.add_space(4.0);
         let response = match blocker {
             Some(why) => response.on_disabled_hover_text(why),

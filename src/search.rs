@@ -5,8 +5,28 @@ use crate::spectrum::{self, Column, ColumnCache};
 use rayon::prelude::*;
 use std::sync::Arc;
 
-/// Columns of the first track that are compared (centred on the position).
-const WINDOW: usize = 512;
+/// Default number of columns of the first track that are compared (centred on the clicked time or position). The
+/// pitch match and the flash that shows the range use the same span of time. The wheel changes it while an action
+/// waits for a click (`Config::search_window_columns`).
+pub(crate) const WINDOW: usize = 512;
+/// Smallest and largest number of columns the wheel allows.
+pub(crate) const MIN_WINDOW: usize = 64;
+pub(crate) const MAX_WINDOW: usize = 4096;
+
+/// The seconds a search (and a pitch match) looks at with `columns` columns of `step` seconds.
+pub(crate) fn span_seconds(columns: usize, step: f64) -> f64 {
+    columns as f64 * step
+}
+
+/// `columns` limited to the allowed range.
+pub(crate) fn clamp_window(columns: usize) -> usize {
+    columns.clamp(MIN_WINDOW, MAX_WINDOW)
+}
+
+/// The window after `notches` wheel notches (positive: larger), each one a factor of 1.25.
+pub(crate) fn step_window(columns: usize, notches: i32) -> usize {
+    clamp_window((columns as f64 * 1.25f64.powi(notches)).round() as usize)
+}
 /// Largest shift tried in each direction, in columns.
 const RANGE: usize = 256;
 /// Frequency bands compared per column.
@@ -41,7 +61,7 @@ pub struct SearchResult {
 }
 
 /// Finds how much to add to the offset (seconds), searching in steps of `step`.
-pub fn run(cache: &ColumnCache, tracks: &Tracks, view: &View, step: f64) -> Result<SearchResult, String> {
+pub fn run(cache: &ColumnCache, tracks: &Tracks, view: &View, step: f64, window: usize) -> Result<SearchResult, String> {
     let (Some(a), Some(b)) = (&tracks[0], &tracks[1]) else {
         return Err("open two tracks first".into());
     };
@@ -63,14 +83,14 @@ pub fn run(cache: &ColumnCache, tracks: &Tracks, view: &View, step: f64) -> Resu
             })
             .collect::<Vec<_>>()
     };
-    let f1 = column_features(0, a, WINDOW);
-    let f2 = column_features(1, b, WINDOW + 2 * RANGE);
+    let f1 = column_features(0, a, window);
+    let f2 = column_features(1, b, window + 2 * RANGE);
 
     let errors: Vec<u64> = (0..=2 * RANGE)
         .into_par_iter()
         .map(|p| {
             let mut e = 0u64;
-            for j in 0..WINDOW {
+            for j in 0..window {
                 let x = &f1[j];
                 let y = &f2[j + p];
                 let mut s = 0u32;
@@ -91,7 +111,7 @@ pub fn run(cache: &ColumnCache, tracks: &Tracks, view: &View, step: f64) -> Resu
         .unwrap_or((RANGE, 0));
     Ok(SearchResult {
         delta: (best as f64 - RANGE as f64) * step,
-        error: best_error as f64 / (WINDOW * BANDS) as f64,
+        error: best_error as f64 / (window * BANDS) as f64,
     })
 }
 
@@ -132,13 +152,13 @@ mod tests {
         for mode in [StretchMode::Resample, StretchMode::TimeStretch, StretchMode::Untouched] {
             view.mode = mode;
             view.edit.offsets[0] = 0.0;
-            let r = run(&cache, &tracks, &view, 0.010).unwrap();
+            let r = run(&cache, &tracks, &view, 0.010, WINDOW).unwrap();
             view.edit.offsets[0] += r.delta;
-            let r = run(&cache, &tracks, &view, 0.010).unwrap();
+            let r = run(&cache, &tracks, &view, 0.010, WINDOW).unwrap();
             view.edit.offsets[0] += r.delta;
             rows.push((format!("{mode:?}"), view.edit.offsets[0], r.error));
             if mode == StretchMode::Resample {
-                let r = run(&cache, &tracks, &view, 0.001).unwrap();
+                let r = run(&cache, &tracks, &view, 0.001, WINDOW).unwrap();
                 rows.push(("Resample (1 ms step)".into(), view.edit.offsets[0] + r.delta, r.error));
             }
         }
@@ -150,5 +170,17 @@ mod tests {
         let others = [&rows[2], &rows[3]];
         assert!(others.iter().all(|r| resample.2 < r.2), "Resample error is not the lowest");
         assert!(resample.1.abs() < 0.05, "Resample offset too large: {}", resample.1);
+    }
+
+    #[test]
+    fn window_steps_and_clamps() {
+        assert_eq!(step_window(512, 0), 512);
+        assert_eq!(step_window(512, 1), 640);
+        assert_eq!(step_window(512, -1), 410);
+        assert_eq!(step_window(512, 100), MAX_WINDOW);
+        assert_eq!(step_window(512, -100), MIN_WINDOW);
+        assert_eq!(clamp_window(0), MIN_WINDOW);
+        assert_eq!(clamp_window(10_000), MAX_WINDOW);
+        assert_eq!(span_seconds(512, 0.01), 5.12);
     }
 }
