@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 description = "Compare the pitch and speed of two audio tracks on an overlaid spectrogram"
 repository = "https://github.com/pcrlnd/hdsync"
+license = "MIT"
 readme = "README.md"
 publish = false
 
