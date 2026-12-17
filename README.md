@@ -1,11 +1,6 @@
 [![builds](https://img.shields.io/github/actions/workflow/status/pcrlnd/hdsync/build.yaml?logo=github&style=flat-square)](https://github.com/pcrlnd/hdsync/actions/workflows/build.yaml)
 [![github_release](https://img.shields.io/github/v/release/pcrlnd/hdsync?logo=github&color=70920c&style=flat-square)](https://github.com/pcrlnd/hdsync/releases)
 [![license](https://img.shields.io/github/license/pcrlnd/hdsync?color=blueviolet&style=flat-square)](https://github.com/pcrlnd/hdsync/blob/main/LICENSE)
-\
-[![commits](https://img.shields.io/github/last-commit/pcrlnd/hdsync?color=355ab8&logo=github&style=flat-square)](https://github.com/pcrlnd/hdsync/commits/main)
-[![open_issues](https://img.shields.io/github/issues/pcrlnd/hdsync?color=718bcd&logo=github&style=flat-square)](https://github.com/pcrlnd/hdsync/issues)
-[![closed_issues](https://img.shields.io/github/issues-closed/pcrlnd/hdsync?color=253e80&logo=github&style=flat-square)](https://github.com/pcrlnd/hdsync/issues?q=is%3Aissue+is%3Aclosed)
-\
 [![name](https://img.shields.io/badge/platform-win%20%7C%20linux%20%7C%20osx-eeeeee?style=flat-square)](https://github.com/pcrlnd/hdsync)
 <hr>
 
