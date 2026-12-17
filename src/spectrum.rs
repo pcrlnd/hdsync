@@ -4,7 +4,7 @@ use crate::source::SampleSource;
 use realfft::RealFftPlanner;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub struct Column {
     /// Bin magnitudes divided by their mean (compare2's per-column scaling).
@@ -18,11 +18,62 @@ pub struct Column {
 /// (about -62 dBFS). Quieter columns get darker instead of being boosted.
 const FLOOR_RMS: f32 = 8.0e-4;
 
-/// FFT length: the power of two closest to `window_ms` at `rate`.
+/// The window that looked sharpest at each zoom: it shrinks by 1/sqrt(2) per zoom step (proportional to the
+/// square root of the step), 40 ms at 1.25 ms/px.
+const FOLLOW_ZOOM_REF_WINDOW_MS: f64 = 40.0;
+const FOLLOW_ZOOM_REF_STEP_MS: f64 = 1.25;
+
+/// The FFT window used at `step` seconds per column. With `follows`, the zoom alone sets a cap,
+/// `FOLLOW_ZOOM_REF_WINDOW_MS` * sqrt(step / `FOLLOW_ZOOM_REF_STEP_MS`), snapped to the nearest of
+/// `FFT_WINDOW_CHOICES` (so 10 ms is the floor); the window is the setting or that cap, whichever is shorter,
+/// so it is always one of the choices.
+pub fn effective_window_ms(setting: f32, step: f64, follows: bool) -> f32 {
+    if !follows {
+        return setting;
+    }
+    let step_ms = step * 1000.0;
+    let cap = (FOLLOW_ZOOM_REF_WINDOW_MS * (step_ms / FOLLOW_ZOOM_REF_STEP_MS).sqrt()) as f32;
+    setting.min(crate::config::nearest_fft_window(cap))
+}
+
+/// FFT length: the even length closest to `window_ms` at `rate` whose only prime factors are 2, 3 and 5
+/// (fast with rustfft), within 64..=32768. This keeps the View menu's window choices distinct.
 pub fn fft_size(rate: u32, window_ms: f32) -> usize {
-    let target = (rate as f32 * window_ms / 1000.0).max(64.0);
-    let exp = target.log2().round() as u32;
-    (1usize << exp).clamp(128, 1 << 15)
+    let target = rate as f64 * window_ms as f64 / 1000.0;
+    nearest_smooth_even(target).clamp(64, 1 << 15)
+}
+
+/// The even 5-smooth number nearest to `target` (the smaller on a tie).
+fn nearest_smooth_even(target: f64) -> usize {
+    static LIST: OnceLock<Vec<usize>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let limit = 1usize << 17;
+        let mut v = Vec::new();
+        let mut p2 = 2usize;
+        while p2 <= limit {
+            let mut p3 = p2;
+            while p3 <= limit {
+                let mut p5 = p3;
+                while p5 <= limit {
+                    v.push(p5);
+                    p5 *= 5;
+                }
+                p3 *= 3;
+            }
+            p2 *= 2;
+        }
+        v.sort_unstable();
+        v
+    });
+    let i = list.partition_point(|&x| (x as f64) < target);
+    match (i.checked_sub(1).map(|j| list[j]), list.get(i).copied()) {
+        (Some(lo), Some(hi)) => {
+            if target - lo as f64 <= hi as f64 - target { lo } else { hi }
+        }
+        (Some(lo), None) => lo,
+        (None, Some(hi)) => hi,
+        (None, None) => 2,
+    }
 }
 
 thread_local! {
@@ -183,5 +234,86 @@ impl ColumnCache {
         self.map.lock().unwrap().map.retain(|k, _| k.source != id);
         self.waves.forget(id);
         self.envelopes.forget(id);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{effective_window_ms, fft_size, nearest_smooth_even};
+
+    use crate::config::FFT_WINDOW_CHOICES as CHOICES;
+
+    #[test]
+    fn smooth_even_nearest() {
+        assert_eq!(nearest_smooth_even(1008.0), 1000);
+        assert_eq!(nearest_smooth_even(2064.0), 2048);
+        assert_eq!(nearest_smooth_even(4080.0), 4096);
+        // Tie between 1000 and 1024 is 1012: the smaller wins.
+        assert_eq!(nearest_smooth_even(1012.0), 1000);
+        assert_eq!(nearest_smooth_even(1012.1), 1024);
+        assert_eq!(nearest_smooth_even(1.0), 2);
+    }
+
+    #[test]
+    fn sizes_48k() {
+        let got: Vec<usize> = CHOICES.iter().map(|&ms| fft_size(48000, ms)).collect();
+        assert_eq!(got, [480, 960, 1440, 1920, 2880, 3840, 4800, 5760]);
+    }
+
+    #[test]
+    fn sizes_44k() {
+        let got: Vec<usize> = CHOICES.iter().map(|&ms| fft_size(44100, ms)).collect();
+        assert_eq!(got, [432, 864, 1296, 1728, 2592, 3456, 4374, 5184]);
+    }
+
+    #[test]
+    fn sizes_clamped() {
+        assert_eq!(fft_size(48000, 0.1), 64);
+        assert_eq!(fft_size(192000, 120.0), 23040);
+        assert_eq!(fft_size(192000, 1000.0), 32768);
+    }
+
+    #[test]
+    fn menu_choices_distinct() {
+        for rate in [44100, 48000, 96000] {
+            let mut v: Vec<usize> = CHOICES.iter().map(|&ms| fft_size(rate, ms)).collect();
+            assert!(v.iter().all(|n| n % 2 == 0), "{rate}");
+            v.dedup();
+            assert_eq!(v.len(), 8, "{rate}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn window_follows_zoom() {
+        let step = |zoom: i32| 0.010 * 2f64.powi(-zoom);
+        let at = |setting: f32, z: i32| effective_window_ms(setting, step(z), true);
+        let row = |setting: f32| (0..=8).map(|z| at(setting, z)).collect::<Vec<f32>>();
+        assert_eq!(row(40.0), [40.0, 40.0, 40.0, 40.0, 30.0, 20.0, 10.0, 10.0, 10.0]);
+        for z in -3..=3 {
+            assert_eq!(at(40.0, z), 40.0, "40 ms zoom {z}");
+        }
+        assert_eq!(effective_window_ms(40.0, 0.08, true), 40.0);
+        for z in 4..=8 {
+            assert_eq!(at(30.0, z), at(40.0, z), "zoom {z}");
+        }
+        for z in -3..=3 {
+            assert_eq!(at(30.0, z), 30.0, "30 ms zoom {z}");
+        }
+        assert_eq!(&row(120.0)[..3], [120.0, 80.0, 60.0]);
+        assert_eq!(row(120.0), [120.0, 80.0, 60.0, 40.0, 30.0, 20.0, 10.0, 10.0, 10.0]);
+        assert_eq!(at(120.0, -3), 120.0);
+        for z in -8..=8 {
+            assert_eq!(at(10.0, z), 10.0, "10 ms zoom {z}");
+        }
+        assert_eq!(effective_window_ms(40.0, 0.00001, true), 10.0);
+        for z in -8..=8 {
+            for setting in CHOICES {
+                let got = at(setting, z);
+                assert!(CHOICES.contains(&got), "{setting} ms zoom {z}: {got}");
+            }
+        }
+        // Off: always the setting.
+        assert_eq!(effective_window_ms(40.0, 0.0001, false), 40.0);
+        assert_eq!(effective_window_ms(120.0, step(0), false), 120.0);
     }
 }

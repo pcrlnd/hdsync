@@ -40,7 +40,8 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `freq_scroll` | Position of the visible frequency window, 0 (low end) to 1 | `0` |
 | `max_frequency` | Highest frequency shown, in Hz | `8000` |
 | `note_marks` | Music note names with ticks at the right of the spectrogram: `a440` (A4 = 440 Hz), `a432` (A4 = 432 Hz) or `off` | `a440` |
-| `fft_window_ms` | FFT window length in ms | `43.0` |
+| `fft_window_ms` | FFT window length in ms (10, 20, 30, 40, 60, 80, 100 or 120; 2 and 5 from older configs become 10) | `40.0` |
+| `fft_window_follows_zoom` | Cap the FFT window by the time zoom (40 ms at 1.25 ms/px, then 30, 20 and 10 ms further in, always one of the window choices; longer windows already shorten at coarser zoom): more time detail, less frequency detail | `true` |
 | `show_position_line` | Draw the position line at the centre of the comparison area | `true` |
 | `step_unit` | Unit of `move_steps`: `columns` or `ms` | `columns` |
 | `move_steps` | Steps of Left / Right, Up / Down, PgUp / PgDn and [ / ] | `[1, 10, 100, 1000]` |

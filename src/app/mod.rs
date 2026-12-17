@@ -10,7 +10,7 @@ use crate::render::{self, Renderer, View};
 use crate::pitch;
 use crate::search;
 use crate::source::{self, FileId, PcmSource, Progress, SampleSource};
-use crate::spectrum::ColumnCache;
+use crate::spectrum::{self, ColumnCache};
 use crate::update;
 use crate::fps;
 use crate::match_fx;
@@ -37,6 +37,14 @@ mod video_window;
 mod windows;
 
 use canvas::{freq_window, step_seconds};
+
+/// The later of the two tracks' ends; an unknown end (`None`) is ignored.
+fn timeline_end(orig: Option<f64>, second_end: Option<f64>) -> Option<f64> {
+    match (orig, second_end) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
 use changelog::{fetch_changelog, newer_version};
 use opening::Opening;
 use video_window::VideoUi;
@@ -286,6 +294,8 @@ pub struct PitchApp {
     applied_scale: u32,
     applied_font: FontChoice,
     zoom_accum: f32,
+    /// Fractional wheel notches / pinch left over for the frequency zoom beside the picture.
+    freq_zoom_accum: f32,
     last_area: Option<(Rect, usize)>,
     /// Which tracks the picture shows (the user hides one with the eye on its label, H or the View menu); not saved.
     shown: [bool; 2],
@@ -490,6 +500,7 @@ impl PitchApp {
             applied_scale: cfg_scale,
             applied_font: cfg_font,
             zoom_accum: 0.0,
+            freq_zoom_accum: 0.0,
             last_area: None,
             shown: [true, true],
             vid: VideoUi::new(),
@@ -603,8 +614,15 @@ impl PitchApp {
         step_seconds(self.cfg.zoom)
     }
 
+    /// The timeline's end: the later of the original's end and the second track's end as heard (its delay, the
+    /// stretch mode and ratio, a deleted tail).
     fn timeline_len(&self) -> Option<f64> {
-        self.tracks[0].as_ref().or(self.tracks[1].as_ref()).and_then(Track::duration)
+        let orig = self.tracks[0].as_ref().and_then(Track::duration);
+        let second = self.tracks[1]
+            .as_ref()
+            .and_then(Track::duration)
+            .map(|len| canvas::track_bounds(&self.edit, self.cfg.stretch_mode, self.ratio, len).1);
+        timeline_end(orig, second)
     }
 
     /// The custom scheme's colours: original, overlap, second track.
@@ -617,6 +635,11 @@ impl PitchApp {
         scheme.sample_colors(light, self.custom_colors())
     }
 
+    /// The FFT window in ms at the current zoom (see `spectrum::effective_window_ms`).
+    fn effective_window_ms(&self) -> f32 {
+        spectrum::effective_window_ms(self.cfg.fft_window_ms, self.step(), self.cfg.fft_window_follows_zoom)
+    }
+
     fn view(&self) -> View {
         let (u_lo, u_hi) = freq_window(self.cfg.freq_zoom, self.cfg.freq_scroll);
         View {
@@ -627,7 +650,7 @@ impl PitchApp {
             ratio: self.ratio,
             fmax: self.cfg.max_frequency as f64,
             log_freq: self.cfg.log_frequency,
-            window_ms: self.cfg.fft_window_ms,
+            window_ms: self.effective_window_ms(),
             brightness: self.cfg.brightness,
             envelope: self.cfg.envelope,
             scheme: self.cfg.color_scheme,
@@ -2055,6 +2078,15 @@ impl Drop for SlowFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_end_is_the_later_known_end() {
+        assert_eq!(timeline_end(Some(10.0), None), Some(10.0));
+        assert_eq!(timeline_end(None, Some(7.0)), Some(7.0));
+        assert_eq!(timeline_end(Some(10.0), Some(7200.0)), Some(7200.0));
+        assert_eq!(timeline_end(Some(10.0), Some(7.0)), Some(10.0));
+        assert_eq!(timeline_end(None, None), None);
+    }
 
     #[test]
     fn keys_in_each_action_mode() {

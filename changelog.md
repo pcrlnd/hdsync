@@ -1,3 +1,11 @@
+# hdsync 0.20.0 - 2026.12.17.:
+- View > FFT window: the choices are 10, 20, 30, 40, 60, 80, 100 and 120 ms (were 21, 32, 43, 64, 85 and 128), the default is 40 ms (was 43); a saved window that is no longer offered moves to the nearest choice (43 to 40); every choice is a different window: the size was rounded to a power of two, so some were the same (32 ms was 43 ms at 48 kHz), now it is the nearest fast FFT length (factors 2, 3 and 5 only), e.g. 1920 samples for 40 ms at 48 kHz
+- the status area shows the FFT window in use next to the time per pixel (e.g. "40 ms FFT", or the shortened one while zoomed in)
+- View > FFT window: "Shorter FFT window when zoomed in" (on by default): the zoom caps the spectrogram's window at the menu choice that looked the sharpest there: 40 ms at 1.25 ms/px, then 30, 20 and 10 ms further in, and 60, 80 and 120 ms further out, so 30 and 40 ms both give 20 ms at 0.31 ms/px and the 60 ... 120 ms windows already shorten at 5 ... 2.5 ms/px, so onsets and cuts get sharper in time instead of staying smeared over the whole window; frequency detail is lower then; the level meter and the delay search follow it; the menu shows the window in use, e.g. "40 ms (now 20 ms)"
+- the timeline ends where the later track ends (the second track as heard, with its delay and stretch), not always at the original's end: a longer second track can be scrolled, played and reached with End and 1 ... 9 to its end
+- toolbar: the Cut button is removed (C cuts); the cut settings button has the scissors icon instead of the sliders and lights up while C waits for a click
+- the mouse wheel left and right of the spectrogram (the Hz gutter and the scrollbar / note column) scrolls the frequency axis by a fifth of the visible range per notch, however far it is zoomed in (the scrollbar's wheel did a fixed pixel step); Ctrl+wheel there zooms the frequency axis around the mouse
+
 # hdsync 0.19.0 - 2026.12.15.:
 - the comparison shows a thin dashed line in each track's colour where its audio starts and ends on the timeline (the second track's with its delay and stretch; a hidden track has none); the dashes are 20% line and 80% gap, and the second track's are shifted by half, so both show when they fall on the same place
 - the 0 key goes to the start (like Home), so 0 ... 9 go to 0%, 10% ... 90%; it went to the end before

@@ -214,6 +214,14 @@ impl PitchApp {
         };
     }
 
+    /// Vertical zoom by `by` steps keeping the frequency at `anchor_frac` of the visible window fixed
+    /// (0 = its low-frequency edge, 1 = the high one).
+    pub(super) fn freq_zoom_at(&mut self, by: i32, anchor_frac: f64) {
+        let (z, s) = super::canvas::freq_zoom_anchored(self.cfg.freq_zoom, self.cfg.freq_scroll, by, anchor_frac);
+        self.cfg.freq_zoom = z;
+        self.cfg.freq_scroll = s;
+    }
+
     fn key_zoom(&mut self, ctx: &egui::Context, by: i32) {
         let ppp = ctx.pixels_per_point();
         // The pointer of the video window is not over the main picture.

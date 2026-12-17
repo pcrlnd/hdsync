@@ -59,6 +59,37 @@ fn freq_scroll_from_offset(off: f32, travel: f32, low_at_top: bool) -> f64 {
     if low_at_top { t } else { 1.0 - t }
 }
 
+/// Fraction of the visible window one wheel notch scrolls the frequency axis.
+const FREQ_WHEEL_STEP: f64 = 0.2;
+
+/// New `freq_scroll` after `notches` wheel notches (positive = wheel up) at `zoom`: the window moves by
+/// 20% of its own span per notch, towards higher frequencies for wheel up (towards lower ones with
+/// `low_at_top`), clamped to the axis. Zoom 0 shows everything and does not scroll.
+pub(super) fn freq_scroll_by_notches(zoom: i32, scroll: f64, notches: f64, low_at_top: bool) -> f64 {
+    let span = freq_span(zoom);
+    if span >= 1.0 {
+        return scroll;
+    }
+    let dir = if low_at_top { -1.0 } else { 1.0 };
+    let lo = (scroll.clamp(0.0, 1.0) * (1.0 - span) + dir * notches * FREQ_WHEEL_STEP * span).clamp(0.0, 1.0 - span);
+    (lo / (1.0 - span)).clamp(0.0, 1.0)
+}
+
+/// Zoom by `by` steps (limits 0 to 10) keeping the frequency at `anchor_frac` of the visible window fixed;
+/// `anchor_frac` runs from the low-frequency edge of the window (0) to the high one (1). Returns (zoom, scroll).
+pub(super) fn freq_zoom_anchored(zoom: i32, scroll: f64, by: i32, anchor_frac: f64) -> (i32, f64) {
+    let (lo, _) = freq_window(zoom, scroll);
+    let frac = anchor_frac.clamp(0.0, 1.0);
+    let anchor = lo + frac * freq_span(zoom);
+    let new_zoom = (zoom + by).clamp(0, 10);
+    let span = freq_span(new_zoom);
+    if span >= 1.0 {
+        return (new_zoom, 0.0);
+    }
+    let new_lo = (anchor - frac * span).clamp(0.0, 1.0 - span);
+    (new_zoom, (new_lo / (1.0 - span)).clamp(0.0, 1.0))
+}
+
 /// A "nice" step (1, 2 or 5 times a power of ten) that is at least `target`.
 fn nice_step(target: f64) -> f64 {
     let target = target.max(1e-9);
@@ -113,6 +144,11 @@ pub(super) fn format_step(step: f64) -> String {
     } else {
         format!("{} µs/px", trim_num(step * 1e6))
     }
+}
+
+/// An FFT window in ms: whole ms from 10 on, else one decimal ("43 ms", "5.4 ms").
+pub(super) fn format_window_ms(ms: f32) -> String {
+    if ms >= 10.0 { format!("{ms:.0} ms") } else { format!("{ms:.1} ms") }
 }
 
 /// Milliseconds as "250 ms" or "5 s".
@@ -453,7 +489,8 @@ impl PitchApp {
             let sb_resp = ui
                 .interact(sb_rect, ui.scope_id().with("freq_scroll"), Sense::click_and_drag())
                 .on_hover_text("Drag to move the frequency range");
-            self.freq_scrollbar_interact(ui, sb_rect, &sb_resp);
+            self.freq_scrollbar_interact(sb_rect, &sb_resp);
+            self.freq_wheel(ui, full, area, spec_rect);
             blocked = blocked || sb_resp.dragged();
             Some((zoom_resps, sb_resp))
         } else {
@@ -752,7 +789,7 @@ impl PitchApp {
         }
     }
 
-    fn freq_scrollbar_interact(&mut self, ui: &mut egui::Ui, sb_rect: Rect, sb_resp: &egui::Response) {
+    fn freq_scrollbar_interact(&mut self, sb_rect: Rect, sb_resp: &egui::Response) {
         let low_top = self.cfg.low_frequencies_at_top;
         let thumb = freq_thumb(sb_rect, self.cfg.freq_zoom, self.cfg.freq_scroll, low_top);
         let travel = sb_rect.height() - thumb.height();
@@ -768,15 +805,58 @@ impl PitchApp {
                     moved = true;
                 }
             }
-            if sb_resp.hovered() {
-                let dy = ui.input(|i| i.smooth_scroll_delta.y);
-                if dy != 0.0 {
-                    off -= dy;
-                    moved = true;
-                }
-            }
             if moved {
                 self.cfg.freq_scroll = freq_scroll_from_offset(off, travel, low_top);
+            }
+        }
+    }
+
+    /// The wheel beside the spectrogram picture (left gutter and right column, at the pane's height): plain
+    /// scrolls the frequency axis by a fifth of the visible span per notch, Ctrl/Cmd zooms it around the mouse.
+    fn freq_wheel(&mut self, ui: &egui::Ui, full: Rect, area: Rect, spec_rect: Rect) {
+        let left = Rect::from_min_max(Pos2::new(full.left(), spec_rect.top()), Pos2::new(area.left(), spec_rect.bottom()));
+        let right = Rect::from_min_max(Pos2::new(area.right(), spec_rect.top()), Pos2::new(full.right(), spec_rect.bottom()));
+        let layer = ui.layer_id();
+        let ctx = ui.ctx();
+        let Some(pos) = ctx.pointer_hover_pos().filter(|_| ctx.rect_contains_pointer(layer, left) || ctx.rect_contains_pointer(layer, right)) else {
+            return;
+        };
+        let (notches, pinch, ctrl) = ui.input(|i| {
+            // Same notch conversion as the picture's wheel: Line = 1, Point = 1/50, Page = 10.
+            let mut notches = 0.0f32;
+            for e in &i.events {
+                if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                    let d = delta.x + delta.y;
+                    notches += match unit {
+                        egui::MouseWheelUnit::Line => d,
+                        egui::MouseWheelUnit::Point => d / 50.0,
+                        egui::MouseWheelUnit::Page => d * 10.0,
+                    };
+                }
+            }
+            (notches, i.zoom_delta(), i.modifiers.ctrl || i.modifiers.command)
+        });
+        let low_top = self.cfg.low_frequencies_at_top;
+        if ctrl || pinch != 1.0 {
+            // Ctrl+wheel: one step per notch; pinch: one step per 0.12 of ln(zoom) like the time axis.
+            // egui also reports Ctrl+wheel as a zoom, so the pinch counts only without wheel notches.
+            let add = if notches != 0.0 { notches } else if pinch != 1.0 { pinch.ln() / 0.12 } else { 0.0 };
+            self.freq_zoom_accum += add;
+            let h = spec_rect.height().max(1.0);
+            let from_low = if low_top { (pos.y - spec_rect.top()) / h } else { (spec_rect.bottom() - pos.y) / h };
+            let frac = from_low.clamp(0.0, 1.0) as f64;
+            while self.freq_zoom_accum >= 1.0 {
+                self.freq_zoom_at(1, frac);
+                self.freq_zoom_accum -= 1.0;
+            }
+            while self.freq_zoom_accum <= -1.0 {
+                self.freq_zoom_at(-1, frac);
+                self.freq_zoom_accum += 1.0;
+            }
+        } else {
+            self.freq_zoom_accum = 0.0;
+            if notches != 0.0 {
+                self.cfg.freq_scroll = freq_scroll_by_notches(self.cfg.freq_zoom, self.cfg.freq_scroll, notches as f64, low_top);
             }
         }
     }
@@ -1984,7 +2064,7 @@ fn plan_note_marks(notes: &[(i32, f32)], need: f32) -> Vec<(bool, bool)> {
 /// Timeline times where the second track's audio starts and ends as heard: the first segment's start and the last
 /// segment's end, each moved by its delay; without a head or tail they are the start and the end of the track (`len`
 /// seconds of source, mapped by the stretch mode and ratio).
-fn track_bounds(edit: &crate::cut::Edit, mode: crate::config::StretchMode, ratio: f64, len: f64) -> (f64, f64) {
+pub(super) fn track_bounds(edit: &crate::cut::Edit, mode: crate::config::StretchMode, ratio: f64, len: f64) -> (f64, f64) {
     let last = edit.len() - 1;
     let start = edit.head.unwrap_or(0.0) - edit.offsets[0];
     let end = edit.tail.unwrap_or_else(|| render::timeline_time(mode, ratio, len, 0.0)) - edit.offsets[last];
@@ -1995,6 +2075,63 @@ fn track_bounds(edit: &crate::cut::Edit, mode: crate::config::StretchMode, ratio
 mod tests {
     use super::{bar_rows, drag_divider, gutter_slots, move_pane, pane_rows, plan_note_marks, track_bounds, METER, SPEC, WAVE};
     use crate::config::{Config, StretchMode};
+
+    #[test]
+    fn window_ms_formatting() {
+        use super::format_window_ms;
+        assert_eq!(format_window_ms(43.0), "43 ms");
+        assert_eq!(format_window_ms(10.0), "10 ms");
+        assert_eq!(format_window_ms(5.4), "5.4 ms");
+        assert_eq!(format_window_ms(9.96), "10.0 ms");
+    }
+
+    #[test]
+    fn wheel_scrolls_a_fifth_of_the_span() {
+        use super::{freq_scroll_by_notches, freq_span, freq_window};
+        // Zoom 2: span 0.5; one notch up from the bottom moves the window by 0.1.
+        let s = freq_scroll_by_notches(2, 0.0, 1.0, false);
+        let (lo, hi) = freq_window(2, s);
+        assert!((lo - 0.1).abs() < 1e-9 && (hi - 0.6).abs() < 1e-9);
+        // Low frequencies at the top: wheel up goes the other way.
+        let s = freq_scroll_by_notches(2, 1.0, 1.0, true);
+        assert!((freq_window(2, s).0 - 0.4).abs() < 1e-9);
+        let s = freq_scroll_by_notches(2, 0.5, 1.0, true);
+        assert!((freq_window(2, s).0 - 0.15).abs() < 1e-9);
+        // Fractions of a notch are proportional.
+        let s = freq_scroll_by_notches(4, 0.5, 0.5, false);
+        assert!((freq_window(4, s).0 - (0.375 + 0.1 * freq_span(4))).abs() < 1e-9);
+        // Clamped at both ends.
+        assert_eq!(freq_scroll_by_notches(2, 0.95, 5.0, false), 1.0);
+        assert_eq!(freq_scroll_by_notches(2, 0.05, -5.0, false), 0.0);
+        assert_eq!(freq_scroll_by_notches(2, 0.05, 5.0, true), 0.0);
+        // Zoom 0: nothing.
+        assert_eq!(freq_scroll_by_notches(0, 0.0, 3.0, false), 0.0);
+        assert_eq!(freq_scroll_by_notches(0, 0.3, 3.0, true), 0.3);
+    }
+
+    #[test]
+    fn anchored_zoom_keeps_the_anchor_frequency() {
+        use super::{freq_span, freq_window, freq_zoom_anchored};
+        for &(zoom, scroll, by, frac) in &[(2, 0.5, 1, 0.25), (3, 0.2, 2, 0.8), (6, 0.9, -2, 0.5), (4, 0.0, 1, 0.0), (4, 1.0, 1, 1.0)] {
+            let (lo, _) = freq_window(zoom, scroll);
+            let anchor = lo + frac * freq_span(zoom);
+            let (z, s) = freq_zoom_anchored(zoom, scroll, by, frac);
+            assert_eq!(z, zoom + by);
+            let (nlo, _) = freq_window(z, s);
+            assert!((nlo + frac * freq_span(z) - anchor).abs() < 1e-9, "{zoom} {scroll} {by} {frac}");
+        }
+        // Zooming out near an edge clamps the window to the axis.
+        let (z, s) = freq_zoom_anchored(2, 0.0, -1, 0.9);
+        assert_eq!(z, 1);
+        assert_eq!(s, 0.0);
+        // Limits.
+        assert_eq!(freq_zoom_anchored(10, 0.4, 1, 0.5), (10, {
+            let (_, s) = freq_zoom_anchored(10, 0.4, 0, 0.5);
+            s
+        }));
+        assert_eq!(freq_zoom_anchored(0, 0.0, -1, 0.5), (0, 0.0));
+        assert_eq!(freq_zoom_anchored(1, 0.7, -1, 0.5), (0, 0.0));
+    }
 
     #[test]
     fn track_bounds_follow_delay_stretch_and_head() {

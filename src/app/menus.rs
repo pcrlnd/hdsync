@@ -1,6 +1,6 @@
 //! Menu bar, toolbar, status line, welcome box, message bar and small rich-text helpers.
 
-use super::canvas::{format_step, format_time};
+use super::canvas::{format_step, format_time, format_window_ms};
 use super::changelog::newer_version;
 use super::{ChangelogState, Pick, PitchApp, VERSION};
 use crate::config::{ActionAt, ColorScheme, Envelope, FontChoice, IconStyle, NoteMarks, StretchMode, Theme};
@@ -216,10 +216,23 @@ impl PitchApp {
                     ui.radio_value(&mut self.cfg.note_marks, NoteMarks::Off, "Off");
                 });
                 ui.menu_button(rich(icons::TIMER, icons::TEAL, "FFT window", ui), |ui| {
-                    for ms in [21.0f32, 32.0, 43.0, 64.0, 85.0, 128.0] {
-                        ui.radio_value(&mut self.cfg.fft_window_ms, ms, format!("{ms:.0} ms"));
-                    }
+                    ui.horizontal_top(|ui| {
+                        for half in crate::config::FFT_WINDOW_CHOICES.chunks(4) {
+                            ui.vertical(|ui| {
+                                for &ms in half {
+                                    ui.radio_value(&mut self.cfg.fft_window_ms, ms, format!("{ms:.0} ms"));
+                                }
+                            });
+                        }
+                    });
                     ui.label(RichText::new("Longer windows separate close frequencies better.").small().weak());
+                    ui.checkbox(&mut self.cfg.fft_window_follows_zoom, "Shorter FFT window when zoomed in").on_hover_text(
+                        "Allow the FFT window to go below the selected choice when the timeline is zoomed in.",
+                    );
+                    let now = self.effective_window_ms();
+                    if now < self.cfg.fft_window_ms {
+                        ui.label(RichText::new(format!("{:.0} ms (now {now:.0} ms)", self.cfg.fft_window_ms)).small().weak());
+                    }
                 });
                 ui.checkbox(&mut self.cfg.show_position_line, rich(icons::RULER, icons::CYAN, "Position line", ui))
                     .on_hover_text("The position shown in the toolbar is at this line");
@@ -543,16 +556,9 @@ impl PitchApp {
             StretchMode::Untouched if applied != 0.0 => format!("not stretched, pitch shifted with sox pitch {applied:+.2}"),
             StretchMode::Untouched => "not stretched".to_owned(),
         };
-        let cut_btn = egui::Button::new(rich(icons::SCISSORS, icons::AMBER, "Cut", ui)).selected(self.pick == Some(Pick::Cut));
-        let tip = match self.cfg.action_at {
-            ActionAt::Click => "C: click in the comparison to cut the second track there into segments that can be moved separately (Esc cancels)",
-            ActionAt::Mouse => "C: cuts the second track at the mouse (at the position line when the mouse is not over the comparison), into segments that can be moved separately",
-            ActionAt::Position => "C: cuts the second track at the position line, into segments that can be moved separately",
-        };
-        if ui.add_enabled(self.tracks[1].is_some(), cut_btn).on_hover_text(tip).clicked() {
-            self.press_pick(Pick::Cut);
-        }
-        egui::containers::menu::MenuButton::new(icon(icons::SLIDERS, icons::AMBER)).config(stay_open_menu()).ui(ui, |ui| {
+        // The scissors button holds the cut settings; it shows as selected while C waits for a click.
+        let cut_btn = egui::Button::new(icon(icons::SCISSORS, icons::AMBER)).selected(self.pick == Some(Pick::Cut));
+        egui::containers::menu::MenuButton::from_button(cut_btn).config(stay_open_menu()).ui(ui, |ui| {
             ui.label(RichText::new("New gaps default").strong())
                 .on_hover_text("How the gaps of new cuts are filled; each gap can be changed by clicking its label");
             let last = self.cfg.gap_default == crate::config::GapDefault::Last;
@@ -568,7 +574,7 @@ impl PitchApp {
             });
         })
         .0
-        .on_hover_text("How new cuts are filled");
+        .on_hover_text("Cut settings (C cuts; how it cuts is set with Mode)");
         self.mode_button(ui);
         let hover = format!(
             "Audio and project (Ctrl+E): writes the second track from its original file, {how}, with its segments placed as shown (gaps are filled as set for each gap, overlaps are crossfaded), in the format set in the export window (WAV, FLAC, AC-3, E-AC-3, AAC or Opus, optionally normalized), with a .hdsync project file next to it. Project only (Ctrl+Shift+E): writes just the project file, which can be opened again"
@@ -602,6 +608,22 @@ impl PitchApp {
             })
             .response
         };
+        let window = self.effective_window_ms();
+        let setting = self.cfg.fft_window_ms;
+        let window_hover = if window < setting {
+            format!(
+                "FFT window of the spectrogram: {}, shortened from {} while zoomed in (View > FFT window)",
+                format_window_ms(window),
+                format_window_ms(setting)
+            )
+        } else {
+            "FFT window of the spectrogram (View > FFT window)".to_owned()
+        };
+        slot(ui, "000 ms FFT", format!("{} FFT", format_window_ms(window))).on_hover_text(window_hover);
+        if icons::icons_shown() {
+            ui.label(icon(icons::AUDIO_WAVEFORM, icons::VIOLET));
+        }
+        ui.add_space(6.0);
         slot(ui, "39.063 µs/px", format_step(self.step()));
         if icons::icons_shown() {
             ui.label(icon(icons::RULER, icons::CYAN)).on_hover_text("Zoom (+ / -)");

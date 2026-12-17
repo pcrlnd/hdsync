@@ -343,6 +343,8 @@ pub struct Config {
     /// Position of the visible frequency window as a fraction of the scrollable range, 0..=1 (0 = low end).
     pub freq_scroll: f64,
     pub fft_window_ms: f32,
+    /// Shorten the FFT window when zoomed in on time (more time detail, less frequency detail).
+    pub fft_window_follows_zoom: bool,
     /// Menu and button icons: `colored`, `monochrome` (text colour) or `none` (no decorative icons).
     pub icons: IconStyle,
     /// Draw the position line at the centre of the comparison area.
@@ -467,7 +469,8 @@ impl Default for Config {
             note_marks: NoteMarks::A440,
             freq_zoom: 0,
             freq_scroll: 0.0,
-            fft_window_ms: 43.0,
+            fft_window_ms: 40.0,
+            fft_window_follows_zoom: true,
             icons: IconStyle::Colored,
             show_position_line: true,
             meter_fraction: 0.15,
@@ -536,6 +539,23 @@ pub fn valid_pane_order(order: &[String]) -> bool {
 pub fn path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(exe.parent()?.join("config.toml"))
+}
+
+/// The FFT window lengths (ms) of the View menu.
+pub const FFT_WINDOW_CHOICES: [f32; 8] = [10.0, 20.0, 30.0, 40.0, 60.0, 80.0, 100.0, 120.0];
+
+/// The menu choice nearest to `ms` (the smaller on a tie); the default for a value that is not a number.
+pub fn nearest_fft_window(ms: f32) -> f32 {
+    if !ms.is_finite() {
+        return 40.0;
+    }
+    let mut best = FFT_WINDOW_CHOICES[0];
+    for c in FFT_WINDOW_CHOICES {
+        if (c - ms).abs() < (best - ms).abs() {
+            best = c;
+        }
+    }
+    best
 }
 
 impl Config {
@@ -613,6 +633,7 @@ impl Config {
                     for (f, d) in [(&mut c.meter_fraction, 0.15), (&mut c.waveform_fraction, 0.20)] {
                         *f = if f.is_finite() { f.clamp(0.05, 0.6) } else { d };
                     }
+                    c.fft_window_ms = nearest_fft_window(c.fft_window_ms);
                     c.ui_scale = ((c.ui_scale + 5) / 10 * 10).clamp(80, 150);
                     c.freq_zoom = c.freq_zoom.clamp(0, 10);
                     c.freq_scroll = if c.freq_scroll.is_finite() { c.freq_scroll.clamp(0.0, 1.0) } else { 0.0 };
@@ -743,6 +764,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fft_window_maps_to_nearest_choice() {
+        for ms in FFT_WINDOW_CHOICES {
+            assert_eq!(nearest_fft_window(ms), ms);
+        }
+        for (old, new) in [(2.0, 10.0), (5.0, 10.0), (21.0, 20.0), (32.0, 30.0), (43.0, 40.0), (64.0, 60.0), (85.0, 80.0), (128.0, 120.0)] {
+            assert_eq!(nearest_fft_window(old), new);
+        }
+        assert_eq!(nearest_fft_window(0.0), 10.0);
+        assert_eq!(nearest_fft_window(1000.0), 120.0);
+        assert_eq!(nearest_fft_window(f32::NAN), 40.0);
+        assert_eq!(Config::default().fft_window_ms, 40.0);
+    }
 
     #[test]
     fn video_settings_round_trip_and_defaults() {

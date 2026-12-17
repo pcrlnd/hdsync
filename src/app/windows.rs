@@ -295,7 +295,8 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["Ctrl+Y", "Ctrl+Shift+Z"], "Redo"),
     (&["Ctrl+E / Ctrl+Shift+E"], "Export the cut second track with its project file / write only the project file"),
     (&["Ctrl+O / Ctrl+Shift+O"], "Open the original / second track"),
-    (&["Wheel on the frequency scrollbar"], "Scroll the frequency range"),
+    (&["Wheel beside the spectrogram (left gutter, right column)"], "Scroll the frequency range by a fifth of the visible range per notch"),
+    (&["Ctrl + wheel beside the spectrogram"], "Zoom the frequency axis around the mouse pointer"),
     (&["Drag the divider"], "Resize the panes (spectrogram, level meter, waveform)"),
     (&["F1"], "Show this list"),
 ];
