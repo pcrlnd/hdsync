@@ -100,6 +100,20 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// The release asset name for the running platform, None where self-update is unsupported.
+pub fn asset_name() -> Option<&'static str> {
+    let x86_64 = cfg!(target_arch = "x86_64");
+    if cfg!(target_os = "windows") {
+        x86_64.then_some(ASSET_WINDOWS)
+    } else if cfg!(target_os = "linux") {
+        x86_64.then_some(ASSET_LINUX)
+    } else if cfg!(target_os = "macos") {
+        Some(ASSET_MACOS)
+    } else {
+        None
+    }
+}
+
 /// The update target for the running program, if it can be updated in place.
 pub fn supported() -> Option<Target> {
     let exe = std::env::current_exe().ok()?;

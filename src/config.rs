@@ -403,14 +403,14 @@ pub struct Config {
     pub export_dialnorm: i32,
     /// Normalization of the export: `off`, `peak` or `lufs`.
     pub export_normalize: Normalize,
-    /// Peak target in dBFS, -20..=0.
+    /// Sample peak target in dBFS, -20..=0.
     pub export_peak_db: f64,
-    /// Peak normalization measures the true peak (else the sample peak).
-    pub export_true_peak: bool,
     /// Integrated loudness target in LUFS, -40..=-5.
     pub export_lufs: f64,
     /// True-peak ceiling of the loudness normalization in dBTP, -10..=0.
     pub export_tp_ceiling: f64,
+    /// The Command popup shows the full paths of ffmpeg and sox.
+    pub command_full_paths: bool,
     /// Length of the P / O / L playback in seconds.
     pub play_seconds: f64,
     /// Master volume of the playback in dB, -40..=0 (-40 is almost silent); not used by the export.
@@ -500,10 +500,10 @@ impl Default for Config {
             export_opus_bitrate: 0,
             export_dialnorm: -31,
             export_normalize: Normalize::Off,
-            export_peak_db: -1.0,
-            export_true_peak: true,
+            export_peak_db: -3.0,
             export_lufs: -23.0,
             export_tp_ceiling: -1.0,
+            command_full_paths: false,
             play_seconds: crate::playback::DEFAULT_SECONDS,
             play_volume_db: 0.0,
             play_mode: PlayMode::Split,
@@ -602,6 +602,14 @@ impl Config {
         }
     }
 
+    /// A config of 0.20.0 or older (it has the key `export_true_peak`, removed since) with the old peak target of
+    /// exactly -1.0 dBFS gets the new default of -3.0; any other target stays.
+    fn migrate_peak_target(&mut self, had_true_peak: bool) {
+        if had_true_peak && self.export_peak_db == -1.0 {
+            self.export_peak_db = Self::default().export_peak_db;
+        }
+    }
+
     pub fn load() -> Self {
         let Some(path) = path() else {
             return Self::default();
@@ -662,6 +670,9 @@ impl Config {
                         }
                     }
                     let clamp64 = |v: f64, lo: f64, hi: f64, default: f64| if v.is_finite() { v.clamp(lo, hi) } else { default };
+                    // Up to 0.20.0 the peak target was -1 by default and the config has `export_true_peak`.
+                    let had_true_peak = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("export_true_peak"));
+                    c.migrate_peak_target(had_true_peak);
                     c.export_peak_db = clamp64(c.export_peak_db, -20.0, 0.0, d.export_peak_db);
                     c.export_lufs = clamp64(c.export_lufs, -40.0, -5.0, d.export_lufs);
                     c.export_tp_ceiling = clamp64(c.export_tp_ceiling, -10.0, 0.0, d.export_tp_ceiling);
@@ -848,7 +859,7 @@ mod tests {
 
     #[test]
     fn removed_keys_are_ignored() {
-        let c: Config = toml::from_str("decode_mode = \"on-demand\"\nupfront_rate = 32000\nfill_downmix = \"dolby\"\nnormalize = \"peak\"\nnormalize_peak_db = -3.0\nnormalize_lufs = -20.0\nwaveform_flip = true\nui_scale = 120").unwrap();
+        let c: Config = toml::from_str("decode_mode = \"on-demand\"\nupfront_rate = 32000\nfill_downmix = \"dolby\"\nnormalize = \"peak\"\nnormalize_peak_db = -3.0\nnormalize_lufs = -20.0\nexport_true_peak = true\nwaveform_flip = true\nui_scale = 120").unwrap();
         assert_eq!(c.ui_scale, 120);
     }
 
@@ -856,7 +867,21 @@ mod tests {
     fn export_settings_have_defaults() {
         let c: Config = toml::from_str("export_format = \"opus\"\nexport_opus_bitrate = 192").unwrap();
         assert_eq!((c.export_format, c.export_opus_bitrate, c.export_wav_bits, c.export_normalize), (ExportFormat::Opus, 192, 24, Normalize::Off));
-        assert_eq!((c.export_dialnorm, c.export_peak_db, c.export_tp_ceiling), (-31, -1.0, -1.0));
+        assert_eq!((c.export_dialnorm, c.export_peak_db, c.export_tp_ceiling), (-31, -3.0, -1.0));
+    }
+
+    #[test]
+    fn old_peak_target_becomes_minus_three() {
+        let load = |t: &str| {
+            let mut c: Config = toml::from_str(t).unwrap();
+            c.migrate_peak_target(t.contains("export_true_peak"));
+            c.export_peak_db
+        };
+        // Written by 0.20.0 or older: the old default moves, another value stays.
+        assert_eq!(load("export_true_peak = true\nexport_peak_db = -1.0"), -3.0);
+        assert_eq!(load("export_true_peak = false\nexport_peak_db = -2.0"), -2.0);
+        // A config of this version has no such key: -1 is a choice.
+        assert_eq!(load("export_peak_db = -1.0"), -1.0);
     }
 
     #[test]

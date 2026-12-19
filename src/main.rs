@@ -23,6 +23,7 @@ mod playback;
 mod project;
 mod render;
 mod search;
+mod shell_command;
 mod source;
 mod spectrum;
 mod tools;

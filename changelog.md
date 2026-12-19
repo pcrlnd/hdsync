@@ -1,3 +1,9 @@
+# hdsync 0.21.0 - 2026.12.18.:
+- the update check takes the new version from the latest GitHub release (offered only once it has the file for this platform), not from the changelog on main, so a version is not announced before its build is out; the update window's notes stop at that release, so pending changes do not show
+- toolbar: a new Command button next to Export shows the `ffmpeg | sox_ng` command that makes the same stretch and pitch as set in hdsync (without the delay, cuts and gaps), coloured and with a Copy button; a checkbox shows the full paths of the binaries (remembered as `command_full_paths`)
+- buttons and menu items with an icon (e.g. Match to second track, Export... in the export window) have the same text colour as the other buttons and light up under the mouse; their text was grey, as if they were disabled
+- export window: Peak normalization has no True peak option any more, it always uses the sample peak, and its default target is -3 dBFS (was -1); a saved target of exactly -1 from an older version becomes -3
+
 # hdsync 0.20.0 - 2026.12.17.:
 - View > FFT window: the choices are 10, 20, 30, 40, 60, 80, 100 and 120 ms (were 21, 32, 43, 64, 85 and 128), the default is 40 ms (was 43); a saved window that is no longer offered moves to the nearest choice (43 to 40); every choice is a different window: the size was rounded to a power of two, so some were the same (32 ms was 43 ms at 48 kHz), now it is the nearest fast FFT length (factors 2, 3 and 5 only), e.g. 1920 samples for 40 ms at 48 kHz
 - the status area shows the FFT window in use next to the time per pixel (e.g. "40 ms FFT", or the shortened one while zoomed in)

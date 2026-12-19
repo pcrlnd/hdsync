@@ -27,10 +27,10 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `export_aac_bitrate` | AAC total bitrate in kb/s; 0: default for the channel count | `0` |
 | `export_opus_bitrate` | Opus total bitrate in kb/s; 0: default for the channel count | `0` |
 | `export_normalize` | Export normalization: `off`, `peak` or `lufs` | `off` |
-| `export_peak_db` | Export peak target in dBFS (-20 to 0) | `-1.0` |
-| `export_true_peak` | Peak normalization measures the true peak (else the sample peak) | `true` |
+| `export_peak_db` | Export peak target in dBFS (-20 to 0), the sample peak; a config of 0.20.0 or older with exactly -1.0 becomes -3.0 when loaded | `-3.0` |
 | `export_lufs` | Export loudness target in LUFS (-40 to -5) | `-23.0` |
 | `export_tp_ceiling` | True-peak ceiling of the loudness normalization in dBTP (-10 to 0) | `-1.0` |
+| `command_full_paths` | The Command popup shows the full paths of ffmpeg and sox | `false` |
 | `color_scheme` | Comparison colours: `hdaudio-tools`, `hdaudio-tools-improved`, `hdsync` or `custom` | `hdaudio-tools` |
 | `custom_original` | Track 1 colour of the `custom` scheme, as `"#rrggbb"` | `"#ff0000"` |
 | `custom_overlap` | Colour of the `custom` scheme where both tracks match | `"#f2cc00"` |

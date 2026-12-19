@@ -120,16 +120,21 @@ fn paint_label_box_faded(painter: &egui::Painter, rect: Rect, light: bool, opaci
 /// without a frame).
 pub(super) fn popup_button(ui: &mut egui::Ui, label: egui::WidgetText, enabled: bool) -> egui::Response {
     ui.scope(|ui| {
-        let normal = ui.ctx().global_style();
-        let style = ui.style_mut();
-        style.spacing.button_padding = normal.spacing.button_padding;
-        style.visuals.widgets.inactive = normal.visuals.widgets.inactive;
-        style.visuals.widgets.hovered = normal.visuals.widgets.hovered;
-        style.visuals.widgets.active = normal.visuals.widgets.active;
+        popup_button_style(ui);
         let button = egui::Button::new((egui::Atom::grow(), label, egui::Atom::grow())).frame(true);
         ui.add_enabled(enabled, button)
     })
     .inner
+}
+
+/// Gives the buttons in `ui` (use it in a scope) the normal button look again, which menu popups remove.
+pub(super) fn popup_button_style(ui: &mut egui::Ui) {
+    let normal = ui.ctx().global_style();
+    let style = ui.style_mut();
+    style.spacing.button_padding = normal.spacing.button_padding;
+    style.visuals.widgets.inactive = normal.visuals.widgets.inactive;
+    style.visuals.widgets.hovered = normal.visuals.widgets.hovered;
+    style.visuals.widgets.active = normal.visuals.widgets.active;
 }
 
 pub(super) fn step_seconds(zoom: i32) -> f64 {

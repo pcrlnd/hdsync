@@ -41,8 +41,6 @@ pub struct Settings {
     pub dialnorm: i32,
     pub normalize: Normalize,
     pub peak_db: f64,
-    /// Peak normalization: true peak (else sample peak).
-    pub true_peak: bool,
     pub lufs: f64,
     /// Loudness normalization: the true peak may not get above this many dBTP.
     pub tp_ceiling: f64,
@@ -79,7 +77,6 @@ impl Settings {
             dialnorm: c.export_dialnorm,
             normalize: c.export_normalize,
             peak_db: c.export_peak_db,
-            true_peak: c.export_true_peak,
             lufs: c.export_lufs,
             tp_ceiling: c.export_tp_ceiling,
         }
@@ -97,7 +94,6 @@ impl Settings {
         c.export_dialnorm = self.dialnorm;
         c.export_normalize = self.normalize;
         c.export_peak_db = self.peak_db;
-        c.export_true_peak = self.true_peak;
         c.export_lufs = self.lufs;
         c.export_tp_ceiling = self.tp_ceiling;
     }
@@ -400,7 +396,7 @@ pub struct GainPlan {
     pub note: String,
 }
 
-/// Decides the constant gain from the measurement. Peak: target minus the measured peak. LUFS: target minus the
+/// Decides the constant gain from the measurement. Peak: target minus the measured sample peak. LUFS: target minus the
 /// integrated loudness, lowered when the true peak would get above the ceiling (no limiter). Silence: no gain.
 pub fn plan_gain(s: &Settings, m: &Measurement) -> GainPlan {
     let silent = |what: &str| GainPlan { gain_db: 0.0, note: format!("{what}, not normalized") };
@@ -408,7 +404,7 @@ pub fn plan_gain(s: &Settings, m: &Measurement) -> GainPlan {
     match s.normalize {
         Normalize::Off => GainPlan { gain_db: 0.0, note: String::new() },
         Normalize::Peak => {
-            let (peak, unit) = if s.true_peak { (m.true_peak, "dBTP") } else { (m.sample_peak, "dBFS") };
+            let (peak, unit) = (m.sample_peak, "dBFS");
             if !peak.is_finite() {
                 return silent("the audio is silent");
             }
@@ -812,7 +808,7 @@ fn run(
     let (mut gain, mut note) = (1.0f32, None);
     if s.two_passes() {
         // Only the sample peak needs no ffmpeg: the pass counts it itself.
-        let sink = if s.normalize == Normalize::Peak && !s.true_peak {
+        let sink = if s.normalize == Normalize::Peak {
             Sink::Discard
         } else {
             let mut cmd = ffmpeg::command(&tools.ffmpeg);
@@ -820,7 +816,7 @@ fn run(
             Sink::Process("ffmpeg (measuring)", cmd)
         };
         let r = run_pass(tools, sox, stretch, job, channels, progress, sink, 1.0)?;
-        let mut m = if s.normalize == Normalize::Peak && !s.true_peak {
+        let mut m = if s.normalize == Normalize::Peak {
             Measurement { integrated: f64::NEG_INFINITY, sample_peak: to_db(r.peak as f64), true_peak: f64::NEG_INFINITY }
         } else {
             parse_ebur128(&r.stderr).ok_or("ffmpeg (measuring): no loudness summary")?
@@ -1223,10 +1219,8 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
     fn gain_plans() {
         let m = parse_ebur128(SUMMARY_51).unwrap();
         let base = Settings::default();
-        let peak = Settings { normalize: Normalize::Peak, peak_db: -1.0, true_peak: true, ..base.clone() };
-        assert!((plan_gain(&peak, &m).gain_db - 16.9).abs() < 1e-9);
-        let sample = Settings { true_peak: false, ..peak };
-        assert!((plan_gain(&sample, &m).gain_db - 17.1).abs() < 1e-9);
+        let peak = Settings { normalize: Normalize::Peak, peak_db: -1.0, ..base.clone() };
+        assert!((plan_gain(&peak, &m).gain_db - 17.1).abs() < 1e-9);
         // -23 LUFS needs -3.8 dB, which is fine under a -1 dBTP ceiling.
         let lufs = Settings { normalize: Normalize::Lufs, lufs: -23.0, tp_ceiling: -1.0, ..base.clone() };
         let p = plan_gain(&lufs, &m);
@@ -1277,14 +1271,11 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
         export(&tools, job("lufs.wav", lufs));
         let m = measure_file(&tools, &dir.join("lufs.wav"));
         assert!((m.integrated + 30.0).abs() < 0.2, "{m:?}");
-        // Sample peak (no ffmpeg in the measuring pass) and true peak.
-        for true_peak in [false, true] {
-            let peak = Settings { normalize: Normalize::Peak, peak_db: -12.0, true_peak, ..Settings::default() };
-            export(&tools, job("peak.wav", peak));
-            let m = measure_file(&tools, &dir.join("peak.wav"));
-            let got = if true_peak { m.true_peak } else { m.sample_peak };
-            assert!((got + 12.0).abs() < 0.2, "{true_peak}: {m:?}");
-        }
+        // Sample peak (no ffmpeg in the measuring pass).
+        let peak = Settings { normalize: Normalize::Peak, peak_db: -12.0, ..Settings::default() };
+        export(&tools, job("peak.wav", peak));
+        let m = measure_file(&tools, &dir.join("peak.wav"));
+        assert!((m.sample_peak + 12.0).abs() < 0.2, "{m:?}");
         // A ceiling that holds the loudness back.
         let held = Settings { normalize: Normalize::Lufs, lufs: -5.0, tp_ceiling: -10.0, ..Settings::default() };
         export(&tools, job("held.wav", held));

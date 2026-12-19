@@ -1,7 +1,6 @@
 //! Menu bar, toolbar, status line, welcome box, message bar and small rich-text helpers.
 
 use super::canvas::{format_step, format_time, format_window_ms};
-use super::changelog::newer_version;
 use super::{ChangelogState, Pick, PitchApp, VERSION};
 use crate::config::{ActionAt, ColorScheme, Envelope, FontChoice, IconStyle, NoteMarks, StretchMode, Theme};
 use crate::fps;
@@ -22,14 +21,17 @@ fn format_eta(seconds: f64) -> String {
     }
 }
 
+/// A button or menu label with a coloured icon. The text has the placeholder colour, so egui paints it with the widget's
+/// own text colour (normal, hovered, disabled) like a plain-text button; only a forced text colour is kept.
 pub(super) fn rich(glyph: &str, color: Color32, text: &str, ui: &egui::Ui) -> WidgetText {
     let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_color = ui.visuals().override_text_color.unwrap_or(Color32::PLACEHOLDER);
     let mut job = LayoutJob::default();
     if icons::icons_shown() {
-        job.append(glyph, 0.0, egui::TextFormat::simple(font.clone(), icons::icon_color(color, ui.visuals().text_color())));
-        job.append(&format!("  {text}"), 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
+        job.append(glyph, 0.0, egui::TextFormat::simple(font.clone(), icons::icon_color(color, text_color)));
+        job.append(&format!("  {text}"), 0.0, egui::TextFormat::simple(font, text_color));
     } else {
-        job.append(text, 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
+        job.append(text, 0.0, egui::TextFormat::simple(font, text_color));
     }
     job.into()
 }
@@ -59,7 +61,7 @@ impl PitchApp {
             for c in self.sample_colors(scheme, light) {
                 job.append("\u{25A0}", 0.0, egui::TextFormat::simple(font.clone(), c));
             }
-            job.append(&format!("  {text}"), 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
+            job.append(&format!("  {text}"), 0.0, egui::TextFormat::simple(font, Color32::PLACEHOLDER));
             if scheme == ColorScheme::Custom {
                 if ui.radio(self.cfg.color_scheme == scheme, job).clicked() {
                     self.cfg.color_scheme = scheme;
@@ -306,7 +308,7 @@ impl PitchApp {
                 }
                 if ui.button(rich(icons::SCROLL_TEXT, icons::AMBER, "Changelog", ui)).clicked() {
                     self.show_changelog = true;
-                    if matches!(self.changelog, ChangelogState::Idle | ChangelogState::Failed(_)) {
+                    if matches!(self.changelog, ChangelogState::Idle | ChangelogState::Failed(_) | ChangelogState::Loaded { text: Err(_), .. }) {
                         self.start_changelog_fetch();
                     }
                     ui.close();
@@ -317,13 +319,11 @@ impl PitchApp {
                 }
             });
 
-            if let ChangelogState::Loaded(text) = &self.changelog {
-                if let Some(v) = newer_version(text) {
-                    let label = RichText::new(format!("New update available! ({v}) click here to update")).color(icons::AMBER);
-                    if ui.button(label).clicked() {
-                        self.show_update = true;
-                        ui.close();
-                    }
+            if let Some(v) = self.update_version() {
+                let label = RichText::new(format!("New update available! ({v}) click here to update")).color(icons::AMBER);
+                if ui.button(label).clicked() {
+                    self.show_update = true;
+                    ui.close();
                 }
             }
         });
@@ -593,6 +593,97 @@ impl PitchApp {
             .response
             .on_hover_text(hover);
         });
+        self.command_button(ui);
+    }
+
+    /// The Command button: a popup with the `ffmpeg | sox_ng` command line for the same stretch and pitch.
+    fn command_button(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(self.tracks[1].is_some(), |ui| {
+            egui::containers::menu::MenuButton::new(rich(icons::TERMINAL, icons::GREEN, "Command", ui))
+                .config(stay_open_menu())
+                .ui(ui, |ui| self.command_popup(ui))
+                .0
+                .on_hover_text("Shows the ffmpeg | sox_ng command that makes the same stretch and pitch")
+                .on_disabled_hover_text("Open the second track first");
+        });
+    }
+
+    /// The contents of the Command popup: the coloured command, the full-paths checkbox and the Copy button.
+    fn command_popup(&mut self, ui: &mut egui::Ui) {
+        ui.set_width(620.0_f32.min(ui.ctx().content_rect().width() - 40.0));
+        // Menu popups lay out justified, which spreads the letters of labels without spaces (long paths); turn it off.
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.label(RichText::new("Same stretch and pitch on the command line").strong());
+            let Some(track) = self.tracks[1].as_ref() else { return };
+            let effects = crate::export::sox_effects(self.cfg.stretch_mode, self.ratio, self.edit.pitch_cents);
+            if effects.is_empty() {
+                ui.add(egui::Label::new(RichText::new("Nothing to do: the second track is neither stretched nor pitched (Untouched mode, pitch 0).").weak()).wrap());
+                return;
+            }
+            let (mut ffmpeg, mut sox) = ("ffmpeg".to_owned(), "sox_ng".to_owned());
+            if let (true, Some(tools)) = (self.cfg.command_full_paths, self.tools.as_ref()) {
+                ffmpeg = crate::shell_command::full_path(&tools.ffmpeg).to_string_lossy().into_owned();
+                if let Some(s) = &tools.sox {
+                    sox = crate::shell_command::full_path(s).to_string_lossy().into_owned();
+                }
+            }
+            // A file opened from the command line may have a relative path; the command should work from any folder.
+            let input = std::path::absolute(&track.path).unwrap_or_else(|_| track.path.clone());
+            let tokens = crate::shell_command::stretch_command(&ffmpeg, &sox, &input, &track.stream, &effects, cfg!(windows));
+            let command = crate::shell_command::text(&tokens);
+            let too_big = track.duration().is_some_and(|d| {
+                let seconds = if self.cfg.stretch_mode == StretchMode::Untouched { d } else { d / self.ratio };
+                crate::shell_command::over_wav_limit(seconds, &track.stream)
+            });
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = ui.available_width() - 16.0;
+            for (i, t) in tokens.iter().enumerate() {
+                let text = if i == 0 { t.text.clone() } else { format!(" {}", t.text) };
+                job.append(&text, 0.0, egui::TextFormat::simple(font.clone(), command_color(ui, t.kind)));
+            }
+            egui::Frame::new()
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(ui.visuals().widgets.inactive.corner_radius)
+                .fill(ui.visuals().extreme_bg_color)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(job).wrap().selectable(true));
+                });
+            if too_big {
+                let note = icons::prefixed(
+                    icons::TRIANGLE_ALERT,
+                    "The output gets over 4 GB, more than a WAV header can hold: some programs may read it cut short. Change .wav to .w64 in the command to avoid that.",
+                );
+                ui.add(egui::Label::new(RichText::new(note).color(icons::YELLOW)).wrap());
+            }
+            let has_tools = self.tools.is_some();
+            let mut copy = false;
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(has_tools, |ui| {
+                    ui.checkbox(&mut self.cfg.command_full_paths, "Show full paths of the binaries")
+                        .on_hover_text("The ffmpeg and sox that hdsync uses, so the command also runs when they are not in PATH");
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    copy = ui
+                        .scope(|ui| {
+                            super::canvas::popup_button_style(ui);
+                            ui.button(rich(icons::COPY, icons::SKY, "Copy", ui))
+                        })
+                        .inner
+                        .clicked();
+                });
+            });
+            if copy {
+                ui.ctx().copy_text(command);
+                self.info("Command copied");
+            }
+            ui.add(egui::Label::new(RichText::new("Only the stretch and pitch: the delay, cuts, gaps and normalization are not included.").weak()).wrap());
+            if cfg!(windows) {
+                ui.add(egui::Label::new(RichText::new("For the Command Prompt (cmd), not PowerShell.").weak()).wrap());
+            }
+        });
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
@@ -759,6 +850,19 @@ impl PitchApp {
         if self.message.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
+    }
+}
+
+/// The colour of a token of the command in the Command popup.
+fn command_color(ui: &egui::Ui, kind: crate::shell_command::Kind) -> Color32 {
+    use crate::shell_command::Kind;
+    match kind {
+        Kind::Binary => icons::AMBER,
+        Kind::Effect => icons::CYAN,
+        Kind::Option => ui.visuals().weak_text_color(),
+        Kind::Value => ui.visuals().strong_text_color(),
+        Kind::File => icons::GREEN,
+        Kind::Pipe => icons::ROSE,
     }
 }
 

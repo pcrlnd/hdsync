@@ -50,6 +50,8 @@ pub const SCALING: &str = "\u{e2ec}";
 pub const GIT_COMPARE: &str = "\u{e553}";
 pub const SCROLL_TEXT: &str = "\u{e45f}";
 pub const CIRCLE_X: &str = "\u{e084}";
+pub const TERMINAL: &str = "\u{e181}";
+pub const COPY: &str = "\u{e09e}";
 /// Lucide `music-4` (a note).
 pub const MUSIC: &str = "\u{e34c}";
 pub const SLIDERS: &str = "\u{e29a}";

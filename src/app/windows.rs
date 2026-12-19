@@ -158,10 +158,17 @@ impl PitchApp {
                             ui.label("Loading the changelog from GitHub\u{2026}");
                         });
                     }
-                    ChangelogState::Loaded(text) => {
+                    ChangelogState::Loaded { text: Ok(text), .. } => {
                         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                             changelog_ui(ui, text, self.cfg.font);
                         });
+                    }
+                    ChangelogState::Loaded { text: Err(e), .. } => {
+                        ui.label(RichText::new(format!("Could not load the changelog: {e}")).weak());
+                        if ui.button("Retry").clicked() {
+                            retry = true;
+                        }
+                        ui.hyperlink_to("Open it on GitHub", changelog_page_url());
                     }
                     ChangelogState::Failed(e) => {
                         ui.label(RichText::new(format!("Could not load the changelog: {e}")).weak());
@@ -183,7 +190,8 @@ impl PitchApp {
             let mut update = false;
             let mut running = false;
             let text = match &self.changelog {
-                ChangelogState::Loaded(t) => changelog_since_current(t),
+                ChangelogState::Loaded { text: Ok(t), latest } => changelog_since_current(t, latest.as_ref()),
+                ChangelogState::Loaded { text: Err(e), .. } => format!("Could not load the release notes: {e}"),
                 _ => String::new(),
             };
             window_new(ctx, icons::prefixed(icons::SCROLL_TEXT, "Update available"), true)
@@ -438,8 +446,6 @@ impl PitchApp {
                             ui.label("Peak");
                             ui.add(egui::Slider::new(&mut s.peak_db, -20.0..=0.0).suffix(" dBFS").fixed_decimals(1));
                         });
-                        ui.checkbox(&mut s.true_peak, "True peak")
-                            .on_hover_text("Measure the true (inter-sample) peak instead of the sample peak");
                     }
                     Normalize::Lufs => {
                         ui.horizontal(|ui| {

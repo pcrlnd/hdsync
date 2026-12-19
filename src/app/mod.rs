@@ -45,7 +45,7 @@ fn timeline_end(orig: Option<f64>, second_end: Option<f64>) -> Option<f64> {
         (a, b) => a.or(b),
     }
 }
-use changelog::{fetch_changelog, newer_version};
+use changelog::{LatestRelease, fetch_all, update_version};
 use opening::Opening;
 use video_window::VideoUi;
 
@@ -354,8 +354,9 @@ struct MatchJob {
 
 enum ChangelogState {
     Idle,
-    Loading(Receiver<Result<String, String>>),
-    Loaded(String),
+    Loading(Receiver<(Result<String, String>, Option<LatestRelease>)>),
+    /// `text` is the changelog from main (or its error); `latest` the latest GitHub release, if it could be read.
+    Loaded { text: Result<String, String>, latest: Option<LatestRelease> },
     Failed(String),
 }
 
@@ -1889,8 +1890,8 @@ impl PitchApp {
     fn poll_changelog(&mut self) {
         if let ChangelogState::Loading(rx) = &self.changelog {
             match rx.try_recv() {
-                Ok(Ok(text)) => self.changelog = ChangelogState::Loaded(text),
-                Ok(Err(e)) => self.changelog = ChangelogState::Failed(e),
+                Ok((Err(e), None)) => self.changelog = ChangelogState::Failed(e),
+                Ok((text, latest)) => self.changelog = ChangelogState::Loaded { text, latest },
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     self.changelog = ChangelogState::Failed("fetch thread ended unexpectedly".to_owned());
@@ -1920,13 +1921,16 @@ impl PitchApp {
         }
     }
 
-    fn start_update(&mut self, target: update::Target) {
-        let Some(version) = (match &self.changelog {
-            ChangelogState::Loaded(t) => newer_version(t),
+    /// The released version to offer as an update, if any.
+    fn update_version(&self) -> Option<String> {
+        match &self.changelog {
+            ChangelogState::Loaded { latest: Some(l), .. } => update_version(l),
             _ => None,
-        }) else {
-            return;
-        };
+        }
+    }
+
+    fn start_update(&mut self, target: update::Target) {
+        let Some(version) = self.update_version() else { return };
         let progress = update::Progress::new();
         let rx = update::start(target, version.clone(), progress.clone(), self.ctx_handle());
         self.update = UpdateState::Running { progress, version, rx };
@@ -1936,7 +1940,7 @@ impl PitchApp {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let ctx = self.ctx_handle();
         std::thread::spawn(move || {
-            let _ = tx.send(fetch_changelog());
+            let _ = tx.send(fetch_all());
             ctx.request_repaint();
         });
         self.changelog = ChangelogState::Loading(rx);

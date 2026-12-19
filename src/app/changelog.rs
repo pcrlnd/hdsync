@@ -34,24 +34,38 @@ fn heading_version(line: &str) -> Option<[u64; 3]> {
     parse_version(h.split_whitespace().nth(1)?)
 }
 
-/// The newest version listed in the changelog if it is newer than this build.
-pub(super) fn newer_version(text: &str) -> Option<String> {
-    let current = parse_version(env!("CARGO_PKG_VERSION"))?;
-    let (v, line) = text.lines().find_map(|l| heading_version(l).map(|v| (v, l)))?;
-    if v <= current {
-        return None;
-    }
-    line.strip_prefix("# ")?.split_whitespace().nth(1).map(str::to_owned)
+/// The latest GitHub release: its tag and asset names.
+pub(super) struct LatestRelease {
+    pub tag: String,
+    pub assets: Vec<String>,
 }
 
-/// The changelog sections newer than this build.
-pub(super) fn changelog_since_current(text: &str) -> String {
-    let current = parse_version(env!("CARGO_PKG_VERSION")).unwrap_or([0; 3]);
+/// The release tag if it is newer than `current` and has `asset_name` (any asset when None).
+pub(super) fn newer_release(tag: &str, assets: &[String], current: &str, asset_name: Option<&str>) -> Option<String> {
+    let current = parse_version(current)?;
+    if parse_version(tag)? <= current {
+        return None;
+    }
+    if let Some(name) = asset_name {
+        if !assets.iter().any(|a| a == name) {
+            return None;
+        }
+    }
+    Some(tag.trim().to_owned())
+}
+
+/// The version to offer as an update for this build, if any.
+pub(super) fn update_version(latest: &LatestRelease) -> Option<String> {
+    newer_release(&latest.tag, &latest.assets, env!("CARGO_PKG_VERSION"), crate::update::asset_name())
+}
+
+/// Sections with `current < version <= cap` (no upper bound when `cap` is None).
+fn changelog_between(text: &str, current: [u64; 3], cap: Option<[u64; 3]>) -> String {
     let mut out = String::new();
     let mut keep = false;
     for line in text.lines() {
         if line.starts_with("# ") {
-            keep = heading_version(line).is_some_and(|v| v > current);
+            keep = heading_version(line).is_some_and(|v| v > current && cap.is_none_or(|c| v <= c));
         }
         if keep {
             out.push_str(line);
@@ -61,14 +75,49 @@ pub(super) fn changelog_since_current(text: &str) -> String {
     out
 }
 
-pub(super) fn fetch_changelog() -> Result<String, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+/// The changelog sections newer than this build and not newer than the latest release.
+pub(super) fn changelog_since_current(text: &str, latest: Option<&LatestRelease>) -> String {
+    let current = parse_version(env!("CARGO_PKG_VERSION")).unwrap_or([0; 3]);
+    changelog_between(text, current, latest.and_then(|l| parse_version(&l.tag)))
+}
+
+/// Fetches the changelog and the latest release together.
+pub(super) fn fetch_all() -> (Result<String, String>, Option<LatestRelease>) {
+    (fetch_changelog(), fetch_latest_release().ok())
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
         .user_agent(concat!("hdsync/", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false)
         .build()
-        .into();
-    let mut resp = agent.get(&changelog_raw_url()).call().map_err(|e| e.to_string())?;
+        .into()
+}
+
+fn latest_release_url() -> String {
+    let repo = env!("CARGO_PKG_REPOSITORY");
+    let path = repo.strip_prefix("https://github.com/").unwrap_or(repo);
+    format!("https://api.github.com/repos/{path}/releases/latest")
+}
+
+fn fetch_latest_release() -> Result<LatestRelease, String> {
+    let mut resp = agent()
+        .get(&latest_release_url())
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if status.as_u16() != 200 {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let (tag, assets) = crate::tools::parse_release_names(&text)?;
+    Ok(LatestRelease { tag, assets })
+}
+
+pub(super) fn fetch_changelog() -> Result<String, String> {
+    let mut resp = agent().get(&changelog_raw_url()).call().map_err(|e| e.to_string())?;
     let status = resp.status();
     if status.as_u16() != 200 {
         return Err(format!("HTTP {}", status.as_u16()));
@@ -195,5 +244,45 @@ pub(super) fn changelog_ui(ui: &mut egui::Ui, text: &str, font: FontChoice) {
             }
             ui.add(egui::Label::new(markdown_line(text, ui, &style)).wrap());
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assets(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn newer_release_cases() {
+        let a = assets(&["hdsync.exe", "other"]);
+        assert_eq!(newer_release("0.21.0", &a, "0.20.0", Some("hdsync.exe")), Some("0.21.0".into()));
+        assert_eq!(newer_release("0.21.0", &a, "0.20.0", Some("missing")), None);
+        assert_eq!(newer_release("0.21.0", &[], "0.20.0", None), Some("0.21.0".into()));
+        assert_eq!(newer_release("0.20.0", &a, "0.20.0", Some("hdsync.exe")), None);
+        assert_eq!(newer_release("0.19.0", &a, "0.20.0", Some("hdsync.exe")), None);
+        assert_eq!(newer_release("v0.21.0", &a, "0.20.0", Some("hdsync.exe")), Some("v0.21.0".into()));
+        assert_eq!(newer_release("garbage", &a, "0.20.0", None), None);
+    }
+
+    #[test]
+    fn changelog_cap_hides_pending() {
+        let text = "# hdsync 0.22.0 - 2026.12.20.:\n- pending\n# hdsync 0.21.0 - 2026.12.18.:\n- released\n# hdsync 0.20.0 - 2026.12.10.:\n- old\n";
+        let out = changelog_between(text, [0, 20, 0], Some([0, 21, 0]));
+        assert!(out.contains("released") && !out.contains("pending") && !out.contains("old"));
+        let out = changelog_between(text, [0, 20, 0], None);
+        assert!(out.contains("released") && out.contains("pending") && !out.contains("old"));
+    }
+
+    #[test]
+    fn parses_latest_release_json() {
+        let json = r#"{"url":"x","tag_name":"0.20.0","name":"0.20.0","draft":false,
+            "assets":[{"name":"hdsync.exe","size":1,"browser_download_url":"https://github.com/o/r/releases/download/0.20.0/hdsync.exe"},
+            {"name":"hdsync-linux-x86_64.tar.gz","browser_download_url":"https://example/l"}]}"#;
+        let (tag, names) = crate::tools::parse_release_names(json).unwrap();
+        assert_eq!(tag, "0.20.0");
+        assert_eq!(names, ["hdsync.exe", "hdsync-linux-x86_64.tar.gz"]);
     }
 }

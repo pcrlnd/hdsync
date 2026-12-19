@@ -459,6 +459,12 @@ fn parse_release(text: &str, repo: &str) -> Result<Release, String> {
     Ok(Release { tag: field(&json, "tag_name").unwrap_or_default(), assets })
 }
 
+/// The tag and asset names out of the JSON of a GitHub release.
+pub fn parse_release_names(text: &str) -> Result<(String, Vec<String>), String> {
+    let r = parse_release(text, "the repository")?;
+    Ok((r.tag, r.assets.into_iter().map(|a| a.name).collect()))
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
