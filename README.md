@@ -39,8 +39,9 @@ Options, install locations and manual downloads: [docs/install.md](docs/install.
 - cuts the dub so each part can be moved or deleted separately, with different ways to fill the gaps:
   - silence with configurable fade-in/fade-out
   - repeating the dub from before the gap, with configurable crossfade and number of repeats
-  - the original audio with configurable crossfades; its gain and DRC can be matched to the dub with one click
+  - the original audio with configurable crossfades; its gain and DRC can be matched to the dub over a range chosen with two clicks
 - exports to WAV, FLAC, AC-3, E-AC-3, AAC or Opus, with optional peak or LUFS normalization
+- [frame-based editing](docs/manual.md#frame-based-editing-untouched-mode) for AC-3, E-AC-3, AAC and DTS dubs: delays and cuts in whole frames, and an export that copies the frames unchanged and re-encodes only gaps, fades and crossfades with the source's bitrate and header fields (fills from the original can be copied too when both tracks match)
 - saves the work as a project file to continue later
 
 [Manual](docs/manual.md) · [Install](docs/install.md) · [Configuration](docs/configuration.md) · [Project file](docs/project_file.md) · [Changelog](changelog.md)
