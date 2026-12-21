@@ -173,9 +173,9 @@ pub(super) fn original_fx_controls(ui: &mut egui::Ui, fx: &mut OriginalFx) -> bo
 impl PitchApp {
     /// The gain and compressor of the original's fills as the contents of a popup, writing to
     /// `self.edit.original_fx` the way a gap's settings are written (one undo step per drag or click).
-    pub(super) fn original_fx_ui(&mut self, ui: &mut egui::Ui, enabled: bool) {
+    pub(super) fn original_fx_ui(&mut self, ui: &mut egui::Ui) {
         let mut fx = self.edit.original_fx;
-        let changed = ui.add_enabled_ui(enabled, |ui| original_fx_controls(ui, &mut fx)).inner;
+        let changed = original_fx_controls(ui, &mut fx);
         if changed {
             let dragging = ui.ctx().input(|i| i.pointer.any_down());
             if dragging {

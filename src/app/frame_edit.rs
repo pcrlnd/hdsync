@@ -16,12 +16,27 @@ pub(super) enum FrameGridState {
     Failed(String),
 }
 
+impl FrameGridState {
+    /// Takes up the result of a running probe.
+    pub(super) fn poll(&mut self) {
+        if let Self::Probing(rx) = self {
+            match rx.try_recv() {
+                Ok(Ok(grid)) => *self = Self::Ready(grid),
+                Ok(Err(e)) => *self = Self::Failed(e),
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => *self = Self::Failed("reading the frames stopped unexpectedly".into()),
+            }
+        }
+    }
+}
+
 /// The codec's name for messages.
 pub(super) fn codec_label(codec: FrameCodec) -> &'static str {
     match codec {
         FrameCodec::Ac3 => "AC-3",
         FrameCodec::Eac3 => "E-AC-3",
         FrameCodec::Aac => "AAC",
+        FrameCodec::Dts => "DTS",
     }
 }
 
@@ -79,7 +94,7 @@ mod tests {
     use super::*;
 
     fn grid() -> FrameGrid {
-        FrameGrid { codec: FrameCodec::Ac3, rate: 48000, samples: 1536, phase: 0.0, lead: 0 }
+        FrameGrid { codec: FrameCodec::Ac3, rate: 48000, samples: 1536, phase: 0.0, lead: 0, drc: false, history: false }
     }
 
     #[test]

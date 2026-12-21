@@ -32,6 +32,8 @@ pub enum Kind {
     ClearCuts,
     /// Moved the delays and cuts onto the frames of the second track (frame-based editing).
     SnapToFrames,
+    /// Made the original's gain and compressor neutral because fills are copied from its frames.
+    CopyFillsFromOriginal,
 }
 
 impl Kind {
@@ -50,6 +52,7 @@ impl Kind {
             Kind::Search => "search".to_owned(),
             Kind::ClearCuts => "clear cut points".to_owned(),
             Kind::SnapToFrames => "snap to frames".to_owned(),
+            Kind::CopyFillsFromOriginal => "copy fills from original".to_owned(),
         }
     }
 }

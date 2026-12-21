@@ -680,6 +680,41 @@ impl Edit {
         out
     }
 
+    /// The timeline ranges where only an original fill is heard, at gain 1: inside every original fill from the end
+    /// of its rising crossfade (`fill_in.1`) to the start of its falling one (`fill_out.0`), minus anything else
+    /// that is audible there (another fill, a repeat copy, a segment). Only when the original's gain and compressor
+    /// are neutral (0 dB, compressor off), else the fill is not the original's samples and there are none.
+    pub fn fill_clean_ranges(&self) -> Vec<(f64, f64)> {
+        let fx = self.original_fx;
+        if fx.gain_db != 0.0 || fx.drc {
+            return Vec::new();
+        }
+        let joins = self.joins();
+        let mut out = Vec::new();
+        let mut gains = Vec::new();
+        for j in joins.iter().filter(|j| j.has_fill) {
+            let mut ranges = vec![(j.fill_in.1, j.fill_out.0)];
+            for o in joins.iter().filter(|o| o.index != j.index) {
+                for f in [o.fill_range(), o.repeat_range()].into_iter().flatten() {
+                    ranges = subtract_range(ranges, f);
+                }
+            }
+            for (a, b) in ranges {
+                if b <= a {
+                    continue;
+                }
+                let clean = [a + 1e-6, (a + b) / 2.0, b - 1e-6].iter().all(|&t| {
+                    self.gains(t, &mut gains);
+                    gains.is_empty() && self.fill_gain(t) >= 0.9999
+                });
+                if clean {
+                    out.push((a, b));
+                }
+            }
+        }
+        out
+    }
+
     /// Cuts the segment at timeline time `t`; both halves keep its offset and the new cut gets `fill`
     /// for when it becomes a gap. Returns the index of the new cut.
     /// `min_dist` (seconds of `u`) is the smallest distance to another cut.

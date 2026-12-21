@@ -483,10 +483,14 @@ impl PitchApp {
     /// the frames that are copied.
     fn frame_export_window(&mut self, ctx: &egui::Context, grid: crate::frames::FrameGrid, stream: &crate::ffmpeg::AudioStream) {
         use crate::frames::FrameAction;
-        let (copied, encoded) = self
+        let (copied, from_original, encoded) = self
             .frame_plan_for(grid)
-            .map(|p| (p.actions.iter().filter(|a| matches!(a, FrameAction::Copy(_))).count(), p.actions.iter().filter(|a| matches!(a, FrameAction::Encode)).count()))
-            .unwrap_or((0, 0));
+            .map(|p| {
+                let n = |f: fn(&FrameAction) -> bool| p.actions.iter().filter(|a| f(a)).count();
+                (n(|a| matches!(a, FrameAction::Copy(_))), n(|a| matches!(a, FrameAction::CopyOriginal(_))), n(|a| matches!(a, FrameAction::Encode)))
+            })
+            .unwrap_or((0, 0, 0));
+        let fills_copied = self.fill_copy().is_some();
         let codec = super::frame_edit::codec_label(grid.codec);
         let ext = grid.codec.extension();
         let mut open = true;
@@ -520,10 +524,14 @@ impl PitchApp {
                 .on_disabled_hover_text("Fixed: the copied frames stay byte for byte as they are, so nothing may change the samples (format, bitrate, channels, normalization, gain)");
                 ui.label(RichText::new("Fixed by the frames that are copied unchanged.").weak());
                 ui.add_space(6.0);
-                let total = copied + encoded;
+                let total = copied + from_original + encoded;
                 ui.label(format!("{copied} of {total} frames are copied, {encoded} are re-encoded with ffmpeg."));
+                if fills_copied {
+                    ui.label(format!("{from_original} of {total} frames are copied from the original (its fills)."));
+                }
                 ui.label(RichText::new("A silent start gets a quiet frame of the file as its first frame, so the stream starts with the file's own header.").weak());
-                if grid.codec != crate::frames::FrameCodec::Aac {
+                // AC-3 and E-AC-3 always, DTS when the source has embedded dynamic range coefficients.
+                if matches!(grid.codec, crate::frames::FrameCodec::Ac3 | crate::frames::FrameCodec::Eac3) || (grid.codec == crate::frames::FrameCodec::Dts && grid.drc) {
                     ui.label(RichText::new(crate::frame_export::DRC_NOTE).color(icons::AMBER));
                 }
                 ui.add_space(8.0);

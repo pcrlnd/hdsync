@@ -1,4 +1,4 @@
-//! Frame-based editing of a compressed second track (AC-3, E-AC-3, AAC-LC): the frame grid of the source, parsers
+//! Frame-based editing of a compressed second track (AC-3, E-AC-3, AAC-LC, DTS core): the frame grid of the source, parsers
 //! for the frame headers, and the plan of which output frames are copied unchanged and which are re-encoded.
 //!
 //! Output frame `m` covers the timeline `[m * d, (m + 1) * d)` (`d` is the frame duration). With the segment offset
@@ -24,11 +24,19 @@ pub const JOIN_MARGIN: usize = 1;
 /// The sample rates ffmpeg's AC-3 and E-AC-3 encoders can write.
 const DOLBY_RATES: [u32; 3] = [48000, 44100, 32000];
 
+/// The sample rates ffmpeg's DTS (`dca`) encoder can write.
+const DTS_RATES: [u32; 9] = [48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000];
+
+/// Why DTS-HD and the like are refused.
+const DTS_CORE_ONLY: &str = "Frame-based editing supports DTS core only (ffmpeg cannot encode DTS-HD extensions; a lossless DTS-HD MA track can be decoded to WAV/W64 and edited losslessly instead)";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameCodec {
     Ac3,
     Eac3,
     Aac,
+    /// The core of DTS (DVD-style DTS, Blu-ray "DTS" without HD), frames of 512 samples.
+    Dts,
 }
 
 impl FrameCodec {
@@ -38,6 +46,7 @@ impl FrameCodec {
             "ac3" => Some(Self::Ac3),
             "eac3" => Some(Self::Eac3),
             "aac" => Some(Self::Aac),
+            "dts" => Some(Self::Dts),
             _ => None,
         }
     }
@@ -48,6 +57,7 @@ impl FrameCodec {
             Self::Ac3 => "ac3",
             Self::Eac3 => "eac3",
             Self::Aac => "aac",
+            Self::Dts => "dts",
         }
     }
 
@@ -58,6 +68,7 @@ impl FrameCodec {
         match self {
             Self::Ac3 | Self::Eac3 => 256,
             Self::Aac => 1024,
+            Self::Dts => DTS_OVERLAP,
         }
     }
 
@@ -67,6 +78,7 @@ impl FrameCodec {
             Self::Ac3 => "ac3",
             Self::Eac3 => "eac3",
             Self::Aac => "adts",
+            Self::Dts => "dts",
         }
     }
 }
@@ -87,9 +99,25 @@ pub struct FrameGrid {
     /// How many frames of the stream start before `u = 0` (the decoder skips part or all of them: priming, encoder
     /// delay). The frame that starts at `boundary(n)` is frame `n + lead` of the stream (as `split_frames` lists it).
     pub lead: usize,
+    /// DTS: the source's frames carry embedded dynamic range coefficients (DYNF), which re-encoded frames do not.
+    pub drc: bool,
+    /// DTS: the source's frames have the predictor history flag (HFLAG) set, so a frame's ADPCM prediction starts
+    /// from the reconstruction of the frame before it (see `lookback_samples`).
+    pub history: bool,
 }
 
 impl FrameGrid {
+    /// How far before its own slot the audio of a frame has to equal the source's for a copy of the frame to decode
+    /// as the source does. With ADPCM prediction (DTS with HFLAG) a frame is predicted from the last subband samples of
+    /// the frame before it, which come from that frame's audio and the 480 samples of filter bank memory before it: a
+    /// copy that follows other audio (a hard join, or a re-encoded run of a fade, crossfade or fill) decodes wrongly
+    /// for thousands of samples (measured: about 6500 samples above -60 dB after a jump), one that follows a
+    /// re-encode of the same audio decodes as the source up to the re-encoding noise (about 1500 samples above
+    /// -60 dB, `the_lookback_makes_a_copy_follow_the_source`). Zero for codecs without such history.
+    pub fn lookback_samples(&self) -> u32 {
+        if self.codec == FrameCodec::Dts && self.history { self.samples + self.codec.overlap_samples() } else { 0 }
+    }
+
     /// Length of a frame in seconds.
     pub fn duration(&self) -> f64 {
         self.samples as f64 / self.rate as f64
@@ -309,6 +337,7 @@ pub fn frame_len(codec: FrameCodec, d: &[u8]) -> Option<usize> {
         FrameCodec::Ac3 => ac3_len(d),
         FrameCodec::Eac3 => eac3_len(d),
         FrameCodec::Aac => parse_adts(d).map(|h| h.frame_length),
+        FrameCodec::Dts => dts_len(d),
     }
 }
 
@@ -642,6 +671,199 @@ pub fn parse_adts(d: &[u8]) -> Option<AdtsHeader> {
     (frame_length >= h.header_len()).then_some(h)
 }
 
+// ------------------------------------------------------------------------------------------------ DTS core
+
+/// The overlap of a DTS core frame into the next one: 15 blocks of 32 samples, the memory of the 512 taps of the 32-band
+/// synthesis filter bank (measured with
+/// `the_overlap_of_a_splice_is_what_overlap_samples_says`).
+const DTS_OVERLAP: u32 = 480;
+
+/// The fields of the DTS core frame header after the sync word, in bit stream order (ETSI TS 102 114 V1.6.1,
+/// table 5-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtsField {
+    /// Frame type: 1 normal, 0 termination.
+    Ftype,
+    /// Deficit sample count (31 for a normal frame).
+    Short,
+    /// CRC present flag.
+    Cpf,
+    /// Number of 32 sample blocks - 1.
+    Nblks,
+    /// Frame size in bytes - 1.
+    Fsize,
+    /// Channel arrangement.
+    Amode,
+    Sfreq,
+    /// Targeted bit rate code.
+    Rate,
+    /// Reserved, always 0.
+    FixedBit,
+    /// Embedded dynamic range coefficients.
+    Dynf,
+    /// Embedded time stamp.
+    Timef,
+    /// Auxiliary data bytes.
+    Auxf,
+    Hdcd,
+    ExtAudioId,
+    /// Extension audio data (XCH, X96, XXCH) behind the core.
+    ExtAudio,
+    /// DSYNC after every subframe (0) or subsubframe (1).
+    Aspf,
+    /// LFE channel: 0 none, 1 with 128 times, 2 with 64 times interpolation.
+    Lff,
+    /// Predictor history flag.
+    Hflag,
+    /// Header CRC (only when CPF is set).
+    Hcrc,
+    /// Multirate interpolator switch.
+    Filts,
+    /// Encoder software revision.
+    Vernum,
+    /// Copy history.
+    Chist,
+    /// Source PCM resolution (and the ES flag in its lowest bit).
+    Pcmr,
+    /// Front sum/difference flag.
+    Sumf,
+    /// Surround sum/difference flag.
+    Sums,
+    /// Dialog normalization (valid for VERNUM 6 and 7, else unspecified).
+    Dialnorm,
+}
+
+impl DtsField {
+    pub const ALL: [DtsField; 26] = [
+        Self::Ftype, Self::Short, Self::Cpf, Self::Nblks, Self::Fsize, Self::Amode, Self::Sfreq, Self::Rate, Self::FixedBit, Self::Dynf, Self::Timef,
+        Self::Auxf, Self::Hdcd, Self::ExtAudioId, Self::ExtAudio, Self::Aspf, Self::Lff, Self::Hflag, Self::Hcrc, Self::Filts, Self::Vernum, Self::Chist,
+        Self::Pcmr, Self::Sumf, Self::Sums, Self::Dialnorm,
+    ];
+
+    /// Width in bits.
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Ftype | Self::Cpf | Self::FixedBit | Self::Dynf | Self::Timef | Self::Auxf | Self::Hdcd | Self::ExtAudio | Self::Aspf | Self::Hflag | Self::Filts | Self::Sumf | Self::Sums => 1,
+            Self::Chist | Self::Lff => 2,
+            Self::ExtAudioId | Self::Pcmr => 3,
+            Self::Sfreq | Self::Vernum | Self::Dialnorm => 4,
+            Self::Short | Self::Rate => 5,
+            Self::Amode => 6,
+            Self::Nblks => 7,
+            Self::Fsize => 14,
+            Self::Hcrc => 16,
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|f| *f == self).unwrap()
+    }
+
+    /// Bit offset of the field from the start of the frame (the sync word is 32 bits); `None` for the header CRC of a
+    /// frame without one.
+    pub fn bit_offset(self, cpf: bool) -> Option<usize> {
+        let mut at = 32;
+        for f in Self::ALL {
+            if f == Self::Hcrc && !cpf {
+                if self == f {
+                    return None;
+                }
+                continue;
+            }
+            if f == self {
+                return Some(at);
+            }
+            at += f.bits() as usize;
+        }
+        None
+    }
+}
+
+/// The core frame header of a DTS stream (everything before the primary audio coding header).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DtsHeader {
+    /// The raw value of every field, in the order of [`DtsField::ALL`] (the header CRC is 0 without one).
+    raw: [u32; 26],
+    /// Size of the frame in bytes (FSIZE + 1).
+    pub frame_len: usize,
+    /// Samples per channel in the frame ((NBLKS + 1) * 32).
+    pub samples: u32,
+    pub sample_rate: u32,
+    /// Length of the header in bits (the sync word to the dialog normalization).
+    pub header_bits: usize,
+}
+
+const DTS_SYNC: [u8; 4] = [0x7F, 0xFE, 0x80, 0x01];
+/// The sync word of an extension substream (DTS-HD) behind the core.
+const DTS_EXSS_SYNC: [u8; 4] = [0x64, 0x58, 0x20, 0x25];
+/// The sync words of the 16 bit little endian, 14 bit big endian and 14 bit little endian layouts of a DTS stream.
+const DTS_OTHER_SYNCS: [&[u8]; 3] = [&[0xFE, 0x7F, 0x01, 0x80], &[0x1F, 0xFF, 0xE8, 0x00, 0x07], &[0xFF, 0x1F, 0x00, 0xE8]];
+const DTS_RATE_TABLE: [u32; 16] = [0, 8000, 16000, 32000, 0, 0, 11025, 22050, 44100, 0, 0, 12000, 24000, 48000, 0, 0];
+
+impl DtsHeader {
+    pub fn get(&self, f: DtsField) -> u32 {
+        self.raw[f.index()]
+    }
+
+    pub fn flag(&self, f: DtsField) -> bool {
+        self.get(f) == 1
+    }
+
+    /// Whether the header CRC (and with it every other CRC of the frame) is there.
+    pub fn crc_present(&self) -> bool {
+        self.flag(DtsField::Cpf)
+    }
+}
+
+/// The header of a DTS core frame that starts `d`, if it is a valid one (the header fields have to be in `d`).
+pub fn parse_dts(d: &[u8]) -> Option<DtsHeader> {
+    if d.len() < 13 || d[..4] != DTS_SYNC {
+        return None;
+    }
+    let mut b = Bits::new(d);
+    b.skip(32)?;
+    let mut raw = [0u32; 26];
+    let mut cpf = false;
+    for (i, f) in DtsField::ALL.iter().enumerate() {
+        if *f == DtsField::Hcrc && !cpf {
+            continue;
+        }
+        raw[i] = b.get(f.bits())?;
+        if *f == DtsField::Cpf {
+            cpf = raw[i] == 1;
+        }
+    }
+    let v = |f: DtsField| raw[f.index()];
+    let sample_rate = DTS_RATE_TABLE[v(DtsField::Sfreq) as usize];
+    // Valid ranges of the spec: NBLKS 5..=127, FSIZE 95..=16383, the reserved bit is 0, a normal frame has a deficit
+    // sample count of 31, LFF 3 and the PCM resolutions 4 and 7 are invalid.
+    let ok = sample_rate != 0
+        && (5..=127).contains(&v(DtsField::Nblks))
+        && (95..=16383).contains(&v(DtsField::Fsize))
+        && v(DtsField::FixedBit) == 0
+        && (v(DtsField::Ftype) == 0 || v(DtsField::Short) == 31)
+        && v(DtsField::Lff) != 3
+        && ![4, 7].contains(&v(DtsField::Pcmr))
+        && v(DtsField::Amode) < 16;
+    ok.then(|| DtsHeader { raw, frame_len: v(DtsField::Fsize) as usize + 1, samples: (v(DtsField::Nblks) + 1) * 32, sample_rate, header_bits: b.pos })
+}
+
+fn dts_len(d: &[u8]) -> Option<usize> {
+    parse_dts(d).map(|h| h.frame_len)
+}
+
+/// Writes `value` into the `bits` bits at bit `pos` of `data`.
+pub fn set_bits(data: &mut [u8], pos: usize, bits: u32, value: u32) {
+    for i in 0..bits as usize {
+        let (at, mask) = ((pos + i) >> 3, 0x80u8 >> ((pos + i) & 7));
+        if value >> (bits as usize - 1 - i) & 1 == 1 {
+            data[at] |= mask;
+        } else {
+            data[at] &= !mask;
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ splitting
 
 /// Whether a valid frame header of `codec` starts `rest`.
@@ -677,7 +899,7 @@ pub fn split_frames(codec: FrameCodec, data: &[u8]) -> Vec<(usize, usize)> {
 
 // ------------------------------------------------------------------------------------------------ probing
 
-const NEEDS_TRACK: &str = "Frame-based editing needs an AC-3, E-AC-3 or AAC second track";
+const NEEDS_TRACK: &str = "Frame-based editing needs an AC-3, E-AC-3, AAC or DTS second track";
 
 /// How many packets are looked at.
 const PROBE_PACKETS: usize = 16;
@@ -692,19 +914,36 @@ pub fn probe_grid(tools: &Tools, file: &Path, stream: &AudioStream) -> Result<Fr
     if codec == FrameCodec::Eac3 && profile.contains("atmos") {
         return Err("Frame-based editing does not support E-AC-3 with Dolby Atmos".into());
     }
-    if codec != FrameCodec::Aac && !DOLBY_RATES.contains(&stream.sample_rate) {
+    if codec == FrameCodec::Dts {
+        // ffprobe's profile names: "DTS", "DTS-ES", "DTS 96/24", "DTS-HD MA", "DTS-HD HRA", "DTS Express", "DTS:X ..."
+        if profile.contains("hd") || profile.contains("express") || profile.contains("dts:x") {
+            return Err(DTS_CORE_ONLY.into());
+        }
+        if profile.contains("es") || profile.contains("96/24") {
+            return Err("Frame-based editing does not support DTS-ES or DTS 96/24: ffmpeg cannot encode their extension audio".into());
+        }
+        if !DTS_RATES.contains(&stream.sample_rate) {
+            return Err(format!("ffmpeg cannot encode DTS at {} Hz", stream.sample_rate));
+        }
+    } else if codec != FrameCodec::Aac && !DOLBY_RATES.contains(&stream.sample_rate) {
         return Err(format!("ffmpeg cannot encode {} at {} Hz (48000, 44100 or 32000 Hz only)", if codec == FrameCodec::Ac3 { "AC-3" } else { "E-AC-3" }, stream.sample_rate));
     }
     let (first_pts, start_time, dur_time, rate, skip) = probe_packets(tools, file, stream)?;
     let bytes = extract_frames(tools, file, stream, codec)?;
+    if codec == FrameCodec::Dts {
+        dts_stream_refusals(&bytes)?;
+    }
     let frames = split_frames(codec, &bytes);
     if frames.is_empty() {
         return Err("Cannot read the frames of the second track".into());
     }
     let mut expected = match codec {
         FrameCodec::Aac => 1024,
+        FrameCodec::Dts => 512,
         _ => 1536,
     };
+    let mut drc = false;
+    let mut history = false;
     for &(at, len) in &frames {
         let f = &bytes[at..at + len];
         match codec {
@@ -734,9 +973,19 @@ pub fn probe_grid(tools: &Tools, file: &Path, stream: &AudioStream) -> Result<Fr
                 }
                 expected = h.samples();
             }
+            FrameCodec::Dts => {
+                let h = parse_dts(f).ok_or("Cannot read the DTS frame headers")?;
+                dts_frame_refusals(&h)?;
+                drc |= h.flag(DtsField::Dynf);
+                history |= h.flag(DtsField::Hflag);
+            }
         }
     }
-    let samples = (dur_time * rate as f64).round() as u32;
+    let mut samples = (dur_time * rate as f64).round() as u32;
+    // Matroska stores times in milliseconds: 10.67 ms is 11 ms there. The frame headers know the length.
+    if codec == FrameCodec::Dts && (dur_time - expected as f64 / rate as f64).abs() <= 0.0006 {
+        samples = expected;
+    }
     if samples != expected {
         return Err(format!("Unexpected frame length of {samples} samples (expected {expected})"));
     }
@@ -746,7 +995,63 @@ pub fn probe_grid(tools: &Tools, file: &Path, stream: &AudioStream) -> Result<Fr
         None => (((first_pts - start_time) * rate as f64).round() as i64).rem_euclid(samples as i64),
     };
     let lead = skip.map_or(0, |s| s.div_ceil(samples as u64) as usize);
-    Ok(FrameGrid { codec, rate, samples, phase: phase_samples as f64 / rate as f64, lead })
+    Ok(FrameGrid { codec, rate, samples, phase: phase_samples as f64 / rate as f64, lead, drc, history })
+}
+
+/// The channel arrangements (AMODE, with or without the LFE channel) of a DTS core that ffmpeg's encoder writes
+/// again: mono, stereo, quad(side), 5.0(side) and 5.1(side).
+pub fn dts_layout(amode: u32, lfe: bool) -> Option<&'static str> {
+    match (amode, lfe) {
+        (0, false) => Some("mono"),
+        (2, false) => Some("stereo"),
+        (8, false) => Some("quad(side)"),
+        (9, false) => Some("5.0(side)"),
+        (9, true) => Some("5.1(side)"),
+        _ => None,
+    }
+}
+
+/// What makes one DTS core frame unfit for frame-based editing.
+fn dts_frame_refusals(h: &DtsHeader) -> Result<(), String> {
+    if h.flag(DtsField::ExtAudio) {
+        return Err("Frame-based editing does not support DTS-ES, DTS 96/24 or other core frames with extension audio: ffmpeg cannot encode it".into());
+    }
+    if h.samples != 512 {
+        return Err(format!("Frame-based editing needs DTS frames of 512 samples (this has {} samples per frame)", h.samples));
+    }
+    if !h.flag(DtsField::Ftype) {
+        return Err("Frame-based editing does not support DTS termination frames".into());
+    }
+    if h.crc_present() {
+        // The CRC words (frame header, audio header, side information) are part of the frame's layout, which
+        // ffmpeg's encoder does not write.
+        return Err("Frame-based editing does not support DTS frames with CRC words (CPF set): ffmpeg's encoder writes none".into());
+    }
+    let (amode, lfe) = (h.get(DtsField::Amode), h.get(DtsField::Lff) != 0);
+    if dts_layout(amode, lfe).is_none() {
+        return Err(format!("ffmpeg cannot encode this DTS channel arrangement (AMODE {amode}{}); mono, stereo, 4.0, 5.0 and 5.1 only", if lfe { " with LFE" } else { "" }));
+    }
+    Ok(())
+}
+
+/// What makes a whole raw DTS stream unfit (the extension substreams of DTS-HD behind the core frames, 14 bit and
+/// little endian DTS), found in the first packets.
+fn dts_stream_refusals(bytes: &[u8]) -> Result<(), String> {
+    if let Some(p) = bytes.windows(4).position(|w| w == DTS_SYNC)
+        && let Some(len) = dts_len(&bytes[p..])
+        && bytes.get(p + len..p + len + 4) == Some(&DTS_EXSS_SYNC[..])
+    {
+        return Err(DTS_CORE_ONLY.into());
+    }
+    if bytes.windows(4).position(|w| w == DTS_SYNC).is_none() {
+        if DTS_OTHER_SYNCS.iter().any(|s| bytes.starts_with(s)) {
+            return Err("Frame-based editing does not support 14-bit or little-endian DTS".into());
+        }
+        if bytes.windows(4).any(|w| w == DTS_EXSS_SYNC) {
+            return Err(DTS_CORE_ONLY.into());
+        }
+    }
+    Ok(())
 }
 
 /// ffprobe's first packets of the stream: the time of the first one, the start time of the stream, the duration of
@@ -802,14 +1107,63 @@ fn extract_frames(tools: &Tools, file: &Path, stream: &AudioStream, codec: Frame
 /// What an output frame is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameAction {
-    /// A copy of this source frame.
+    /// A copy of this source frame (of the second track).
     Copy(usize),
+    /// A copy of this frame of the original track's stream (a fill copied frame for frame).
+    CopyOriginal(usize),
     /// Encoded from the mixed audio.
     Encode,
 }
 
+impl FrameAction {
+    /// Whether the frame is a copy of a frame of either track.
+    pub fn is_copy(self) -> bool {
+        !matches!(self, Self::Encode)
+    }
+}
+
+/// The original track's frames, for the fills copied from it (see [`plan_with_fills`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillSource {
+    /// The original's frame grid (the original plays at `u = t`).
+    pub grid: FrameGrid,
+    /// How many frames its stream has (`split_frames`).
+    pub frames: usize,
+}
+
 /// Offsets closer than this (seconds) are the same.
 const SAME_OFFSET: f64 = 1e-9;
+
+/// Where a copied frame comes from, for the jump check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyFrom {
+    Second(usize),
+    Original(usize),
+}
+
+impl CopyFrom {
+    fn of(a: FrameAction) -> Option<Self> {
+        match a {
+            FrameAction::Copy(n) => Some(Self::Second(n)),
+            FrameAction::CopyOriginal(n) => Some(Self::Original(n)),
+            FrameAction::Encode => None,
+        }
+    }
+
+    /// Whether `next` is the frame right after `self` in the same stream.
+    fn followed_by(self, next: Self) -> bool {
+        match (self, next) {
+            (Self::Second(a), Self::Second(b)) | (Self::Original(a), Self::Original(b)) => b == a + 1,
+            _ => false,
+        }
+    }
+}
+
+/// [`plan_with_fills`] without frames copied from the original.
+#[allow(dead_code)] // only the tests use it
+pub fn plan(edit: &Edit, grid: &FrameGrid, source_frames: usize, end: f64) -> Vec<FrameAction> {
+    plan_with_fills(edit, grid, source_frames, end, None)
+}
 
 /// `source_frames` is the number of frames of the stream (`split_frames`); `Copy(i)` is the index of a frame of it
 /// (the frame that starts at `boundary(n)` is `n + grid.lead`, and only frames from `u = 0` on are copied).
@@ -822,11 +1176,17 @@ const SAME_OFFSET: f64 = 1e-9;
 /// one clean range of a segment (see [`Edit::clean_ranges`]; neighbouring ranges with the same offset count as one;
 /// at a hard join this makes the frame before the join the encoded one), at an aligned offset, and the source frame
 /// exists. Everything else is encoded. As a safety net the [`JOIN_MARGIN`] frames before a jump between copied
-/// source frames (`Copy(a)` then `Copy(b)`, `b != a + 1`) are encoded too.
-pub fn plan(edit: &Edit, grid: &FrameGrid, source_frames: usize, end: f64) -> Vec<FrameAction> {
+/// frames (two neighbours that are not the same source's consecutive frames) are encoded too.
+///
+/// With `fills` (the original's frames, see [`Edit::fill_clean_ranges`]) a frame whose support (with the larger
+/// overlap and lookback of the two grids) lies in one range where only the original's fill is heard, at gain 1, is
+/// `CopyOriginal(n)`, `n` being the original's stream frame that starts at the frame's own time, if there is one
+/// (the original's frames are aligned to the output grid within half a sample and exist).
+pub fn plan_with_fills(edit: &Edit, grid: &FrameGrid, source_frames: usize, end: f64, fills: Option<FillSource>) -> Vec<FrameAction> {
     let d = grid.duration();
     let tol = 0.25 / grid.rate as f64;
-    let ov = grid.codec.overlap_samples() as f64 / grid.rate as f64;
+    let ov = grid.codec.overlap_samples().max(fills.map_or(0, |f| f.grid.codec.overlap_samples())) as f64 / grid.rate as f64;
+    let back = grid.lookback_samples().max(fills.map_or(0, |f| f.grid.lookback_samples())) as f64 / grid.rate as f64;
     let count = ((end / d) - 1e-9).ceil().max(0.0) as usize;
     // Clean ranges in time order, neighbours with the same offset merged (a seamless cut).
     let mut ranges = edit.clean_ranges();
@@ -838,31 +1198,54 @@ pub fn plan(edit: &Edit, grid: &FrameGrid, source_frames: usize, end: f64) -> Ve
             _ => merged.push(r),
         }
     }
+    let mut fill_ranges = if fills.is_some() { edit.fill_clean_ranges() } else { Vec::new() };
+    fill_ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut actions: Vec<FrameAction> = (0..count)
         .map(|m| {
             let (lo, hi) = (m as f64 * d, (m + 1) as f64 * d);
             let hi = (hi + ov).min(end.max(hi));
+            // With a lookback the audio before the frame has to be the source's too (not before the timeline's start,
+            // where there is nothing: such a frame is judged by its own slot only).
+            let from = if lo - back < -tol { lo } else { lo - back };
             // Ranges are disjoint: the last one that starts at or before the frame is the only candidate.
             let i = merged.partition_point(|r| r.0 <= lo + tol);
-            let Some(&(a, b, k)) = i.checked_sub(1).map(|i| &merged[i]) else { return FrameAction::Encode };
-            if a > lo + tol || b < hi - tol {
+            if let Some(&(a, b, k)) = i.checked_sub(1).map(|i| &merged[i])
+                && a <= from + tol
+                && b >= hi - tol
+            {
+                let u = lo + edit.offsets[k];
+                let n = ((u - grid.phase) / d).round();
+                if n >= 0.0 && n + (grid.lead as f64) < source_frames as f64 && (u - grid.boundary(n as i64)).abs() <= 0.5 / grid.rate as f64 {
+                    return FrameAction::Copy(n as usize + grid.lead);
+                }
                 return FrameAction::Encode;
             }
-            let u = lo + edit.offsets[k];
-            let n = ((u - grid.phase) / d).round();
-            if n < 0.0 || n + grid.lead as f64 >= source_frames as f64 || (u - grid.boundary(n as i64)).abs() > 0.5 / grid.rate as f64 {
-                return FrameAction::Encode;
+            if let Some(src) = fills {
+                let i = fill_ranges.partition_point(|r| r.0 <= lo + tol);
+                if let Some(&(a, b)) = i.checked_sub(1).map(|i| &fill_ranges[i])
+                    && a <= from + tol
+                    && b >= hi - tol
+                {
+                    // The original plays at u = t.
+                    let g = &src.grid;
+                    let n = ((lo - g.phase) / g.duration()).round();
+                    if n >= 0.0 && n + (g.lead as f64) < src.frames as f64 && (lo - g.boundary(n as i64)).abs() <= 0.5 / g.rate as f64 {
+                        return FrameAction::CopyOriginal(n as usize + g.lead);
+                    }
+                }
             }
-            FrameAction::Copy(n as usize + grid.lead)
+            FrameAction::Encode
         })
         .collect();
-    // Re-encode the frames before a jump between copied source frames.
+    // Re-encode the frames before a jump between copied frames.
     let original = actions.clone();
     for m in 1..count {
-        if let (FrameAction::Copy(a), FrameAction::Copy(b)) = (original[m - 1], original[m])
-            && b != a + 1
+        if let (Some(a), Some(b)) = (CopyFrom::of(original[m - 1]), CopyFrom::of(original[m]))
+            && !a.followed_by(b)
         {
-            for x in &mut actions[m.saturating_sub(JOIN_MARGIN)..m] {
+            // With a history the frame after the jump is wrong too.
+            let upto = if back > 0.0 { m + 1 } else { m };
+            for x in &mut actions[m.saturating_sub(JOIN_MARGIN)..upto] {
                 *x = FrameAction::Encode;
             }
         }
@@ -877,7 +1260,7 @@ pub fn plan_spans(actions: &[FrameAction]) -> Vec<(usize, usize)> {
     for (i, a) in actions.iter().enumerate() {
         match (a, start) {
             (FrameAction::Encode, None) => start = Some(i),
-            (FrameAction::Copy(_), Some(s)) => {
+            (a, Some(s)) if a.is_copy() => {
                 out.push((s, i));
                 start = None;
             }
@@ -897,7 +1280,7 @@ mod tests {
     use crate::cut::{GapFill, GapMode};
 
     fn grid() -> FrameGrid {
-        FrameGrid { codec: FrameCodec::Ac3, rate: 48000, samples: 1536, phase: 0.0, lead: 0 }
+        FrameGrid { codec: FrameCodec::Ac3, rate: 48000, samples: 1536, phase: 0.0, lead: 0, drc: false, history: false }
     }
 
     fn two(cuts: f64, offsets: [f64; 2], fill: GapFill) -> Edit {
@@ -1039,6 +1422,117 @@ mod tests {
         assert!(parse_adts(&[0xff, 0xf1]).is_none());
     }
 
+    /// The first bytes of a frame made with ffmpeg's dca encoder: 5.1, 768 kbit/s, 48 kHz.
+    const DTS_51: [u8; 16] = [0x7f, 0xfe, 0x80, 0x01, 0xfc, 0x3c, 0x3f, 0xf2, 0x75, 0xe0, 0x05, 0x38, 0x00, 0x09, 0xef, 0x7b];
+
+    #[test]
+    fn dts_51_768k() {
+        let h = parse_dts(&DTS_51).unwrap();
+        assert_eq!((h.frame_len, h.samples, h.sample_rate, h.header_bits), (1024, 512, 48000, 104));
+        assert_eq!(frame_len(FrameCodec::Dts, &DTS_51), Some(1024));
+        let v = |f| h.get(f);
+        assert_eq!((v(DtsField::Ftype), v(DtsField::Short), v(DtsField::Cpf), v(DtsField::Nblks), v(DtsField::Fsize)), (1, 31, 0, 15, 1023));
+        assert_eq!((v(DtsField::Amode), v(DtsField::Sfreq), v(DtsField::Rate), v(DtsField::FixedBit)), (9, 13, 15, 0));
+        assert_eq!((v(DtsField::Dynf), v(DtsField::Timef), v(DtsField::Auxf), v(DtsField::Hdcd), v(DtsField::ExtAudioId), v(DtsField::ExtAudio)), (0, 0, 0, 0, 0, 0));
+        assert_eq!((v(DtsField::Aspf), v(DtsField::Lff), v(DtsField::Hflag), v(DtsField::Hcrc)), (0, 2, 1, 0));
+        assert_eq!((v(DtsField::Filts), v(DtsField::Vernum), v(DtsField::Chist), v(DtsField::Pcmr), v(DtsField::Sumf), v(DtsField::Sums), v(DtsField::Dialnorm)), (0, 7, 0, 0, 0, 0, 0));
+        assert!(!h.crc_present());
+        assert!(parse_dts(&DTS_51[1..]).is_none() && parse_dts(&DTS_51[..12]).is_none());
+        assert_eq!(dts_layout(9, true), Some("5.1(side)"));
+        assert_eq!(dts_layout(9, false), Some("5.0(side)"));
+        assert_eq!(dts_layout(1, false), None);
+        assert_eq!(dts_layout(7, false), None);
+        assert!(dts_frame_refusals(&h).is_ok());
+    }
+
+    #[test]
+    fn dts_field_offsets_follow_the_header() {
+        // Without CRC: the sync word, then FTYPE.. in order; the last field ends at bit 104.
+        assert_eq!(DtsField::Ftype.bit_offset(false), Some(32));
+        assert_eq!(DtsField::Fsize.bit_offset(false), Some(46));
+        assert_eq!(DtsField::Amode.bit_offset(false), Some(60));
+        assert_eq!(DtsField::Hflag.bit_offset(false), Some(87));
+        assert_eq!(DtsField::Hcrc.bit_offset(false), None);
+        assert_eq!(DtsField::Filts.bit_offset(false), Some(88));
+        assert_eq!(DtsField::Vernum.bit_offset(false), Some(89));
+        assert_eq!(DtsField::Dialnorm.bit_offset(false), Some(100));
+        // With CRC: HCRC after HFLAG, everything behind it 16 bits later.
+        assert_eq!(DtsField::Hcrc.bit_offset(true), Some(88));
+        assert_eq!(DtsField::Vernum.bit_offset(true), Some(105));
+        assert_eq!(DtsField::ALL.iter().map(|f| f.bits()).sum::<u32>(), 72 + 16);
+        // Every offset matches where the parser reads: set a field and read it back.
+        for f in DtsField::ALL.iter().filter(|f| **f != DtsField::Hcrc && **f != DtsField::Cpf) {
+            let mut d = DTS_51.to_vec();
+            let all = (1u32 << f.bits()) - 1;
+            // A value the parser accepts for every field is not needed: read the raw bits.
+            set_bits(&mut d, f.bit_offset(false).unwrap(), f.bits(), all);
+            let mut b = Bits::new(&d);
+            b.skip(f.bit_offset(false).unwrap()).unwrap();
+            assert_eq!(b.get(f.bits()), Some(all), "{f:?}");
+        }
+        let mut d = DTS_51.to_vec();
+        set_bits(&mut d, DtsField::Dialnorm.bit_offset(false).unwrap(), 4, 0b1011);
+        set_bits(&mut d, DtsField::Vernum.bit_offset(false).unwrap(), 4, 6);
+        let h = parse_dts(&d).unwrap();
+        assert_eq!((h.get(DtsField::Dialnorm), h.get(DtsField::Vernum), h.get(DtsField::Filts), h.get(DtsField::Chist)), (11, 6, 0, 0));
+        set_bits(&mut d, DtsField::Fsize.bit_offset(false).unwrap(), 14, 2012);
+        assert_eq!(parse_dts(&d).unwrap().frame_len, 2013);
+    }
+
+    #[test]
+    fn dts_header_with_crc_has_its_16_bits() {
+        // CPF set: 16 more bits (HCRC) between HFLAG and FILTS, so the header is 120 bits.
+        let mut d = DTS_51.to_vec();
+        d.extend_from_slice(&[0; 8]);
+        set_bits(&mut d, DtsField::Cpf.bit_offset(false).unwrap(), 1, 1);
+        // Shift everything from bit 88 on by 16 bits and put an HCRC of 0xABCD there.
+        let tail: Vec<u8> = d[11..].to_vec();
+        d.truncate(11);
+        d.extend_from_slice(&[0xAB, 0xCD]);
+        d.extend_from_slice(&tail);
+        // HFLAG was bit 87: the last bit of byte 10; byte 11 now starts HCRC.
+        let h = parse_dts(&d).unwrap();
+        assert!(h.crc_present());
+        assert_eq!((h.get(DtsField::Hcrc), h.get(DtsField::Hflag), h.get(DtsField::Filts), h.get(DtsField::Vernum), h.header_bits), (0xABCD, 1, 0, 7, 120));
+        assert!(dts_frame_refusals(&h).unwrap_err().contains("CRC"));
+    }
+
+    #[test]
+    fn dts_refusals() {
+        let h = parse_dts(&DTS_51).unwrap();
+        let with = |f: DtsField, v: u32| {
+            let mut d = DTS_51.to_vec();
+            set_bits(&mut d, f.bit_offset(false).unwrap(), f.bits(), v);
+            parse_dts(&d).unwrap()
+        };
+        assert!(dts_frame_refusals(&with(DtsField::ExtAudio, 1)).unwrap_err().contains("extension audio"));
+        assert!(dts_frame_refusals(&with(DtsField::Nblks, 7)).unwrap_err().contains("512 samples"));
+        assert!(dts_frame_refusals(&with(DtsField::Ftype, 0)).unwrap_err().contains("termination"));
+        assert!(dts_frame_refusals(&with(DtsField::Amode, 6)).unwrap_err().contains("AMODE 6"));
+        assert!(dts_frame_refusals(&with(DtsField::Lff, 0)).is_ok()); // 5.0
+        assert!(dts_frame_refusals(&with(DtsField::Amode, 2)).unwrap_err().contains("with LFE")); // 2.1
+        assert!(dts_frame_refusals(&h).is_ok());
+        // Invalid headers do not parse: reserved bit, LFF 3, PCM resolution 4, an unknown sample rate.
+        for (f, v) in [(DtsField::FixedBit, 1), (DtsField::Lff, 3), (DtsField::Pcmr, 4), (DtsField::Sfreq, 5), (DtsField::Short, 30), (DtsField::Nblks, 4)] {
+            let mut d = DTS_51.to_vec();
+            set_bits(&mut d, f.bit_offset(false).unwrap(), f.bits(), v);
+            assert!(parse_dts(&d).is_none(), "{f:?}");
+        }
+        // A DTS-HD stream: the extension substream follows the core frame.
+        let mut hd = synth(&DTS_51, 1024, 2);
+        hd.truncate(1024);
+        hd.extend_from_slice(&DTS_EXSS_SYNC);
+        hd.extend_from_slice(&[0; 100]);
+        assert_eq!(dts_stream_refusals(&hd).unwrap_err(), DTS_CORE_ONLY);
+        assert!(dts_stream_refusals(&synth(&DTS_51, 1024, 3)).is_ok());
+        // 14 bit and little endian streams.
+        for s in DTS_OTHER_SYNCS {
+            let mut d = s.to_vec();
+            d.extend_from_slice(&[0; 64]);
+            assert!(dts_stream_refusals(&d).unwrap_err().contains("14-bit or little-endian"));
+        }
+    }
+
     /// A stream of `n` frames of `header` padded with zeros to `len` bytes.
     fn synth(header: &[u8], len: usize, n: usize) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1051,7 +1545,7 @@ mod tests {
 
     #[test]
     fn splitting_resyncs_after_garbage() {
-        for (codec, header, len) in [(FrameCodec::Ac3, &AC3_STEREO[..], 768), (FrameCodec::Eac3, &EAC3_51[..], 2560), (FrameCodec::Aac, &ADTS_STEREO[..], 193)] {
+        for (codec, header, len) in [(FrameCodec::Ac3, &AC3_STEREO[..], 768), (FrameCodec::Eac3, &EAC3_51[..], 2560), (FrameCodec::Aac, &ADTS_STEREO[..], 193), (FrameCodec::Dts, &DTS_51[..], 1024)] {
             let clean = synth(header, len, 4);
             assert_eq!(split_frames(codec, &clean), (0..4).map(|i| (i * len, len)).collect::<Vec<_>>(), "{codec:?}");
             // Garbage in front, in the middle and a cut-off last frame.
@@ -1063,6 +1557,10 @@ mod tests {
             let got = split_frames(codec, &dirty);
             assert_eq!(got, vec![(6, len), (6 + len, len), (6 + 2 * len + 4, len), (6 + 3 * len + 4, len)], "{codec:?}");
         }
+        // A frame of the 2013 bytes of the usual full rate DTS.
+        let mut full = DTS_51.to_vec();
+        set_bits(&mut full, DtsField::Fsize.bit_offset(false).unwrap(), 14, 2012);
+        assert_eq!(split_frames(FrameCodec::Dts, &synth(&full, 2013, 3)), vec![(0, 2013), (2013, 2013), (4026, 2013)]);
         assert!(split_frames(FrameCodec::Ac3, &[]).is_empty());
         assert!(split_frames(FrameCodec::Ac3, &[0x0b, 0x77]).is_empty());
     }
@@ -1182,6 +1680,101 @@ mod tests {
         assert_eq!(plan_spans(&p), vec![(25, 32)]);
     }
 
+    fn original_fill(crossfade: f64) -> GapFill {
+        GapFill { mode: GapMode::Original, crossfade, ..GapFill::default() }
+    }
+
+    fn fill_source(phase: f64) -> FillSource {
+        FillSource { grid: FrameGrid { phase, ..grid() }, frames: 1000 }
+    }
+
+    fn copies_of_original(a: &[FrameAction]) -> Vec<usize> {
+        (0..a.len()).filter(|&m| matches!(a[m], FrameAction::CopyOriginal(_))).collect()
+    }
+
+    #[test]
+    fn an_original_fill_is_copied_inside_its_crossfades() {
+        let g = grid();
+        // A ends at t = 1.0, B (offset -0.192) starts at t = 1.192; the fill crossfades over 0.2 s at both ends: it is
+        // alone from 1.0 to 1.192.
+        let e = two(1.0, [0.0, -0.192], original_fill(0.2));
+        assert_eq!(e.fill_clean_ranges().len(), 1);
+        let r = e.fill_clean_ranges()[0];
+        assert!((r.0 - 1.0).abs() < 1e-9 && (r.1 - 1.192).abs() < 1e-9, "{r:?}");
+        let p = plan_with_fills(&e, &g, 1000, 0.032 * 50.0, Some(fill_source(0.0)));
+        // Frames 32 (1.024 s) to 36 (1.152 .. 1.184, plus the overlap 1.189) are inside; the original's frame is the
+        // one that starts at the frame's own time.
+        assert_eq!(copies_of_original(&p), vec![32, 33, 34, 35, 36]);
+        for m in 32..=36 {
+            assert_eq!(p[m], FrameAction::CopyOriginal(m), "{m}");
+        }
+        // The crossfades are encoded, the segments are copies as before.
+        for m in 24..32 {
+            assert_eq!(p[m], FrameAction::Encode, "{m}");
+        }
+        assert_eq!(p[23], FrameAction::Copy(23));
+        for m in 37..44 {
+            assert_eq!(p[m], FrameAction::Encode, "{m}");
+        }
+        assert_eq!(p[44], FrameAction::Copy(38));
+        assert_eq!(plan_spans(&p), vec![(24, 32), (37, 44)]);
+        // Without a fill source nothing changes.
+        let q = plan(&e, &g, 1000, 0.032 * 50.0);
+        assert_eq!(plan_spans(&q), vec![(24, 44)]);
+        assert_eq!(&q[..24], &p[..24]);
+        assert_eq!(&q[44..], &p[44..]);
+        // The original's frame numbers count its lead; frames before its start do not exist.
+        let src = FillSource { grid: FrameGrid { lead: 2, ..grid() }, frames: 36 + 2 };
+        let p = plan_with_fills(&e, &g, 1000, 0.032 * 50.0, Some(src));
+        assert_eq!(p[32], FrameAction::CopyOriginal(34));
+        assert_eq!(p[36], FrameAction::Encode, "its stream has 38 frames: frame 36 + 2 does not exist");
+    }
+
+    #[test]
+    fn an_original_fill_is_not_copied_with_gain_or_compressor_or_a_misaligned_original() {
+        let g = grid();
+        let e = two(1.0, [0.0, -0.192], original_fill(0.2));
+        let end = 0.032 * 50.0;
+        for fx in [
+            crate::cut::OriginalFx { gain_db: 3.0, ..Default::default() },
+            crate::cut::OriginalFx { gain_db: -0.5, ..Default::default() },
+            crate::cut::OriginalFx { drc: true, ..Default::default() },
+        ] {
+            let e = Edit { original_fx: fx, ..e.clone() };
+            assert!(e.fill_clean_ranges().is_empty());
+            let p = plan_with_fills(&e, &g, 1000, end, Some(fill_source(0.0)));
+            assert!(copies_of_original(&p).is_empty(), "{fx:?}");
+            assert_eq!(p, plan(&e, &g, 1000, end));
+        }
+        // The compressor's other values do not matter while it is off.
+        let e2 = Edit { original_fx: crate::cut::OriginalFx { threshold_db: -40.0, ratio: 8.0, ..Default::default() }, ..e.clone() };
+        assert_eq!(copies_of_original(&plan_with_fills(&e2, &g, 1000, end, Some(fill_source(0.0)))).len(), 5);
+        // An original whose frames start 10 ms into the grid, or one sample off.
+        for phase in [0.010, 1.0 / 48000.0] {
+            let p = plan_with_fills(&e, &g, 1000, end, Some(fill_source(phase)));
+            assert!(copies_of_original(&p).is_empty(), "{phase}");
+        }
+        // Half a sample is still aligned.
+        let p = plan_with_fills(&e, &g, 1000, end, Some(fill_source(0.4 / 48000.0)));
+        assert_eq!(copies_of_original(&p).len(), 5);
+        // Other modes have none.
+        assert!(two(1.0, [0.0, -0.192], GapFill::default()).fill_clean_ranges().is_empty());
+    }
+
+    #[test]
+    fn jumps_between_sources_are_encoded() {
+        // Two neighbours are a jump unless they are consecutive frames of the same stream.
+        let (c, o) = (CopyFrom::Second, CopyFrom::Original);
+        assert!(c(3).followed_by(c(4)) && o(3).followed_by(o(4)));
+        assert!(!c(3).followed_by(c(5)) && !c(3).followed_by(o(4)) && !o(3).followed_by(c(4)));
+        // A fill with no crossfade at all (hard cuts) meets the segments directly: the frame before it is encoded.
+        let g = grid();
+        let e = two(0.96, [0.0, -0.192], original_fill(0.0));
+        let p = plan_with_fills(&e, &g, 1000, 0.032 * 50.0, Some(fill_source(0.0)));
+        let first = p.iter().position(|a| matches!(a, FrameAction::CopyOriginal(_))).expect("copies from the original");
+        assert!(p[first - 1] == FrameAction::Encode, "{p:?}");
+    }
+
     #[test]
     fn a_hard_cut_re_encodes_the_frame_before_the_join() {
         let g = grid();
@@ -1231,6 +1824,65 @@ mod tests {
         assert_eq!(p[45], FrameAction::Encode);
         assert_eq!(p[77], FrameAction::Encode);
         assert_eq!(p[78], FrameAction::Copy(48));
+    }
+
+    fn dts(history: bool) -> FrameGrid {
+        FrameGrid { codec: FrameCodec::Dts, samples: 512, history, ..grid() }
+    }
+
+    #[test]
+    fn dts_history_needs_the_audio_before_a_copy_too() {
+        let (g, h) = (dts(false), dts(true));
+        assert_eq!((g.lookback_samples(), h.lookback_samples()), (0, 992));
+        assert_eq!(grid().lookback_samples(), 0);
+        let d = h.duration();
+        // Hard join at frame 30 (cuts at 30 and 60 frames, the middle segment deleted with ripple).
+        let (c0, c1) = (30.0 * d, 60.0 * d);
+        let mut e = Edit { cuts: vec![c0, c1], resume: vec![c0, c1], head: None, tail: None, offsets: vec![0.0; 3], gaps: vec![GapFill::default(); 2], original_fx: Default::default(), pitch_cents: 0.0 };
+        e.delete_segment(1, true, f64::INFINITY).unwrap();
+        // Without history only the frame before the join is encoded (its window reaches 480 samples into the next).
+        let p = plan(&e, &g, 1000, d * 50.0);
+        assert_eq!(plan_spans(&p), vec![(29, 30)]);
+        // With it the two frames after the join are encoded as well (their predecessors are the other segment's audio
+        // and the filter bank memory of it): copies again from the frame whose 992 samples before it are clean.
+        let p = plan(&e, &h, 1000, d * 50.0);
+        for m in 0..29 {
+            assert_eq!(p[m], FrameAction::Copy(m), "{m}");
+        }
+        for m in 29..32 {
+            assert_eq!(p[m], FrameAction::Encode, "{m}");
+        }
+        assert_eq!(p[32], FrameAction::Copy(62));
+        assert_eq!(plan_spans(&p), vec![(29, 32)]);
+    }
+
+    #[test]
+    fn dts_history_fade_in_and_gap() {
+        let h = dts(true);
+        let d = h.duration();
+        // A segment that starts at t = 0.5 (fades in over 5 ms): the frames up to the fade's end are encoded, and the
+        // frames whose 992 samples before them reach into it.
+        let mut e = two(0.5, [0.0, 0.0], GapFill::default());
+        e.delete_segment(0, false, f64::INFINITY).unwrap();
+        let first_clean = |p: &[FrameAction], from: usize| (from..p.len()).find(|&m| p[m] != FrameAction::Encode).unwrap();
+        let p = plan(&e, &h, 1000, d * 80.0);
+        let (with, plain) = (first_clean(&p, 0), first_clean(&plan(&e, &dts(false), 1000, d * 80.0), 0));
+        // 0.5 s is frame 46.9 and the fade ends at 0.505 s (47.3): the plain rule copies from frame 48 on, the
+        // history rule two frames later (992 samples are 1.94 frames).
+        assert_eq!((plain, with), (48, 50));
+        assert!(matches!(p[with], FrameAction::Copy(n) if n == with));
+        assert_eq!(p[with - 1], FrameAction::Encode);
+        // A gap (silence with fades): A is clean until 0.99 s, B from 1.202 s. The frames after B's start follow the
+        // gap, so they wait for 992 more samples.
+        let e = two(1.0, [0.0, -0.192], GapFill { fade: 0.010, ..GapFill::default() });
+        let (a, b) = (plan(&e, &h, 1000, d * 150.0), plan(&e, &dts(false), 1000, d * 150.0));
+        let spans = |p: &[FrameAction]| plan_spans(p);
+        let (sa, sb) = (spans(&a), spans(&b));
+        assert_eq!((sa.len(), sb.len()), (1, 1));
+        assert_eq!(sa[0].0, sb[0].0, "the frames before the gap are the same");
+        // 992 samples = 1.94 frames later at the end of the run.
+        assert!(sa[0].1 == sb[0].1 + 2 || sa[0].1 == sb[0].1 + 1, "{sa:?} {sb:?}");
+        assert!(sa[0].1 > sb[0].1);
     }
 
     #[test]
@@ -1336,6 +1988,10 @@ mod tests {
             ("51.m4a", 6, &["-c:a", "aac", "-b:a", "384k"]),
             ("mono.aac", 1, &["-c:a", "aac", "-b:a", "96k"]),
             ("51.aac", 6, &["-c:a", "aac", "-b:a", "384k"]),
+            ("mono.dts", 1, &["-strict", "-2", "-c:a", "dca", "-b:a", "192k"]),
+            ("51.dts", 6, &["-strict", "-2", "-c:a", "dca", "-b:a", "768k"]),
+            ("mono-dts.mka", 1, &["-strict", "-2", "-c:a", "dca", "-b:a", "192k"]),
+            ("51-dts.mka", 6, &["-strict", "-2", "-c:a", "dca", "-b:a", "768k"]),
         ];
         let mut report = Vec::new();
         for &(name, channels, enc) in cases {
@@ -1379,6 +2035,7 @@ mod tests {
             ("o.ac3", FrameCodec::Ac3, &["-c:a", "ac3", "-b:a", "640k"]),
             ("o.eac3", FrameCodec::Eac3, &["-c:a", "eac3", "-b:a", "1024k"]),
             ("o.aac", FrameCodec::Aac, &["-c:a", "aac", "-b:a", "256k"]),
+            ("o.dts", FrameCodec::Dts, &["-strict", "-2", "-c:a", "dca", "-b:a", "768k"]),
         ];
         for &(name, codec, enc) in cases {
             let file = dir.join(name);
@@ -1389,7 +2046,7 @@ mod tests {
             let bytes = std::fs::read(&file).unwrap();
             let frames = split_frames(codec, &bytes);
             let d = codec.overlap_samples() as usize;
-            let samples = match codec { FrameCodec::Aac => 1024, _ => 1536 };
+            let samples = match codec { FrameCodec::Aac => 1024, FrameCodec::Dts => 512, _ => 1536 };
             let (n, k) = (20usize, 60usize);
             let mut spliced = bytes[..frames[n].0].to_vec();
             spliced.extend_from_slice(&bytes[frames[k].0..]);
@@ -1410,6 +2067,48 @@ mod tests {
             assert!(first >= 0 && last < d as i64, "{name}: the error is not in [0, {d})");
             assert!(last >= d as i64 - 64, "{name}: the error ends well before {d}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DTS with ADPCM prediction (HFLAG): how long a copied frame decodes wrongly after (a) a jump to another frame of
+    /// the source, (b) a re-encode (without ADPCM) of the source's own audio before it.
+    #[test]
+    #[ignore = "needs ffmpeg and ffprobe"]
+    fn the_lookback_makes_a_copy_follow_the_source() {
+        let dir = std::env::temp_dir().join("hdsync-frames-lookback-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, re) = (dir.join("adpcm.dts"), dir.join("re.dts"));
+        let tone = "aevalsrc=0.3*sin(2*PI*440*t)+0.2*sin(2*PI*1330*t*(1+0.05*sin(2*PI*0.5*t)))+0.03*(random(1)-0.5):s=48000:d=4";
+        run(&["-f", "lavfi", "-i", tone, "-strict", "-2", "-c:a", "dca", "-b:a", "256k", "-dca_adpcm", "1", "-f", "dts", src.to_str().unwrap()]);
+        let full = decode(&src);
+        // The decode of the source encoded again without ADPCM (shifted by the encoder delay), the way the export
+        // re-encodes audio.
+        let raw = dir.join("full.f32");
+        std::fs::write(&raw, full.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        run(&["-f", "f32le", "-ar", "48000", "-ac", "1", "-i", raw.to_str().unwrap(), "-af", "atrim=start_sample=512", "-strict", "-2", "-c:a", "dca", "-b:a", "256k", "-f", "dts", re.to_str().unwrap()]);
+        let (sb, rb) = (std::fs::read(&src).unwrap(), std::fs::read(&re).unwrap());
+        assert!(parse_dts(&sb).unwrap().flag(DtsField::Hflag));
+        let (sf, rf) = (split_frames(FrameCodec::Dts, &sb), split_frames(FrameCodec::Dts, &rb));
+        let rms = (full.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / full.len() as f64).sqrt();
+        let n = 30usize;
+        let last_wrong = |bytes: &[u8]| {
+            let f = dir.join("mix.dts");
+            std::fs::write(&f, bytes).unwrap();
+            let got = decode(&f);
+            (0..8192).filter(|&i| ((got[n * 512 + i] - full[n * 512 + i]).abs() as f64) > rms * 1e-3).max().unwrap_or(0)
+        };
+        // (a) frame n - 1 is a frame of other audio of the source (a jump), then frame n on.
+        let mut a = sb[..sf[n - 1].0].to_vec();
+        a.extend_from_slice(&sb[sf[n + 20].0..sf[n + 21].0]);
+        a.extend_from_slice(&sb[sf[n].0..]);
+        let bad_a = last_wrong(&a);
+        // (b) a re-encode of frames up to n - 1, the source from frame n on.
+        let mut b = rb[..rf[n].0].to_vec();
+        b.extend_from_slice(&sb[sf[n].0..]);
+        let bad_b = last_wrong(&b);
+        println!("after a jump: error above -60 dB up to sample {bad_a}; after a re-encode of the same audio: up to sample {bad_b}");
+        assert!(bad_a > 3000, "{bad_a}");
+        assert!(bad_b < bad_a / 2, "{bad_b}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

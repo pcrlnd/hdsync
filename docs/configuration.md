@@ -9,7 +9,8 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | `font` | `inter-jetbrains`, `ibm-plex`, `geist`, `fira` (bundled font pairs), `egui` (Ubuntu and Hack) or `system` (the system's UI and monospace fonts) | `inter-jetbrains` |
 | `icons` | Menu and button icons: `colored`, `monochrome` or `none` | `colored` |
 | `stretch_mode` | `resample`, `time-stretch` or `untouched` | `resample` |
-| `frame_based` | Frame-based editing in Untouched mode (the Frames button): delays and cuts move in whole frames of an AC-3, E-AC-3 or AAC-LC second track | `false` |
+| `frame_based` | Frame-based editing in Untouched mode (the Frame-based button): delays and cuts move in whole frames of an AC-3, E-AC-3, AAC-LC or DTS core second track | `false` |
+| `frame_copy_fills` | Frame-based editing (the Copy fills toggle): fills from the original are copied frame for frame from its stream when its frames fit, instead of being re-encoded | `false` |
 | `input_fps` | Frame rate the second track was made for | `"25"` |
 | `output_fps` | Frame rate to compare against | `"24000/1001"` |
 | `zoom` | Each column is 10 ms * 2^-zoom | `0` |

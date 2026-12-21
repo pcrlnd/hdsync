@@ -535,6 +535,11 @@ pub struct Job {
     pub frames: Option<crate::frames::FrameGrid>,
     /// Frame-based editing was on (written to the project file).
     pub frame_based: bool,
+    /// Frame-based export with the fills copied from the original's frames: the original's frame grid (`original` is
+    /// its file and stream). None: the fills are rendered and encoded like everything else.
+    pub fill_grid: Option<crate::frames::FrameGrid>,
+    /// Copying the fills from the original's frames was switched on (written to the project file).
+    pub frame_copy_fills: bool,
 }
 
 /// The result of an export.
@@ -647,6 +652,7 @@ pub fn project_text(job: &Job, meta: &ListMeta) -> String {
         fps_out: meta.fps_out.clone(),
         pos: meta.pos,
         frame_based: job.frame_based,
+        frame_copy_fills: job.frame_copy_fills,
         edit: job.edit.clone(),
     })
 }
@@ -1227,14 +1233,14 @@ mod tests {
             return;
         };
         let edit = Edit { cuts: vec![4.0], resume: vec![4.0], head: None, tail: None, offsets: vec![-0.1, 0.25], gaps: vec![GapFill::default()], original_fx: Default::default(), pitch_cents: 0.0 };
-        let job = Job { input: input.clone(), stream: stream.clone(), mode: StretchMode::Untouched, factor: 1.0, edit, output: dir.join("untouched.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false };
+        let job = Job { input: input.clone(), stream: stream.clone(), mode: StretchMode::Untouched, factor: 1.0, edit, output: dir.join("untouched.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false, fill_grid: None, frame_copy_fills: false };
         let seconds = export(&tools, job);
         assert_eq!((seconds * 48000.0).round() as i64, 480_000 - 12_000);
 
         if tools.sox.is_some() {
             let factor = (24000.0 / 1001.0) / 25.0;
             let edit = Edit { cuts: vec![5.0], resume: vec![5.0], head: None, tail: None, offsets: vec![0.5, 0.2], gaps: vec![GapFill::default()], original_fx: Default::default(), pitch_cents: 0.0 };
-            let job = Job { input, stream, mode: StretchMode::Resample, factor, edit, output: dir.join("resample.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false };
+            let job = Job { input, stream, mode: StretchMode::Resample, factor, edit, output: dir.join("resample.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false, fill_grid: None, frame_copy_fills: false };
             let seconds = export(&tools, job);
             assert!((seconds - (10.0 / factor - 0.2)).abs() < 0.002, "{seconds}");
         } else {
@@ -1348,6 +1354,8 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
             settings,
             frames: None,
             frame_based: false,
+            fill_grid: None,
+            frame_copy_fills: false,
         };
         let lufs = Settings { normalize: Normalize::Lufs, lufs: -30.0, tp_ceiling: 0.0, ..Settings::default() };
         export(&tools, job("lufs.wav", lufs));
@@ -1458,7 +1466,7 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
         let edit = Edit { cuts: vec![2.0], resume: vec![2.0], head: None, tail: None, offsets: vec![0.25, -0.1], gaps: vec![GapFill { mode: GapMode::Repeat, fade: 0.01, crossfade: 0.3, repeat_crossfade: 0.02, repeats: 1 }], original_fx: Default::default(), pitch_cents: 0.0 };
         let stream = AudioStream { audio_index: 1, codec: "flac".into(), channels: 2, sample_rate: 48000, layout: String::new(), profile: String::new(), language: String::new(), title: String::new(), duration: None };
         let orig = AudioStream { audio_index: 2, ..stream.clone() };
-        let job = Job { input: std::env::temp_dir().join("b.mkv"), stream, mode: StretchMode::Resample, factor: 25.0 / 24.0, edit: edit.clone(), output: "o.wav".into(), duration: None, original: Some((std::env::temp_dir().join("a.mkv"), orig)), fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false };
+        let job = Job { input: std::env::temp_dir().join("b.mkv"), stream, mode: StretchMode::Resample, factor: 25.0 / 24.0, edit: edit.clone(), output: "o.wav".into(), duration: None, original: Some((std::env::temp_dir().join("a.mkv"), orig)), fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false, fill_grid: None, frame_copy_fills: false };
         let p = crate::project::parse(&project_text(&job, &meta())).unwrap();
         assert_eq!(p.edit.cuts, edit.cuts);
         assert_eq!(p.edit.gaps, vec![GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.02, ..GapFill::default() }]);
@@ -1477,7 +1485,7 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
     fn project_text_has_only_the_project_data() {
         let edit = Edit { cuts: vec![2.0], resume: vec![2.0], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.02, ..GapFill::default() }], original_fx: Default::default(), pitch_cents: 0.0 };
         let stream = AudioStream { audio_index: 0, codec: "flac".into(), channels: 2, sample_rate: 48000, layout: String::new(), profile: String::new(), language: String::new(), title: String::new(), duration: None };
-        let job = Job { input: "a.mkv".into(), stream, mode: StretchMode::Untouched, factor: 1.0, edit, output: "o.wav".into(), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false };
+        let job = Job { input: "a.mkv".into(), stream, mode: StretchMode::Untouched, factor: 1.0, edit, output: "o.wav".into(), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false, fill_grid: None, frame_copy_fills: false };
         let text = project_text(&job, &meta());
         assert!(text.starts_with(crate::project::FIRST_LINE));
         assert!(text.ends_with("cut=2.0,        00:00:02.000s, 0.5,   silence, 0.02,\n"), "{text}");
@@ -1519,6 +1527,8 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
             original_mix: None, settings: Settings::default(),
             frames: None,
             frame_based: false,
+            fill_grid: None,
+            frame_copy_fills: false,
         };
         export(&tools, job(Some((input.clone(), stream.clone())), "filled.wav"));
         let filled = rms(&tools, &dir.join("filled.wav"), 4.3, 0.6);

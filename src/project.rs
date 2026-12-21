@@ -50,8 +50,10 @@ pub struct Project {
     /// The external video file for the preview (it takes the place of the original's own video).
     pub video: Option<PathBuf>,
     pub stretch_mode: StretchMode,
-    /// Frame-based editing was on (Untouched mode with an AC-3, E-AC-3 or AAC second track): written only when true.
+    /// Frame-based editing was on (Untouched mode with an AC-3, E-AC-3, AAC or DTS second track): written only when true.
     pub frame_based: bool,
+    /// Fills from the original were copied frame for frame (frame-based editing): written only when true.
+    pub frame_copy_fills: bool,
     pub fps_in: String,
     pub fps_out: String,
     /// Position of the position line, seconds.
@@ -107,6 +109,9 @@ pub fn write(p: &Project) -> String {
     s += &format!("stretch_mode={}\n", mode_name(p.stretch_mode));
     if p.frame_based {
         s += "frame_based=1\n";
+    }
+    if p.frame_copy_fills {
+        s += "frame_copy_fills=1\n";
     }
     s += &format!("fps_in={}\nfps_out={}\n", p.fps_in.trim(), p.fps_out.trim());
     s += &format!("pos={:?}\n", p.pos);
@@ -222,6 +227,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
     let mut fx = OriginalFx::default();
     let mut pitch_cents = 0.0;
     let mut frame_based = false;
+    let mut frame_copy_fills = false;
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() || line.starts_with('#') {
@@ -244,6 +250,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
             "video" => video = Some(PathBuf::from(v)),
             "stretch_mode" => mode = Some(mode_from(v.trim()).ok_or_else(|| format!("unknown stretch mode: {v}"))?),
             "frame_based" => frame_based = v.trim() == "1",
+            "frame_copy_fills" => frame_copy_fills = v.trim() == "1",
             "fps_in" => fps_in = Some(v.trim().to_owned()),
             "fps_out" => fps_out = Some(v.trim().to_owned()),
             "pos" => pos = num("pos", v)?,
@@ -349,6 +356,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
         video,
         stretch_mode: mode.ok_or("the project has no stretch mode")?,
         frame_based,
+        frame_copy_fills,
         fps_in: fps_in.ok_or("the project has no input frame rate")?,
         fps_out: fps_out.ok_or("the project has no output frame rate")?,
         pos,
@@ -373,6 +381,7 @@ mod tests {
             video: Some(std::env::temp_dir().join("v w.mkv")),
             stretch_mode: StretchMode::TimeStretch,
             frame_based: false,
+            frame_copy_fills: false,
             fps_in: "25".into(),
             fps_out: "24000/1001".into(),
             pos: 123.456789012345,
@@ -484,6 +493,7 @@ mod tests {
             video: None,
             stretch_mode: StretchMode::Resample,
             frame_based: false,
+            frame_copy_fills: false,
             fps_in: "25".into(),
             fps_out: "24000/1001".into(),
             pos: 3.0000000228732824,
@@ -536,6 +546,20 @@ cut=3.5037500228732825, 00:00:04.004s, 0.49625, repeat, 0.005, 1
         let plain = parse(&text).unwrap();
         assert_eq!(parse(&text_on).unwrap(), Project { frame_based: true, ..plain.clone() });
         assert_eq!(parse(&text_on.replace("frame_based=1", "frame_based=0")).unwrap(), plain);
+    }
+
+    #[test]
+    fn frame_copy_fills_round_trips_and_older_files_have_it_off() {
+        let off = example();
+        let text = write(&off);
+        assert!(!text.contains("frame_copy_fills"), "{text}");
+        assert!(!parse(&text).unwrap().frame_copy_fills);
+        let on = Project { frame_based: true, frame_copy_fills: true, ..off.clone() };
+        let text_on = write(&on);
+        assert!(text_on.contains("frame_based=1\nframe_copy_fills=1\nfps_in=25\n"), "{text_on}");
+        let plain = parse(&text).unwrap();
+        assert_eq!(parse(&text_on).unwrap(), Project { frame_based: true, frame_copy_fills: true, ..plain.clone() });
+        assert_eq!(parse(&text_on.replace("frame_copy_fills=1", "frame_copy_fills=0")).unwrap(), Project { frame_based: true, ..plain.clone() });
     }
 
     #[test]

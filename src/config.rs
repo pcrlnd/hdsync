@@ -310,6 +310,8 @@ pub struct Config {
     pub stretch_mode: StretchMode,
     /// Frame-based editing in Untouched mode: delays and cuts move in whole frames of the second track.
     pub frame_based: bool,
+    /// Frame-based editing: fills from the original are copied frame for frame from its stream, when its frames fit.
+    pub frame_copy_fills: bool,
     /// Frame rate the second track was made for, e.g. "25".
     pub input_fps: String,
     /// Frame rate to compare against, e.g. "24000/1001".
@@ -454,6 +456,7 @@ impl Default for Config {
             font: FontChoice::InterJetBrains,
             stretch_mode: StretchMode::Resample,
             frame_based: false,
+            frame_copy_fills: false,
             input_fps: "25".into(),
             output_fps: "24000/1001".into(),
             zoom: 0,

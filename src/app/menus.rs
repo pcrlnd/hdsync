@@ -337,13 +337,22 @@ impl PitchApp {
         // stroke on each side), so all items centre on the same line.
         let row_h = ui.spacing().interact_size.y + 6.0;
         let groups: [fn(&mut Self, &mut egui::Ui); 3] = [Self::stretch_controls, Self::pitch_button, Self::edit_controls];
-        let (lines, status_inline) = flow(&[stretch_w, pitch_w, edit_w], status_w, avail, gap);
+        // The pitch is not used in frame-based editing: its button is not shown then.
+        let show_pitch = self.frames().is_none();
+        let order: Vec<usize> = if show_pitch { vec![0, 1, 2] } else { vec![0, 2] };
+        let all = [stretch_w, pitch_w, edit_w];
+        let (lines, status_inline) = flow(&order.iter().map(|&g| all[g]).collect::<Vec<_>>(), status_w, avail, gap);
         let mut widths = [0.0_f32; 4];
+        if !show_pitch {
+            // Keep the last measure, so the button has its width again the moment it comes back.
+            widths[1] = self.toolbar_widths[1];
+        }
         let mut rect = egui::Rect::NOTHING;
         for (n, line) in lines.iter().enumerate() {
             rect = toolbar_row(ui, row_h);
             let mut left = toolbar_ui(ui, rect, &format!("tb_line{n}"), Layout::left_to_right(Align::Center));
-            for (k, &g) in line.iter().enumerate() {
+            for (k, &i) in line.iter().enumerate() {
+                let g = order[i];
                 if k > 0 {
                     left.separator();
                 }
@@ -392,6 +401,11 @@ impl PitchApp {
             .on_hover_text("R cycles: resample, time-stretch, untouched");
         if self.cfg.stretch_mode == StretchMode::Untouched {
             self.frames_button(ui);
+            if self.frames().is_some() {
+                self.copy_fills_button(ui);
+            }
+            // Untouched does not stretch: the frame rates (their values are kept) and the speed factor are not used.
+            return;
         }
 
         let changed_in = fps_editor(ui, "in", "from", &mut self.cfg.input_fps, "Frame rate the second track was made for");
@@ -429,7 +443,7 @@ impl PitchApp {
         }
     }
 
-    /// The Frames toggle after the mode (Untouched only): frame-based editing of a compressed second track.
+    /// The Frame-based toggle after the mode (Untouched only): frame-based editing of a compressed second track.
     fn frames_button(&mut self, ui: &mut egui::Ui) {
         use super::FrameGridState;
         let grid = match &self.frame_grid {
@@ -438,7 +452,7 @@ impl PitchApp {
             FrameGridState::Failed(e) => Err(e.clone()),
             FrameGridState::None => Err("Open the second track first".to_owned()),
         };
-        let label = rich(icons::CHART_COLUMN, icons::AMBER, "Frames", ui);
+        let label = rich(icons::CHART_COLUMN, icons::AMBER, "Frame-based", ui);
         let response = ui.add_enabled(grid.is_ok(), egui::Button::selectable(self.cfg.frame_based, label));
         let response = match &grid {
             Ok(g) => response.on_hover_text(format!(
@@ -451,6 +465,26 @@ impl PitchApp {
         };
         if response.clicked() {
             self.set_frame_based(!self.cfg.frame_based);
+        }
+    }
+
+    /// The Copy fills toggle after the Frame-based button (frame mode only): the fills from the original are copied frame for
+    /// frame from its stream. Greyed out, with the reason as hover text, while that is not possible; it can still be
+    /// switched off when it is on.
+    fn copy_fills_button(&mut self, ui: &mut egui::Ui) {
+        let blocker = self.fill_copy_blocker();
+        let label = rich(icons::COPY, icons::GREEN, "Copy fills", ui);
+        let response = ui.add_enabled(blocker.is_none() || self.cfg.frame_copy_fills, egui::Button::selectable(self.cfg.frame_copy_fills, label));
+        let response = match &blocker {
+            None => response.on_hover_text(
+                "Fills from the original are copied frame for frame from the original track (no re-encoding; only the crossfades \
+                 into and out of a fill are re-encoded). The original's gain and compressor are not used then",
+            ),
+            Some(why) if self.cfg.frame_copy_fills => response.on_hover_text(format!("Not in effect: {why}")),
+            Some(why) => response.on_disabled_hover_text(why),
+        };
+        if response.clicked() {
+            self.set_frame_copy_fills(!self.cfg.frame_copy_fills);
         }
     }
 

@@ -329,6 +329,12 @@ pub struct PitchApp {
     /// they belong to; see `poll_frame_grid`.
     frame_grid: FrameGridState,
     frame_grid_id: Option<u64>,
+    /// The original's frames (read the same way whenever the original changes) and the id of its source.
+    orig_frame_grid: FrameGridState,
+    orig_frame_grid_id: Option<u64>,
+    /// Copying the fills from the original's frames was in effect at the last check (it makes the original's gain and
+    /// compressor neutral when it becomes so).
+    fill_copy_was_active: bool,
     /// Frame mode was active at the last check (it snaps the edit when it becomes active).
     frames_were_active: bool,
     /// Shift+drag in frame mode: the segment's offset when the drag started and how far the mouse moved it since
@@ -394,6 +400,9 @@ enum UpdateState {
 
 
 
+
+/// Why the original's gain and compressor cannot be changed while the fills are copied from its frames.
+pub(super) const FILL_COPY_FX_NOTE: &str = "Not used while fills are copied from the original's frames (Copy fills)";
 
 /// Whether opening a track the user chose resets the original's gain and compressor: when it is another file or
 /// audio stream than the one in the slot (or there was none).
@@ -499,6 +508,9 @@ impl PitchApp {
             search_segment: 0,
             frame_grid: FrameGridState::None,
             frame_grid_id: None,
+            orig_frame_grid: FrameGridState::None,
+            orig_frame_grid_id: None,
+            fill_copy_was_active: false,
             frames_were_active: false,
             drag_base: 0.0,
             drag_raw: 0.0,
@@ -1233,18 +1245,23 @@ impl PitchApp {
     }
 
     /// Cuts the second track at timeline time `t`.
-    fn cut_at(&mut self, t: f64) {
-        self.sync_edit();
-        let fill = self.cfg.new_gap_fill();
-        let before = self.edit_snapshot();
-        // In frame mode the cut is on a frame boundary of the second track.
-        let t = match self.frames() {
+    /// Where a cut asked for at `t` really lands: on a frame boundary of the second track in frame mode.
+    fn cut_time(&self, t: f64) -> f64 {
+        match self.frames() {
             Some(grid) => {
                 let off = self.edit.offsets[self.edit.active_at(t)];
                 grid.snap_u(t + off) - off
             }
             None => t,
-        };
+        }
+    }
+
+    fn cut_at(&mut self, t: f64) {
+        self.sync_edit();
+        let fill = self.cfg.new_gap_fill();
+        let before = self.edit_snapshot();
+        // In frame mode the cut is on a frame boundary of the second track.
+        let t = self.cut_time(t);
         match self.edit.split(t, 0.010, fill) {
             Ok(j) => {
                 self.history.record_new(EditKind::Cut, &before);
@@ -1619,6 +1636,8 @@ impl PitchApp {
             settings: export::Settings::from_config(&self.cfg),
             frames: self.frames(),
             frame_based: self.cfg.frame_based,
+            fill_grid: self.fill_copy().map(|f| f.grid),
+            frame_copy_fills: self.cfg.frame_copy_fills,
         }
     }
 
@@ -1689,6 +1708,7 @@ impl PitchApp {
         // Opening the second track cleared the cuts: apply the edit now that both tracks are set.
         self.cfg.stretch_mode = project.stretch_mode;
         self.cfg.frame_based = project.frame_based;
+        self.cfg.frame_copy_fills = project.frame_copy_fills;
         self.cfg.input_fps = project.fps_in;
         self.cfg.output_fps = project.fps_out;
         self.update_ratio();
@@ -1845,46 +1865,46 @@ impl PitchApp {
         }
     }
 
-    /// Starts reading the frame grid when the second track changed (opened, replaced, swapped, closed), takes up the
-    /// result, and snaps the edit when frame mode becomes active (see `snap_to_frames`).
+    /// Starts reading the frame grid of the track in `slot` (0 the original, 1 the second track) on a thread.
+    fn probe_track(&self, slot: usize) -> FrameGridState {
+        let Some(track) = &self.tracks[slot] else { return FrameGridState::None };
+        let Some(tools) = self.tools.clone() else { return FrameGridState::Failed("ffmpeg was not found".into()) };
+        let (path, stream) = (track.path.clone(), track.stream.clone());
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = self.ctx_handle();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::frames::probe_grid(&tools, &path, &stream));
+            ctx.request_repaint();
+        });
+        FrameGridState::Probing(rx)
+    }
+
+    /// Starts reading the frame grids when the second track or the original changed (opened, replaced, swapped,
+    /// closed), takes up the results, snaps the edit when frame mode becomes active (see `snap_to_frames`) and makes
+    /// the original's gain and compressor neutral when copying its frames into the fills becomes possible.
     fn poll_frame_grid(&mut self) {
         let id = self.tracks[1].as_ref().map(|t| t.source.id());
         if id != self.frame_grid_id {
             // Dropping the old state drops a running probe's receiver: its result is ignored.
-            self.frame_grid = FrameGridState::None;
             self.frame_grid_id = id;
-            if let Some(track) = &self.tracks[1] {
-                match self.tools.clone() {
-                    Some(tools) => {
-                        let (path, stream) = (track.path.clone(), track.stream.clone());
-                        let (tx, rx) = crossbeam_channel::bounded(1);
-                        let ctx = self.ctx_handle();
-                        std::thread::spawn(move || {
-                            let _ = tx.send(crate::frames::probe_grid(&tools, &path, &stream));
-                            ctx.request_repaint();
-                        });
-                        self.frame_grid = FrameGridState::Probing(rx);
-                    }
-                    None => self.frame_grid = FrameGridState::Failed("ffmpeg was not found".into()),
-                }
-            }
+            self.frame_grid = self.probe_track(1);
         }
-        if let FrameGridState::Probing(rx) = &self.frame_grid {
-            match rx.try_recv() {
-                Ok(Ok(grid)) => self.frame_grid = FrameGridState::Ready(grid),
-                Ok(Err(e)) => self.frame_grid = FrameGridState::Failed(e),
-                Err(crossbeam_channel::TryRecvError::Empty) => {}
-                Err(crossbeam_channel::TryRecvError::Disconnected) => self.frame_grid = FrameGridState::Failed("reading the frames stopped unexpectedly".into()),
-            }
+        let orig_id = self.tracks[0].as_ref().map(|t| t.source.id());
+        if orig_id != self.orig_frame_grid_id {
+            self.orig_frame_grid_id = orig_id;
+            self.orig_frame_grid = self.probe_track(0);
         }
+        self.frame_grid.poll();
+        self.orig_frame_grid.poll();
         let active = self.frames().is_some();
         if active && !self.frames_were_active {
             self.snap_to_frames(false);
         }
         self.frames_were_active = active;
+        self.update_fill_copy();
     }
 
-    /// The toolbar's Frames button: switches frame mode on or off (snapping when it goes on).
+    /// The toolbar's Frame-based button: switches frame mode on or off (snapping when it goes on).
     pub(super) fn set_frame_based(&mut self, on: bool) {
         self.cfg.frame_based = on;
         let active = self.frames().is_some();
@@ -1892,6 +1912,79 @@ impl PitchApp {
             self.snap_to_frames(true);
         }
         self.frames_were_active = active;
+    }
+
+    /// Why the fills cannot be copied from the original's frames now (None: they can, as soon as the Copy fills toggle
+    /// is on). The original plays at `u = t`, so its frames have to line up with the output's.
+    pub(super) fn fill_copy_blocker(&self) -> Option<String> {
+        let Some(grid) = self.frames() else { return Some("Frame-based editing is off".into()) };
+        let (Some(orig), Some(second)) = (self.tracks[0].as_ref(), self.tracks[1].as_ref()) else {
+            return Some("Open the original track first".into());
+        };
+        if orig.awaiting_downmix {
+            return Some("The original waits for the downmix choice".into());
+        }
+        let g0 = match &self.orig_frame_grid {
+            FrameGridState::Ready(g) => g,
+            FrameGridState::Probing(_) => return Some("Reading the original's frames\u{2026}".into()),
+            FrameGridState::Failed(e) => return Some(format!("The original's frames cannot be used: {e}")),
+            FrameGridState::None => return Some("Open the original track first".into()),
+        };
+        if g0.codec != grid.codec {
+            return Some(format!("The original is {} and the second track {}: the codecs have to be the same", frame_edit::codec_label(g0.codec), frame_edit::codec_label(grid.codec)));
+        }
+        if g0.rate != grid.rate {
+            return Some(format!("The sample rates differ (original {} Hz, second track {} Hz)", g0.rate, grid.rate));
+        }
+        if g0.samples != grid.samples {
+            return Some(format!("The frame lengths differ (original {} samples, second track {})", g0.samples, grid.samples));
+        }
+        // The same channels as they are: the original is not downmixed to the second track's layout.
+        let (a, b) = (&orig.stream, &second.stream);
+        if a.channels != b.channels || a.layout != b.layout {
+            return Some(format!("The channel layouts differ (original {}, second track {}): the original would be downmixed", crate::ffmpeg::layout_label(&a.layout, a.channels), crate::ffmpeg::layout_label(&b.layout, b.channels)));
+        }
+        // Both are AAC-LC when both grids were read (the probe refuses other profiles).
+        let d = grid.duration();
+        let into = g0.phase.rem_euclid(d);
+        if into.min(d - into) > 0.5 / g0.rate as f64 {
+            return Some(format!("The original's frames do not line up with the output's (its frames start {:.2} ms into the grid)", into * 1000.0));
+        }
+        None
+    }
+
+    /// The original's frames for the fills when copying them is switched on and possible.
+    pub(super) fn fill_copy(&self) -> Option<crate::frames::FillSource> {
+        if !self.cfg.frame_copy_fills || self.fill_copy_blocker().is_some() {
+            return None;
+        }
+        let FrameGridState::Ready(g) = &self.orig_frame_grid else { return None };
+        let len = self.tracks[0].as_ref().and_then(Track::duration)?;
+        Some(crate::frames::FillSource { grid: *g, frames: (((len - g.phase) / g.duration()).floor().max(0.0)) as usize + g.lead })
+    }
+
+    /// The Copy fills toggle.
+    pub(super) fn set_frame_copy_fills(&mut self, on: bool) {
+        self.cfg.frame_copy_fills = on;
+        self.update_fill_copy();
+    }
+
+    /// When copying the fills from the original's frames becomes possible (and is on), its gain and compressor
+    /// become neutral (the copied frames are the original's samples), as one undo step.
+    fn update_fill_copy(&mut self) {
+        let active = self.fill_copy().is_some();
+        if active && !self.fill_copy_was_active {
+            self.sync_edit();
+            let fx = self.edit.original_fx;
+            if fx.gain_db != 0.0 || fx.drc {
+                let before = self.edit_snapshot();
+                self.history.record_new(EditKind::CopyFillsFromOriginal, &before);
+                self.edit.original_fx.gain_db = 0.0;
+                self.edit.original_fx.drc = false;
+                self.info("The original's gain and compressor are neutral now: its fills are copied from its frames");
+            }
+        }
+        self.fill_copy_was_active = active;
     }
 
     /// Puts the delays and cuts of the second track on its frames, as one undo step (only when something changes).
@@ -2009,6 +2102,9 @@ impl PitchApp {
         };
         if orig.awaiting_downmix {
             return Some("The original waits for the downmix choice");
+        }
+        if self.fill_copy().is_some() {
+            return Some(FILL_COPY_FX_NOTE);
         }
         if [orig, second].iter().any(|t| t.progress.as_ref().is_some_and(|p| !p.is_finished())) {
             return Some("Wait until both tracks are decoded");

@@ -177,3 +177,31 @@ jobs:
             artifacts/hdsync.exe
             artifacts/hdsync-linux-x86_64.tar.gz
             artifacts/hdsync-macos-universal.zip
+
+      # Posting is best effort: a failure is logged as a warning, the run stays green.
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        continue-on-error: true
+        with:
+          python-version: '3.x'
+
+      - name: Posting release to Telegram
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CH1: ${{ secrets.TG_CH1 }}
+          TG_CH2: ${{ secrets.TG_CH2 }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.notes.outputs.version }}
+        run: |
+          if [ -z "$TG_TOKEN" ]; then
+            echo "TG_TOKEN is not set, skipping the Telegram post"
+            exit 0
+          fi
+          # The build time is left out of the message when the start time is unknown.
+          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" -q .run_started_at || true)
+          for chat in "$TG_CH1" "$TG_CH2"; do
+            [ -n "$chat" ] || continue
+            python3 .github/scripts/telegram.py --token "$TG_TOKEN" --chat "$chat" \
+              --version "$VERSION" --repo "$GITHUB_REPOSITORY" --started-at "$started" \
+              || echo "::warning::Posting the release to Telegram failed"
+          done

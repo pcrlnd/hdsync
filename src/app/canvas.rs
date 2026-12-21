@@ -15,6 +15,8 @@ pub(super) struct FramePlan {
     grid: crate::frames::FrameGrid,
     /// Length of the second track the plan was made for.
     len: f64,
+    /// The original's frames the fills were copied from, if they were.
+    fills: Option<crate::frames::FillSource>,
     pub(super) actions: Vec<crate::frames::FrameAction>,
 }
 
@@ -278,6 +280,11 @@ fn drag_divider(cfg: &mut Config, upper: usize, lower: usize, dy: f32, show: [bo
 /// Side of the square gutter buttons, the gap between them and the offset of the first one below the pane top
 /// (the pane's label sits above it).
 const GB: f32 = 18.0;
+
+/// Height of the time ruler, and of the frame strip and the gap below it (frame-based editing).
+const RULER_H: f32 = 22.0;
+const FRAME_STRIP_H: f32 = 6.0;
+const FRAME_STRIP_GAP: f32 = 2.0;
 const GB_GAP: f32 = 2.0;
 const GB_TOP: f32 = 16.0;
 
@@ -347,7 +354,9 @@ impl PitchApp {
 
         let ppp = ctx.pixels_per_point();
         let (preset_w, gutter) = gutter_metrics(&painter);
-        let ruler = 22.0;
+        let ruler = RULER_H;
+        // Frame-based editing: the copy / re-encode strip gets its own band between the ruler and the panes.
+        let band = if self.frames().is_some() { FRAME_STRIP_H + FRAME_STRIP_GAP } else { 0.0 };
         let min_pane = 80.0_f32;
         let min_rows = (min_pane * ppp).round() as usize;
         let (bar_h, bar_gap, bar_pad, base_margin) = (12.0, 4.0, 3.0, FREQ_SB_W + 4.0);
@@ -371,10 +380,10 @@ impl PitchApp {
         let bar_layout = bar_rows(self.controls_widths, controls_gap, controls_avail);
         let controls_h = bar_layout.len() as f32 * row_h + (bar_layout.len() - 1) as f32 * bar_gap;
         let area = Rect::from_min_max(
-            Pos2::new(full.left() + gutter, full.top() + ruler),
+            Pos2::new(full.left() + gutter, full.top() + ruler + band),
             Pos2::new(
                 (full.right() - margin).max(full.left() + gutter + 1.0),
-                (full.bottom() - bar_h - bar_gap - controls_h - bar_gap - bar_pad).max(full.top() + ruler + 1.0),
+                (full.bottom() - bar_h - bar_gap - controls_h - bar_gap - bar_pad).max(full.top() + ruler + band + 1.0),
             ),
         );
         let cols = ((area.width() * ppp).floor() as usize).max(1);
@@ -580,8 +589,8 @@ impl PitchApp {
         // Time grid and ruler.
         Self::paint_time_ruler(&painter, &view, cols, area, full, &time_x, ppp, !self.frame_lines_visible(&view), grid, weak, text_color, &mono);
 
-        // Frame boundaries and the copy / re-encode strip (frame-based editing, zoomed in).
-        self.paint_frames(&ctx, &painter, area, &view, cols, ppp, &time_x, light);
+        // Frame boundaries (frame-based editing, zoomed in); the copy / re-encode strip is drawn last.
+        self.paint_frames(&painter, area, &view, cols, &time_x, light);
 
         // Frequency grid.
         if has_spec {
@@ -725,7 +734,13 @@ impl PitchApp {
                 // Keep the note line clear while the pointer is in the note tick strip.
                 if !note_strip_hover {
                     let col = (p.x - area.left()) as f64 * ppp as f64;
-                    let t = view.pos + (col - (cols / 2) as f64) * view.step;
+                    let mut t = view.pos + (col - (cols / 2) as f64) * view.step;
+                    let mut p = p;
+                    if pick == Pick::Cut {
+                        // The line sits where the cut will really be (a frame boundary in frame mode).
+                        t = self.cut_time(t);
+                        p = Pos2::new(time_x(t), p.y);
+                    }
                     let range = match pick {
                         Pick::MatchFx { start: Some(s) } => Some((s.min(t), s.max(t))),
                         _ => self.pick_span(pick).map(|s| (t - s / 2.0, t + s / 2.0)),
@@ -746,7 +761,7 @@ impl PitchApp {
         }
 
         // Position line (playhead) and the search range.
-        self.paint_position_lines(&painter, area, &col_x, cols, light);
+        self.paint_position_lines(&painter, area, full.top() + RULER_H, &col_x, cols, light);
         if let Some((centre, span, t0, pick)) = self.search_flash {
             let age = t0.elapsed().as_secs_f32();
             if age >= 1.0 {
@@ -821,6 +836,12 @@ impl PitchApp {
 
         // Cursor readout.
         Self::paint_cursor_readout(&painter, &response, area, spec_rect, env_rect, wave_rect, &view, cols, ppp, &mono, light, label_bg, label_text);
+
+        // The copy / re-encode strip, in its own band above the panes.
+        if band > 0.0 {
+            let strip = Rect::from_min_size(Pos2::new(area.left(), full.top() + RULER_H), Vec2::new(area.width(), FRAME_STRIP_H));
+            self.paint_frame_strip(&ctx, &painter, strip, &view, cols, ppp, &time_x, light);
+        }
 
         // Zoom and brightness controls below the overview bar.
         self.controls_row(ui, &ctx, row_rect, row_h, bar_gap, &bar_layout);
@@ -1102,7 +1123,7 @@ impl PitchApp {
             if grid_lines {
                 painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.0, grid));
             }
-            painter.line_segment([Pos2::new(x, area.top() - 5.0), Pos2::new(x, area.top())], Stroke::new(1.0, weak));
+            painter.line_segment([Pos2::new(x, full.top() + RULER_H - 5.0), Pos2::new(x, full.top() + RULER_H)], Stroke::new(1.0, weak));
             painter.text(Pos2::new(x + 3.0, full.top() + 3.0), Align2::LEFT_TOP, format_time(t, interval < 1.0), mono.clone(), text_color);
         }
     }
@@ -1409,52 +1430,96 @@ impl PitchApp {
     }
 
     /// Frame-based editing, zoomed in so that a frame is at least 6 pixels wide: thin lines at the output frame
-    /// boundaries and a strip along the top with each frame's fate (copy of a source frame or re-encoded), with a
-    /// tooltip.
+    /// boundaries.
     /// Whether the frame boundaries are drawn: frame mode is on and a frame is at least 6 pixels wide.
     fn frame_lines_visible(&self, view: &View) -> bool {
         self.frames().is_some_and(|g| g.duration() / view.step >= 6.0)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_frames(&mut self, ctx: &egui::Context, painter: &egui::Painter, area: Rect, view: &View, cols: usize, ppp: f32, time_x: &dyn Fn(f64) -> f32, light: bool) {
+    /// The frame boundaries as thin lines over the comparison.
+    fn paint_frames(&self, painter: &egui::Painter, area: Rect, view: &View, cols: usize, time_x: &dyn Fn(f64) -> f32, light: bool) {
         if !self.frame_lines_visible(view) {
             return;
         }
         let Some(grid) = self.frames() else { return };
         let d = grid.duration();
-        let Some(plan) = self.frame_plan_for(grid) else { return };
         let painter = painter.with_clip_rect(area);
         let (t0, t1) = (view.column_time(0, cols), view.column_time(cols, cols));
         let m0 = (t0 / d).floor().max(0.0) as usize;
         let m1 = (t1 / d).ceil().max(0.0) as usize;
         let line = if light { Color32::from_black_alpha(28) } else { Color32::from_white_alpha(28) };
-        let strip_h = 6.0;
-        let copy_shades = if light { [Color32::from_gray(120), Color32::from_gray(160)] } else { [Color32::from_gray(110), Color32::from_gray(150)] };
-        let encoded = Color32::from_rgba_unmultiplied(icons::AMBER.r(), icons::AMBER.g(), icons::AMBER.b(), 170);
         for m in m0..=m1 {
             let x = time_x(m as f64 * d);
             painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.0, line));
-            if let Some(action) = plan.actions.get(m) {
-                let x1 = time_x((m + 1) as f64 * d);
-                let color = match action {
-                    crate::frames::FrameAction::Copy(_) => copy_shades[m % 2],
-                    crate::frames::FrameAction::Encode => encoded,
-                };
-                painter.rect_filled(Rect::from_min_max(Pos2::new(x, area.top()), Pos2::new(x1, area.top() + strip_h)), 0.0, color);
+        }
+    }
+
+    /// The strip in its band above the panes with each frame's fate (copied, in grey, or re-encoded, in amber; both
+    /// alternate between two shades by frame index), at every zoom level, with a tooltip. `strip` is the band's rect
+    /// (the panes' width).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_frame_strip(&mut self, ctx: &egui::Context, painter: &egui::Painter, strip: Rect, view: &View, cols: usize, ppp: f32, time_x: &dyn Fn(f64) -> f32, light: bool) {
+        let Some(grid) = self.frames() else { return };
+        let d = grid.duration();
+        let Some(plan) = self.frame_plan_for(grid) else { return };
+        let painter = painter.with_clip_rect(strip);
+        let (t0, t1) = (view.column_time(0, cols), view.column_time(cols, cols));
+        let m0 = (t0 / d).floor().max(0.0) as usize;
+        let m1 = ((t1 / d).ceil().max(0.0) as usize).min(plan.actions.len().saturating_sub(1));
+        let copy_shades = if light { [Color32::from_gray(120), Color32::from_gray(160)] } else { [Color32::from_gray(110), Color32::from_gray(150)] };
+        let amber = |a: u8| Color32::from_rgba_unmultiplied(icons::AMBER.r(), icons::AMBER.g(), icons::AMBER.b(), a);
+        let encoded = [amber(200), amber(130)];
+        let is_encode = |a: &crate::frames::FrameAction| matches!(a, crate::frames::FrameAction::Encode);
+        if !plan.actions.is_empty() && m0 <= m1 {
+            if d / view.step >= 6.0 {
+                for m in m0..=m1 {
+                    let color = if is_encode(&plan.actions[m]) { encoded[m % 2] } else { copy_shades[m % 2] };
+                    let (x, x1) = (time_x(m as f64 * d), time_x((m + 1) as f64 * d));
+                    painter.rect_filled(Rect::from_min_max(Pos2::new(x, strip.top()), Pos2::new(x1, strip.bottom())), 0.0, color);
+                }
+            } else {
+                // Narrower than 6 px: one state per pixel column (0 nothing, 1 copy, 2 re-encoded), runs drawn as one rect.
+                let col_of = |t: f64| (t - view.pos) / view.step + (cols / 2) as f64;
+                let mut state = vec![0u8; cols];
+                for m in m0..=m1 {
+                    let (a, b) = (col_of(m as f64 * d), col_of((m + 1) as f64 * d));
+                    let c0 = a.floor().max(0.0) as usize;
+                    let c1 = ((b.ceil() as i64 - 1).max(c0 as i64) as usize).min(cols - 1);
+                    if c0 >= cols {
+                        continue;
+                    }
+                    let v = if is_encode(&plan.actions[m]) { 2 } else { 1 };
+                    for s in &mut state[c0..=c1] {
+                        *s = (*s).max(v);
+                    }
+                }
+                let mut c = 0;
+                while c < cols {
+                    let v = state[c];
+                    let mut e = c;
+                    while e + 1 < cols && state[e + 1] == v {
+                        e += 1;
+                    }
+                    if v != 0 {
+                        let color = if v == 2 { encoded[0] } else { copy_shades[0] };
+                        let (x, x1) = (strip.left() + c as f32 / ppp, strip.left() + (e + 1) as f32 / ppp);
+                        painter.rect_filled(Rect::from_min_max(Pos2::new(x, strip.top()), Pos2::new(x1, strip.bottom())), 0.0, color);
+                    }
+                    c = e + 1;
+                }
             }
         }
         // Tooltip of the frame under the pointer in the strip.
-        let strip = Rect::from_min_max(area.min, Pos2::new(area.right(), area.top() + strip_h));
         if let Some(p) = ctx.input(|i| i.pointer.hover_pos()).filter(|p| strip.contains(*p)) {
-            let t = view.pos + ((p.x - area.left()) as f64 * ppp as f64 - (cols / 2) as f64) * view.step;
+            let t = view.pos + ((p.x - strip.left()) as f64 * ppp as f64 - (cols / 2) as f64) * view.step;
             let m = (t / d).floor();
             if m >= 0.0 {
                 let m = m as usize;
                 if let Some(action) = plan.actions.get(m) {
                     let text = match action {
-                        crate::frames::FrameAction::Copy(n) => format!("Frame {m} \u{b7} copy of source frame {n}"),
-                        crate::frames::FrameAction::Encode => format!("Frame {m} \u{b7} re-encoded"),
+                        crate::frames::FrameAction::Copy(n) => format!("Frame {m}\ncopy of source frame {n}"),
+                        crate::frames::FrameAction::CopyOriginal(n) => format!("Frame {m}\ncopy of original frame {n}"),
+                        crate::frames::FrameAction::Encode => format!("Frame {m}\nre-encoded"),
                     };
                     egui::Tooltip::always_open(ctx.clone(), painter.layer_id(), egui::Id::unique("frame_strip_tip"), egui::PopupAnchor::Pointer).show(|ui| {
                         ui.label(text);
@@ -1468,24 +1533,25 @@ impl PitchApp {
     /// grid or the second track's length changed.
     pub(super) fn frame_plan_for(&mut self, grid: crate::frames::FrameGrid) -> Option<&FramePlan> {
         let len = self.tracks[1].as_ref().and_then(super::Track::duration)?;
-        let fresh = self.frame_plan.as_ref().is_some_and(|p| p.grid == grid && p.len == len && p.edit == self.edit);
+        let fills = self.fill_copy();
+        let fresh = self.frame_plan.as_ref().is_some_and(|p| p.grid == grid && p.len == len && p.fills == fills && p.edit == self.edit);
         if !fresh {
             let d = grid.duration();
             let source_frames = (((len - grid.phase) / d).floor().max(0.0)) as usize + grid.lead;
             let end = track_bounds(&self.edit, crate::config::StretchMode::Untouched, self.ratio, len).1;
-            let actions = crate::frames::plan(&self.edit, &grid, source_frames, end);
-            self.frame_plan = Some(FramePlan { edit: self.edit.clone(), grid, len, actions });
+            let actions = crate::frames::plan_with_fills(&self.edit, &grid, source_frames, end, fills);
+            self.frame_plan = Some(FramePlan { edit: self.edit.clone(), grid, len, fills, actions });
         }
         self.frame_plan.as_ref()
     }
 
-    fn paint_position_lines(&self, painter: &egui::Painter, area: Rect, col_x: &dyn Fn(f64) -> f32, cols: usize, light: bool) {
+    fn paint_position_lines(&self, painter: &egui::Painter, area: Rect, ruler_bottom: f32, col_x: &dyn Fn(f64) -> f32, cols: usize, light: bool) {
         let cx = col_x((cols / 2) as f64);
         if self.cfg.show_position_line {
             let c = if light { Color32::from_black_alpha(170) } else { Color32::from_white_alpha(190) };
             painter.line_segment([Pos2::new(cx, area.top()), Pos2::new(cx, area.bottom())], Stroke::new(1.0, c));
             painter.add(egui::Shape::convex_polygon(
-                vec![Pos2::new(cx - 4.0, area.top() - 5.0), Pos2::new(cx + 4.0, area.top() - 5.0), Pos2::new(cx, area.top())],
+                vec![Pos2::new(cx - 4.0, ruler_bottom - 5.0), Pos2::new(cx + 4.0, ruler_bottom - 5.0), Pos2::new(cx, ruler_bottom)],
                 c,
                 Stroke::NONE,
             ));
@@ -1982,23 +2048,24 @@ impl PitchApp {
                    spectrogram shows the original unchanged";
         let stay_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         let enabled = self.tracks[0].is_some();
-        ui.add_enabled_ui(enabled, |ui| {
+        let copied = self.fill_copy().is_some();
+        ui.add_enabled_ui(enabled && !copied, |ui| {
             let response = egui::containers::menu::MenuButton::new(rich(icons::SLIDERS, icons::GREEN, &state, ui))
                 .config(stay_open)
                 .ui(ui, |ui| {
                     ui.label(RichText::new("Original track").strong());
                     self.match_button(ui);
-                    self.original_fx_ui(ui, true);
+                    self.original_fx_ui(ui);
                 })
                 .0;
             #[cfg(debug_assertions)]
-            if self.debug.open_original && enabled {
+            if self.debug.open_original && enabled && !copied {
                 // Kept open every frame: opened once, it closes again before the first screenshot.
                 egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&response));
             }
             response
                 .on_hover_text(tip)
-                .on_disabled_hover_text(format!("{tip}. Open the original track first"));
+                .on_disabled_hover_text(if copied { super::FILL_COPY_FX_NOTE.to_owned() } else { format!("{tip}. Open the original track first") });
         });
     }
 
