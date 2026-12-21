@@ -25,6 +25,7 @@ mod canvas;
 mod changelog;
 mod colors;
 mod continuous;
+mod frame_edit;
 mod gaps;
 mod input;
 mod menus;
@@ -46,6 +47,7 @@ fn timeline_end(orig: Option<f64>, second_end: Option<f64>) -> Option<f64> {
     }
 }
 use changelog::{LatestRelease, fetch_all, update_version};
+use frame_edit::FrameGridState;
 use opening::Opening;
 use video_window::VideoUi;
 
@@ -152,6 +154,9 @@ pub(super) enum Pick {
     Search(SearchStep),
     /// T: match the pitch.
     MatchPitch,
+    /// Match to second track (the button in the Original popup): match the original's level over the range between
+    /// two clicks. `start` is the timeline time of the first click (None: waiting for it).
+    MatchFx { start: Option<f64> },
 }
 
 impl Pick {
@@ -161,6 +166,7 @@ impl Pick {
             Pick::Cut => icons::SCISSORS,
             Pick::Search(_) => icons::SEARCH,
             Pick::MatchPitch => icons::MUSIC,
+            Pick::MatchFx { .. } => icons::GAUGE,
         }
     }
 
@@ -170,12 +176,14 @@ impl Pick {
             Pick::Cut => "Click where to cut (Esc cancels)",
             Pick::Search(_) => "Click where to search (wheel: range, Esc cancels)",
             Pick::MatchPitch => "Click where to match the pitch (wheel: range, Esc cancels)",
+            Pick::MatchFx { start: None } => "Click where the range to match starts (Esc cancels)",
+            Pick::MatchFx { start: Some(_) } => "Click where the range to match ends (Esc cancels)",
         }
     }
 
     /// Whether the action compares a range of columns (its size follows the wheel while the action waits).
     fn uses_window(self) -> bool {
-        self != Pick::Cut
+        !matches!(self, Pick::Cut | Pick::MatchFx { .. })
     }
 }
 
@@ -261,7 +269,7 @@ pub struct PitchApp {
     searching: Option<Receiver<Result<search::SearchResult, String>>>,
     /// "Match pitch" running (see `start_pitch_match`).
     pitch_matching: Option<Receiver<Result<pitch::Found, String>>>,
-    /// "Match to second track" running (see `start_match`).
+    /// "Match to second track" running (see `start_match_range`).
     matching: Option<MatchJob>,
     message: Option<(String, bool, Instant)>,
     picker: Option<StreamPicker>,
@@ -269,6 +277,8 @@ pub struct PitchApp {
     fill_downmix: Option<FillDownmix>,
     /// The export window and the settings it edits (stored in the config when Export is pressed).
     show_export: bool,
+    /// The result of the last frame-based export, shown in a window until it is closed.
+    frame_report: Option<crate::frame_export::Report>,
     export_settings: export::Settings,
     show_shortcuts: bool,
     show_about: bool,
@@ -315,6 +325,18 @@ pub struct PitchApp {
     window_accum: f32,
     /// The segment the running search was started for.
     search_segment: usize,
+    /// The second track's frames (read in the background whenever a second track is opened) and the id of the source
+    /// they belong to; see `poll_frame_grid`.
+    frame_grid: FrameGridState,
+    frame_grid_id: Option<u64>,
+    /// Frame mode was active at the last check (it snaps the edit when it becomes active).
+    frames_were_active: bool,
+    /// Shift+drag in frame mode: the segment's offset when the drag started and how far the mouse moved it since
+    /// (the offset itself only takes whole frames).
+    drag_base: f64,
+    drag_raw: f64,
+    /// Which frames are copies and which are re-encoded (drawn when zoomed in), with what it was made for.
+    frame_plan: Option<canvas::FramePlan>,
     /// The action that waits for a click in the comparison (the next click does it there).
     pick: Option<Pick>,
     /// The gap settings popup: the cut it is for and where it opens.
@@ -461,6 +483,7 @@ impl PitchApp {
             picker: None,
             fill_downmix: None,
             show_export: false,
+            frame_report: None,
             export_settings: export::Settings::default(),
             show_shortcuts: false,
             show_about: false,
@@ -474,6 +497,12 @@ impl PitchApp {
             search_flash: None,
             window_accum: 0.0,
             search_segment: 0,
+            frame_grid: FrameGridState::None,
+            frame_grid_id: None,
+            frames_were_active: false,
+            drag_base: 0.0,
+            drag_raw: 0.0,
+            frame_plan: None,
             pick: None,
             gap_popup: None,
             last_cut: None,
@@ -564,7 +593,7 @@ impl PitchApp {
             || self.tools_window.as_ref().is_none_or(|w| w.check_finished());
         if self.debug.run_match && loaded && drawn && self.match_blocker().is_none() {
             self.debug.run_match = false;
-            self.start_match();
+            self.start_match_range((f64::NEG_INFINITY, f64::INFINITY));
         }
         if self.debug.started.elapsed() < Duration::from_millis(1500) || !loaded || !drawn || !tools_ready || self.debug.run_match || self.matching.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -1006,6 +1035,12 @@ impl PitchApp {
         if self.active >= self.edit.len() {
             self.active = self.edit.len() - 1;
         }
+        if let Some(grid) = self.frames() {
+            // Whatever moved the offset, it stays on the frames.
+            if !grid.aligned_offset(self.offset) {
+                self.offset = grid.snap_offset(self.offset);
+            }
+        }
         if self.edit.offsets[self.active] != self.offset {
             self.edit.offsets[self.active] = self.offset;
         }
@@ -1138,6 +1173,7 @@ impl PitchApp {
             Pick::Cut => self.tracks[1].is_none().then_some("Open the second track to cut it."),
             Pick::Search(_) => self.search_blocker(),
             Pick::MatchPitch => self.pitch_blocker(),
+            Pick::MatchFx { .. } => self.match_blocker(),
         }
     }
 
@@ -1151,12 +1187,20 @@ impl PitchApp {
             Pick::Cut => self.cut_at(t),
             Pick::Search(kind) => self.start_search_at(kind, t),
             Pick::MatchPitch => self.start_pitch_match_at(t),
+            Pick::MatchFx { start: None } => {
+                self.pick = Some(Pick::MatchFx { start: Some(t) });
+                self.message = None;
+            }
+            Pick::MatchFx { start: Some(s) } => {
+                self.pick = None;
+                self.start_match_between(s.min(t), s.max(t));
+            }
         }
     }
 
     /// A click in the comparison while an action waits: does it at the clicked time `t`. A failed cut stays armed.
     fn click_pick(&mut self, pick: Pick, t: f64) {
-        if pick != Pick::Cut {
+        if !matches!(pick, Pick::Cut | Pick::MatchFx { .. }) {
             self.pick = None;
         }
         self.run_pick(pick, t);
@@ -1183,6 +1227,7 @@ impl PitchApp {
             Pick::Cut => return None,
             Pick::Search(kind) => self.search_step(kind),
             Pick::MatchPitch => self.step(),
+            Pick::MatchFx { .. } => return None,
         };
         Some(search::span_seconds(self.search_window(), step))
     }
@@ -1192,6 +1237,14 @@ impl PitchApp {
         self.sync_edit();
         let fill = self.cfg.new_gap_fill();
         let before = self.edit_snapshot();
+        // In frame mode the cut is on a frame boundary of the second track.
+        let t = match self.frames() {
+            Some(grid) => {
+                let off = self.edit.offsets[self.edit.active_at(t)];
+                grid.snap_u(t + off) - off
+            }
+            None => t,
+        };
         match self.edit.split(t, 0.010, fill) {
             Ok(j) => {
                 self.history.record_new(EditKind::Cut, &before);
@@ -1516,7 +1569,10 @@ impl PitchApp {
         };
         let settings = self.export_settings.clone();
         settings.store(&mut self.cfg);
-        let (label, ext) = (settings.format.label(), settings.format.extension());
+        let (label, ext) = match self.frames() {
+            Some(grid) => (frame_edit::codec_label(grid.codec), grid.codec.extension()),
+            None => (settings.format.label(), settings.format.extension()),
+        };
         let stem = track.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let mut dialog = rfd::FileDialog::new()
             .set_title("Export the cut second track")
@@ -1561,6 +1617,8 @@ impl PitchApp {
             fill_downmix: self.fill_downmix,
             original_mix: self.tracks[0].as_ref().filter(|t| !t.awaiting_downmix).map(|t| t.source.clone()),
             settings: export::Settings::from_config(&self.cfg),
+            frames: self.frames(),
+            frame_based: self.cfg.frame_based,
         }
     }
 
@@ -1630,6 +1688,7 @@ impl PitchApp {
         }
         // Opening the second track cleared the cuts: apply the edit now that both tracks are set.
         self.cfg.stretch_mode = project.stretch_mode;
+        self.cfg.frame_based = project.frame_based;
         self.cfg.input_fps = project.fps_in;
         self.cfg.output_fps = project.fps_out;
         self.update_ratio();
@@ -1657,6 +1716,15 @@ impl PitchApp {
         let output = job.output.clone();
         self.exporting = None;
         match result {
+            Ok(done) if done.frame.is_some() => {
+                let report = done.frame.unwrap();
+                let lines = report.lines();
+                for l in &lines {
+                    crate::console::log(l);
+                }
+                self.info(format!("Exported {} ({}). {}", output.display(), canvas::format_time(done.seconds, true), lines[0]));
+                self.frame_report = Some(report);
+            }
             Ok(done) => {
                 let time = canvas::format_time(done.seconds, true);
                 let mut text = format!("Exported {} ({time})", output.display());
@@ -1755,17 +1823,128 @@ impl PitchApp {
                     self.select_segment(self.search_segment);
                     self.record_new(EditKind::Search);
                     self.offset += delta;
-                    self.info(format!("Search moved the second track by {:+.3} ms", -delta * 1000.0));
+                    let mut snapped = "";
+                    if let Some(grid) = self.frames() {
+                        self.offset = grid.snap_offset(self.offset);
+                        snapped = " (snapped to frames)";
+                    }
+                    self.info(format!("Search moved the second track by {:+.3} ms{snapped}", -delta * 1000.0));
                 }
                 Err(e) => self.error(e),
             }
         }
     }
 
+    // ---------------------------------------------------------------- frame-based editing
+
+    /// The second track's frame grid while frame-based editing is active: switched on, Untouched mode and the grid read.
+    pub(super) fn frames(&self) -> Option<crate::frames::FrameGrid> {
+        match &self.frame_grid {
+            FrameGridState::Ready(g) if self.cfg.frame_based && self.cfg.stretch_mode == StretchMode::Untouched => Some(*g),
+            _ => None,
+        }
+    }
+
+    /// Starts reading the frame grid when the second track changed (opened, replaced, swapped, closed), takes up the
+    /// result, and snaps the edit when frame mode becomes active (see `snap_to_frames`).
+    fn poll_frame_grid(&mut self) {
+        let id = self.tracks[1].as_ref().map(|t| t.source.id());
+        if id != self.frame_grid_id {
+            // Dropping the old state drops a running probe's receiver: its result is ignored.
+            self.frame_grid = FrameGridState::None;
+            self.frame_grid_id = id;
+            if let Some(track) = &self.tracks[1] {
+                match self.tools.clone() {
+                    Some(tools) => {
+                        let (path, stream) = (track.path.clone(), track.stream.clone());
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        let ctx = self.ctx_handle();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::frames::probe_grid(&tools, &path, &stream));
+                            ctx.request_repaint();
+                        });
+                        self.frame_grid = FrameGridState::Probing(rx);
+                    }
+                    None => self.frame_grid = FrameGridState::Failed("ffmpeg was not found".into()),
+                }
+            }
+        }
+        if let FrameGridState::Probing(rx) = &self.frame_grid {
+            match rx.try_recv() {
+                Ok(Ok(grid)) => self.frame_grid = FrameGridState::Ready(grid),
+                Ok(Err(e)) => self.frame_grid = FrameGridState::Failed(e),
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self.frame_grid = FrameGridState::Failed("reading the frames stopped unexpectedly".into()),
+            }
+        }
+        let active = self.frames().is_some();
+        if active && !self.frames_were_active {
+            self.snap_to_frames(false);
+        }
+        self.frames_were_active = active;
+    }
+
+    /// The toolbar's Frames button: switches frame mode on or off (snapping when it goes on).
+    pub(super) fn set_frame_based(&mut self, on: bool) {
+        self.cfg.frame_based = on;
+        let active = self.frames().is_some();
+        if active && !self.frames_were_active {
+            self.snap_to_frames(true);
+        }
+        self.frames_were_active = active;
+    }
+
+    /// Puts the delays and cuts of the second track on its frames, as one undo step (only when something changes).
+    /// `announce`: also say so when nothing moved.
+    fn snap_to_frames(&mut self, announce: bool) {
+        let Some(grid) = self.frames() else { return };
+        self.sync_edit();
+        let before = self.edit_snapshot();
+        let mut edit = before.clone();
+        let moved = frame_edit::snap_edit(&mut edit, &grid);
+        if edit == before {
+            if announce {
+                self.info("Already on frames");
+            }
+            return;
+        }
+        self.history.record_new(EditKind::SnapToFrames, &before);
+        self.edit = edit;
+        self.gap_popup = None;
+        self.pick = None;
+        if let Some(u) = self.last_cut {
+            if !self.edit.cuts.iter().any(|c| (c - u).abs() < 1e-9) {
+                self.last_cut = None;
+                self.jump_back = None;
+            }
+        }
+        self.recompute_active();
+        self.info(format!("Snapped to frames ({}, {:.2} ms): moved by up to {:.2} ms", frame_edit::codec_label(grid.codec), grid.duration() * 1000.0, moved * 1000.0));
+    }
+
+    /// Moves the active segment by `delta` seconds (a Shift move): in frame mode by whole frames (at least one).
+    pub(super) fn shift_offset(&mut self, delta: f64) {
+        match self.frames() {
+            Some(grid) => {
+                let n = frame_edit::frame_steps(delta, grid.duration());
+                self.offset = grid.snap_offset(self.offset + n * grid.duration());
+            }
+            None => self.offset += delta,
+        }
+    }
+
+    /// The delay a reset sets: none, or in frame mode the nearest to none that is on the frames.
+    pub(super) fn reset_offset(&mut self) {
+        self.offset = self.frames().map_or(0.0, |g| g.snap_offset(0.0));
+    }
+
     // ---------------------------------------------------------------- pitch
 
     /// Why "Match pitch to original" cannot run now (None: it can).
     pub(super) fn pitch_blocker(&self) -> Option<&'static str> {
+        if self.frames().is_some() {
+            return Some("Pitch is not used in frame-based editing");
+        }
         if self.cfg.stretch_mode == StretchMode::TimeStretch {
             return Some("Pitch is not used in Time-stretch mode");
         }
@@ -1840,8 +2019,19 @@ impl PitchApp {
         None
     }
 
-    /// Starts measuring both tracks on a background thread (see `match_fx`); `poll_match` applies the result.
-    pub(super) fn start_match(&mut self) {
+    /// Matches the original's level within the timeline range `a..b` (see `match_fx`).
+    fn start_match_between(&mut self, a: f64, b: f64) {
+        if let Some(why) = self.match_blocker() {
+            self.error(why);
+            return;
+        }
+        self.search_flash = Some(((a + b) / 2.0, b - a, std::time::Instant::now(), Pick::MatchFx { start: None }));
+        self.start_match_range((a, b));
+    }
+
+    /// Starts measuring both tracks within the timeline `range` on a background thread (see `match_fx`);
+    /// `poll_match` applies the result.
+    pub(super) fn start_match_range(&mut self, range: (f64, f64)) {
         if self.match_blocker().is_some() {
             return;
         }
@@ -1853,7 +2043,7 @@ impl PitchApp {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let (flag, ctx) = (cancel.clone(), self.ctx_handle());
         std::thread::spawn(move || {
-            let _ = tx.send(match_fx::match_fx(orig.as_ref(), second.as_ref(), &edit, mode, ratio, &flag));
+            let _ = tx.send(match_fx::match_fx(orig.as_ref(), second.as_ref(), &edit, mode, ratio, range, &flag));
             ctx.request_repaint();
         });
         self.matching = Some(MatchJob { rx, cancel, ids });
@@ -2018,6 +2208,7 @@ impl eframe::App for PitchApp {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
         self.apply_view(&ctx);
+        self.poll_frame_grid();
         self.poll_search();
         self.poll_pitch_match();
         self.poll_match(&ctx);

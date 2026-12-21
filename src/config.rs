@@ -308,6 +308,8 @@ pub struct Config {
     pub ui_scale: u32,
     pub font: FontChoice,
     pub stretch_mode: StretchMode,
+    /// Frame-based editing in Untouched mode: delays and cuts move in whole frames of the second track.
+    pub frame_based: bool,
     /// Frame rate the second track was made for, e.g. "25".
     pub input_fps: String,
     /// Frame rate to compare against, e.g. "24000/1001".
@@ -451,6 +453,7 @@ impl Default for Config {
             ui_scale: 100,
             font: FontChoice::InterJetBrains,
             stretch_mode: StretchMode::Resample,
+            frame_based: false,
             input_fps: "25".into(),
             output_fps: "24000/1001".into(),
             zoom: 0,

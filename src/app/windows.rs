@@ -16,6 +16,7 @@ impl PitchApp {
         self.gap_popup_window(ctx);
         self.tools_window_ui(ctx);
         self.export_window(ctx);
+        self.frame_report_window(ctx);
 
         if let Some(picker) = &mut self.picker {
             let mut open = true;
@@ -356,6 +357,10 @@ impl PitchApp {
             return;
         };
         let (channels, rate) = (stream.channels as usize, stream.sample_rate);
+        if let Some(grid) = self.frames() {
+            self.frame_export_window(ctx, grid, &stream);
+            return;
+        }
         let mut open = true;
         let (mut go, mut cancel) = (false, false);
         let s = &mut self.export_settings;
@@ -471,6 +476,86 @@ impl PitchApp {
         self.show_export = open && !cancel;
         if go {
             self.export_save_dialog();
+        }
+    }
+
+    /// The export window while frame-based editing is active: nothing to choose but the file, the rest is fixed by
+    /// the frames that are copied.
+    fn frame_export_window(&mut self, ctx: &egui::Context, grid: crate::frames::FrameGrid, stream: &crate::ffmpeg::AudioStream) {
+        use crate::frames::FrameAction;
+        let (copied, encoded) = self
+            .frame_plan_for(grid)
+            .map(|p| (p.actions.iter().filter(|a| matches!(a, FrameAction::Copy(_))).count(), p.actions.iter().filter(|a| matches!(a, FrameAction::Encode)).count()))
+            .unwrap_or((0, 0));
+        let codec = super::frame_edit::codec_label(grid.codec);
+        let ext = grid.codec.extension();
+        let mut open = true;
+        let (mut go, mut cancel) = (false, false);
+        window_new(ctx, icons::prefixed(icons::FILE_INPUT, "Export"), true)
+            .collapsible(false)
+            .title_frame(title_frame(ctx))
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(RichText::new("Frame-based export").heading());
+                ui.label(format!("Second track: {}, {} Hz", stream_channels(stream), stream.sample_rate));
+                ui.add_space(6.0);
+                ui.add_enabled_ui(false, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Format");
+                        let _ = ui.radio(true, format!("{codec} (raw .{ext})"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Bitrate, channels, sample rate");
+                        ui.label("as the second track");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Normalize");
+                        let _ = ui.radio(true, "Off");
+                    });
+                })
+                .response
+                .on_disabled_hover_text("Fixed: the copied frames stay byte for byte as they are, so nothing may change the samples (format, bitrate, channels, normalization, gain)");
+                ui.label(RichText::new("Fixed by the frames that are copied unchanged.").weak());
+                ui.add_space(6.0);
+                let total = copied + encoded;
+                ui.label(format!("{copied} of {total} frames are copied, {encoded} are re-encoded with ffmpeg."));
+                ui.label(RichText::new("A silent start gets a quiet frame of the file as its first frame, so the stream starts with the file's own header.").weak());
+                if grid.codec != crate::frames::FrameCodec::Aac {
+                    ui.label(RichText::new(crate::frame_export::DRC_NOTE).color(icons::AMBER));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    go = ui.button(rich(icons::FILE_INPUT, icons::AMBER, "Export...", ui)).clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        self.show_export = open && !cancel;
+        if go {
+            self.export_save_dialog();
+        }
+    }
+
+    /// What the last frame-based export did.
+    fn frame_report_window(&mut self, ctx: &egui::Context) {
+        let Some(report) = &self.frame_report else { return };
+        let mut open = true;
+        window_new(ctx, icons::prefixed(icons::FILE_INPUT, "Frame-based export"), true)
+            .collapsible(false)
+            .title_frame(title_frame(ctx))
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                for line in report.lines() {
+                    ui.add(egui::Label::new(line).wrap());
+                }
+            });
+        if !open {
+            self.frame_report = None;
         }
     }
 

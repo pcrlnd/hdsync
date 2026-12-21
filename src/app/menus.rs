@@ -266,7 +266,7 @@ impl PitchApp {
                 ui.separator();
                 if ui.button(rich(icons::ROTATE_CCW, icons::ORANGE, "Reset delay    Shift+0", ui)).clicked() {
                     self.record_new(crate::history::Kind::Reset(self.active));
-                    self.offset = 0.0;
+                    self.reset_offset();
                     ui.close();
                 }
                 ui.separator();
@@ -390,6 +390,9 @@ impl PitchApp {
             })
             .response
             .on_hover_text("R cycles: resample, time-stretch, untouched");
+        if self.cfg.stretch_mode == StretchMode::Untouched {
+            self.frames_button(ui);
+        }
 
         let changed_in = fps_editor(ui, "in", "from", &mut self.cfg.input_fps, "Frame rate the second track was made for");
         let font = egui::TextStyle::Button.resolve(ui.style());
@@ -426,6 +429,31 @@ impl PitchApp {
         }
     }
 
+    /// The Frames toggle after the mode (Untouched only): frame-based editing of a compressed second track.
+    fn frames_button(&mut self, ui: &mut egui::Ui) {
+        use super::FrameGridState;
+        let grid = match &self.frame_grid {
+            FrameGridState::Ready(g) => Ok(*g),
+            FrameGridState::Probing(_) => Err("Reading the second track's frames\u{2026}".to_owned()),
+            FrameGridState::Failed(e) => Err(e.clone()),
+            FrameGridState::None => Err("Open the second track first".to_owned()),
+        };
+        let label = rich(icons::CHART_COLUMN, icons::AMBER, "Frames", ui);
+        let response = ui.add_enabled(grid.is_ok(), egui::Button::selectable(self.cfg.frame_based, label));
+        let response = match &grid {
+            Ok(g) => response.on_hover_text(format!(
+                "Frame-based editing: delays and cuts move in whole frames of the second track ({} frames of {:.2} ms), \
+                 so the export copies its frames unchanged and re-encodes only gaps, fades, crossfades and fills",
+                super::frame_edit::codec_label(g.codec),
+                g.duration() * 1000.0
+            )),
+            Err(why) => response.on_disabled_hover_text(why),
+        };
+        if response.clicked() {
+            self.set_frame_based(!self.cfg.frame_based);
+        }
+    }
+
     /// The pitch button after the ratio: shows the pitch setting of the second track and opens a popup (it stays open
     /// while you edit in it and closes on a click outside, Esc or the button again). Greyed out in Time-stretch mode,
     /// which keeps the pitch.
@@ -453,6 +481,10 @@ impl PitchApp {
         let cents = self.edit.pitch_cents;
         let mut new = cents;
         ui.label(RichText::new("Pitch of second track").strong());
+        if self.frames().is_some() {
+            ui.label(RichText::new("Pitch is not used in frame-based editing").weak());
+            ui.disable();
+        }
         let grid = egui::Grid::new("pitch_grid").num_columns(2).show(ui, |ui| {
             let limit = pitch::LIMIT_CENTS;
             let mut c = cents;
@@ -532,7 +564,7 @@ impl PitchApp {
                 .on_hover_text("C, S and T act at once at the mouse (at the position line when the mouse is not over the comparison)");
             ui.radio_value(at, ActionAt::Position, "Action at position line")
                 .on_hover_text("C, S and T act at once at the position line");
-            if *at != ActionAt::Click {
+            if *at != ActionAt::Click && !matches!(self.pick, Some(Pick::MatchFx { .. })) {
                 self.pick = None;
             }
         })
@@ -720,6 +752,11 @@ impl PitchApp {
             ui.label(icon(icons::RULER, icons::CYAN)).on_hover_text("Zoom (+ / -)");
         }
         ui.add_space(6.0);
+        if let Some(grid) = self.frames() {
+            slot(ui, "E-AC-3 frames 32.00 ms", format!("{} frames {:.2} ms", super::frame_edit::codec_label(grid.codec), grid.duration() * 1000.0))
+                .on_hover_text("Length of a frame of the second track (frame-based editing)");
+            ui.add_space(6.0);
+        }
         let delay_ms = -self.offset * 1000.0;
         slot(ui, "+00000.000 ms", format!("{delay_ms:+.3} ms"))
             .on_hover_text("Delay of the selected segment of the second track (the one under the mouse, or at the position line), after stretching (Shift + arrows, S to search)");

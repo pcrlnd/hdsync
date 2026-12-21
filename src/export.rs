@@ -531,6 +531,10 @@ pub struct Job {
     /// The original's upfront mono mixdown, which the compressor of the original's fills listens to.
     pub original_mix: Option<Arc<dyn SampleSource>>,
     pub settings: Settings,
+    /// Frame-based export (see `frame_export`): the second track's frame grid. The settings do not apply then.
+    pub frames: Option<crate::frames::FrameGrid>,
+    /// Frame-based editing was on (written to the project file).
+    pub frame_based: bool,
 }
 
 /// The result of an export.
@@ -547,6 +551,8 @@ pub struct Finished {
     pub clips: bool,
     /// What to do about the samples above full scale (depends on the normalization).
     pub advice: &'static str,
+    /// The frame-based export's report (None: an ordinary export).
+    pub frame: Option<crate::frame_export::Report>,
 }
 
 pub struct Running {
@@ -563,6 +569,8 @@ pub struct Running {
     pass: Arc<AtomicU32>,
     /// When the second pass started.
     pass_started: Arc<Mutex<Option<std::time::Instant>>>,
+    /// Frame-based export: the stage it is in (see `crate::frame_export::STAGES`).
+    frame_stage: Option<Arc<AtomicU32>>,
 }
 
 impl Running {
@@ -573,6 +581,10 @@ impl Running {
 
     /// Fraction of the whole export: each pass is its share.
     pub fn fraction(&self) -> Option<f32> {
+        if let Some(stage) = &self.frame_stage {
+            // Only the encoding stage has a length.
+            return (stage.load(Ordering::Relaxed) == crate::frame_export::STAGE_ENCODING).then(|| self.pass_fraction()).flatten().map(|f| f as f32);
+        }
         let f = self.pass_fraction()?;
         let done = self.pass.load(Ordering::Relaxed).saturating_sub(1).min(self.passes - 1) as f64;
         Some(((done + f) / self.passes as f64) as f32)
@@ -580,6 +592,9 @@ impl Running {
 
     /// What the progress bar is about.
     pub fn label(&self) -> &'static str {
+        if let Some(stage) = &self.frame_stage {
+            return crate::frame_export::STAGES[(stage.load(Ordering::Relaxed) as usize).min(crate::frame_export::STAGES.len() - 1)];
+        }
         match (self.passes, self.pass.load(Ordering::Relaxed)) {
             (1, _) => "exporting",
             (_, 1) => "Measuring (1/2)",
@@ -590,6 +605,9 @@ impl Running {
     /// Estimated seconds left. In the measuring pass the encoding is assumed to take as long; in the encoding pass
     /// only its own speed counts.
     pub fn eta(&self) -> Option<f64> {
+        if self.frame_stage.as_ref().is_some_and(|stage| stage.load(Ordering::Relaxed) != crate::frame_export::STAGE_ENCODING) {
+            return None;
+        }
         let f = self.pass_fraction().filter(|f| *f > 0.0)?;
         let pass = self.pass.load(Ordering::Relaxed);
         if self.passes == 1 || pass >= 2 {
@@ -628,6 +646,7 @@ pub fn project_text(job: &Job, meta: &ListMeta) -> String {
         fps_in: meta.fps_in.clone(),
         fps_out: meta.fps_out.clone(),
         pos: meta.pos,
+        frame_based: job.frame_based,
         edit: job.edit.clone(),
     })
 }
@@ -643,24 +662,24 @@ fn stderr_reader(stderr: Option<ChildStderr>) -> Option<JoinHandle<String>> {
 }
 
 /// A child process with its stderr collected on a thread.
-struct Proc {
+pub(crate) struct Proc {
     name: &'static str,
-    child: Child,
+    pub(crate) child: Child,
     stderr: Option<JoinHandle<String>>,
 }
 
 impl Proc {
-    fn new(name: &'static str, mut child: Child) -> Self {
+    pub(crate) fn new(name: &'static str, mut child: Child) -> Self {
         let stderr = stderr_reader(child.stderr.take());
         Self { name, child, stderr }
     }
 
-    fn finish(self) -> Result<(), String> {
+    pub(crate) fn finish(self) -> Result<(), String> {
         self.finish_text().map(|_| ())
     }
 
     /// Waits and returns what it printed on stderr; an error carries the last line ffmpeg or sox printed.
-    fn finish_text(mut self) -> Result<String, String> {
+    pub(crate) fn finish_text(mut self) -> Result<String, String> {
         let status = self.child.wait().map_err(|e| format!("{}: {e}", self.name))?;
         let text = self.stderr.take().and_then(|h| h.join().ok()).unwrap_or_default();
         if status.success() {
@@ -671,7 +690,7 @@ impl Proc {
         }
     }
 
-    fn kill(mut self) {
+    pub(crate) fn kill(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -686,7 +705,7 @@ impl Read for SharedPipe {
     }
 }
 
-fn spawn(name: &'static str, cmd: &mut std::process::Command) -> Result<Proc, String> {
+pub(crate) fn spawn(name: &'static str, cmd: &mut std::process::Command) -> Result<Proc, String> {
     cmd.spawn().map(|c| Proc::new(name, c)).map_err(|e| format!("cannot run {name}: {e}"))
 }
 
@@ -719,6 +738,9 @@ pub fn start(tools: &Tools, job: Job, ctx: eframe::egui::Context) -> Result<Runn
     let channels = job.stream.channels as usize;
     if channels == 0 || rate == 0 {
         return Err("the second track's channel count or sample rate is unknown".into());
+    }
+    if let Some(grid) = job.frames {
+        return start_frames(tools, job, grid, ctx);
     }
     if let Some(why) = job.settings.format.unavailable(channels, &job.stream.layout, rate) {
         return Err(format!("cannot export as {}: {why}", job.settings.format.label()));
@@ -766,10 +788,38 @@ pub fn start(tools: &Tools, job: Job, ctx: eframe::egui::Context) -> Result<Runn
             out_peak,
             clips,
             advice,
+            frame: None,
         }));
         ctx.request_repaint();
     });
-    Ok(Running { output, started: std::time::Instant::now(), progress, estimate, rx, passes, pass, pass_started })
+    Ok(Running { output, started: std::time::Instant::now(), progress, estimate, rx, passes, pass, pass_started, frame_stage: None })
+}
+
+/// The frame-based export (see `frame_export`) on a thread.
+fn start_frames(tools: &Tools, job: Job, grid: crate::frames::FrameGrid, ctx: eframe::egui::Context) -> Result<Running, String> {
+    let rate = job.stream.sample_rate;
+    let estimate = job.duration.map(|d| expected_frames(&job.edit, d, rate)).unwrap_or(0);
+    let progress = Arc::new(Progress::default());
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let tools = tools.clone();
+    let output = job.output.clone();
+    let prog = progress.clone();
+    let stage = Arc::new(AtomicU32::new(0));
+    let thread_stage = stage.clone();
+    std::thread::spawn(move || {
+        let result = crate::frame_export::run(&tools, &job, &grid, &prog, &thread_stage);
+        let _ = tx.send(result.map(|report| Finished {
+            seconds: report.seconds,
+            note: None,
+            over: 0,
+            out_peak: 0.0,
+            clips: false,
+            advice: "",
+            frame: Some(report),
+        }));
+        ctx.request_repaint();
+    });
+    Ok(Running { output, started: std::time::Instant::now(), progress, estimate, rx, passes: 1, pass: Arc::new(AtomicU32::new(1)), pass_started: Arc::new(Mutex::new(None)), frame_stage: Some(stage) })
 }
 
 /// What the pass writes its f32 samples to.
@@ -852,6 +902,74 @@ fn run_pass(
     sink: Sink,
     gain: f32,
 ) -> Result<PassResult, String> {
+    // The encoder (or the measuring ffmpeg), or nothing.
+    let mut encoder: Option<Proc> = None;
+    let mut enc_in: Box<dyn Write> = Box::new(std::io::sink());
+    if let Sink::Process(name, mut cmd) = sink {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut p = spawn(name, &mut cmd)?;
+        enc_in = Box::new(p.child.stdin.take().unwrap());
+        encoder = Some(p);
+    }
+    let mut tap = Tap { inner: enc_in, gain, peak: 0.0, over: 0, out_peak: 0.0, buf: Vec::new() };
+    let result = pipeline(tools, sox, stretch, job, channels, progress, &mut tap);
+    let (peak, over, out_peak) = (tap.peak, tap.over, tap.out_peak);
+    drop(tap);
+    match result {
+        Ok((frames, decoder_error)) => {
+            let mut first_err = decoder_error;
+            let mut stderr = String::new();
+            if let Some(p) = encoder {
+                match p.finish_text() {
+                    Ok(text) => stderr = text,
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(PassResult { frames, peak, over, out_peak, stderr }),
+            }
+        }
+        Err(PipeError::Failed(e)) => {
+            encoder.into_iter().for_each(Proc::kill);
+            Err(e)
+        }
+        Err(PipeError::Cancelled) => {
+            encoder.into_iter().for_each(Proc::kill);
+            Err("cancelled".into())
+        }
+        // A broken pipe usually means the encoder failed: report its message.
+        Err(PipeError::Render(e)) => match encoder.map(Proc::finish) {
+            Some(Err(enc_err)) => Err(enc_err),
+            _ => Err(format!("export: {e}")),
+        },
+    }
+}
+
+/// Why `pipeline` stopped.
+pub(crate) enum PipeError {
+    /// The export was cancelled.
+    Cancelled,
+    /// A process failed or could not be started (the message says which).
+    Failed(String),
+    /// Writing the output failed (a broken pipe: the consumer may have a message of its own).
+    Render(std::io::Error),
+}
+
+/// The decoding half of a pass: the second track is decoded (and stretched by sox), cut with `job.edit`, filled from
+/// the original and written as interleaved f32 to `out`. Returns the number of frames written and the first error a
+/// decoder reported when it ended (the output is complete then, but should not be trusted).
+pub(crate) fn pipeline<W: Write>(
+    tools: &Tools,
+    sox: Option<&Path>,
+    stretch: &[String],
+    job: &Job,
+    channels: usize,
+    progress: &Progress,
+    out: &mut W,
+) -> Result<(u64, Option<String>), PipeError> {
     let rate = job.stream.sample_rate;
     // Decoder: the chosen stream at full rate, all channels, no dynamic range compression.
     let mut dec = ffmpeg::command(&tools.ffmpeg);
@@ -865,7 +983,7 @@ fn run_pass(
     }
     dec.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut procs: Vec<Proc> = Vec::new();
-    let mut decoder = spawn("ffmpeg (decoding)", &mut dec)?;
+    let mut decoder = spawn("ffmpeg (decoding)", &mut dec).map_err(PipeError::Failed)?;
     let dec_out = decoder.child.stdout.take().unwrap();
     procs.push(decoder);
 
@@ -883,7 +1001,7 @@ fn run_pass(
                 Ok(p) => p,
                 Err(e) => {
                     procs.into_iter().for_each(Proc::kill);
-                    return Err(e);
+                    return Err(PipeError::Failed(e));
                 }
             };
             let out = p.child.stdout.take().unwrap();
@@ -892,22 +1010,6 @@ fn run_pass(
         }
         _ => Box::new(dec_out),
     };
-
-    // The encoder (or the measuring ffmpeg), or nothing.
-    let mut encoder: Option<Proc> = None;
-    let mut enc_in: Box<dyn Write> = Box::new(std::io::sink());
-    if let Sink::Process(name, mut cmd) = sink {
-        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-        let mut p = match spawn(name, &mut cmd) {
-            Ok(p) => p,
-            Err(e) => {
-                procs.into_iter().for_each(Proc::kill);
-                return Err(e);
-            }
-        };
-        enc_in = Box::new(p.child.stdin.take().unwrap());
-        encoder = Some(p);
-    }
 
     // The original track at the export's rate and channels, for the gaps filled from it.
     let mut orig_proc: Option<Proc> = None;
@@ -926,8 +1028,7 @@ fn run_pass(
             }
             Err(e) => {
                 procs.into_iter().for_each(Proc::kill);
-                encoder.into_iter().for_each(Proc::kill);
-                return Err(e);
+                return Err(PipeError::Failed(e));
             }
         }
     }
@@ -937,10 +1038,7 @@ fn run_pass(
         (Some(mix), Some(_)) => Some(crate::drc::GainCurve::new(mix.clone(), &job.edit.original_fx, 0)),
         _ => None,
     };
-    let mut tap = Tap { inner: enc_in, gain, peak: 0.0, over: 0, out_peak: 0.0, buf: Vec::new() };
-    let result = cut::render(&job.edit, rate, channels, source, original, curve.as_mut(), &mut tap, progress);
-    let (peak, over, out_peak) = (tap.peak, tap.over, tap.out_peak);
-    drop(tap);
+    let result = cut::render(&job.edit, rate, channels, source, original, curve.as_mut(), out, progress);
     match result {
         Ok(frames) => {
             // The original is not read to its end: a decoder that already failed on its own is an error
@@ -959,8 +1057,7 @@ fn run_pass(
                 }
                 if failed {
                     procs.into_iter().for_each(Proc::kill);
-                    encoder.into_iter().for_each(Proc::kill);
-                    return Err(p.finish().err().unwrap_or_else(|| "failed".into()));
+                    return Err(PipeError::Failed(p.finish().err().unwrap_or_else(|| "failed".into())));
                 }
                 p.kill();
             }
@@ -972,19 +1069,7 @@ fn run_pass(
                     first_err.get_or_insert(e);
                 }
             }
-            let mut stderr = String::new();
-            if let Some(p) = encoder {
-                match p.finish_text() {
-                    Ok(text) => stderr = text,
-                    Err(e) => {
-                        first_err.get_or_insert(e);
-                    }
-                }
-            }
-            match first_err {
-                Some(e) => Err(e),
-                None => Ok(PassResult { frames, peak, over, out_peak, stderr }),
-            }
+            Ok((frames, first_err))
         }
         Err(e) => {
             procs.into_iter().for_each(Proc::kill);
@@ -993,14 +1078,9 @@ fn run_pass(
                 p.kill();
             }
             if progress.cancel.load(Ordering::Relaxed) {
-                encoder.into_iter().for_each(Proc::kill);
-                return Err("cancelled".into());
+                return Err(PipeError::Cancelled);
             }
-            // A broken pipe usually means the encoder failed: report its message.
-            match encoder.map(Proc::finish) {
-                Some(Err(enc_err)) => Err(enc_err),
-                _ => Err(format!("export: {e}")),
-            }
+            Err(PipeError::Render(e))
         }
     }
 }
@@ -1147,14 +1227,14 @@ mod tests {
             return;
         };
         let edit = Edit { cuts: vec![4.0], resume: vec![4.0], head: None, tail: None, offsets: vec![-0.1, 0.25], gaps: vec![GapFill::default()], original_fx: Default::default(), pitch_cents: 0.0 };
-        let job = Job { input: input.clone(), stream: stream.clone(), mode: StretchMode::Untouched, factor: 1.0, edit, output: dir.join("untouched.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default() };
+        let job = Job { input: input.clone(), stream: stream.clone(), mode: StretchMode::Untouched, factor: 1.0, edit, output: dir.join("untouched.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false };
         let seconds = export(&tools, job);
         assert_eq!((seconds * 48000.0).round() as i64, 480_000 - 12_000);
 
         if tools.sox.is_some() {
             let factor = (24000.0 / 1001.0) / 25.0;
             let edit = Edit { cuts: vec![5.0], resume: vec![5.0], head: None, tail: None, offsets: vec![0.5, 0.2], gaps: vec![GapFill::default()], original_fx: Default::default(), pitch_cents: 0.0 };
-            let job = Job { input, stream, mode: StretchMode::Resample, factor, edit, output: dir.join("resample.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default() };
+            let job = Job { input, stream, mode: StretchMode::Resample, factor, edit, output: dir.join("resample.wav"), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false };
             let seconds = export(&tools, job);
             assert!((seconds - (10.0 / factor - 0.2)).abs() < 0.002, "{seconds}");
         } else {
@@ -1266,6 +1346,8 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
             fill_downmix: None,
             original_mix: None,
             settings,
+            frames: None,
+            frame_based: false,
         };
         let lufs = Settings { normalize: Normalize::Lufs, lufs: -30.0, tp_ceiling: 0.0, ..Settings::default() };
         export(&tools, job("lufs.wav", lufs));
@@ -1376,7 +1458,7 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
         let edit = Edit { cuts: vec![2.0], resume: vec![2.0], head: None, tail: None, offsets: vec![0.25, -0.1], gaps: vec![GapFill { mode: GapMode::Repeat, fade: 0.01, crossfade: 0.3, repeat_crossfade: 0.02, repeats: 1 }], original_fx: Default::default(), pitch_cents: 0.0 };
         let stream = AudioStream { audio_index: 1, codec: "flac".into(), channels: 2, sample_rate: 48000, layout: String::new(), profile: String::new(), language: String::new(), title: String::new(), duration: None };
         let orig = AudioStream { audio_index: 2, ..stream.clone() };
-        let job = Job { input: std::env::temp_dir().join("b.mkv"), stream, mode: StretchMode::Resample, factor: 25.0 / 24.0, edit: edit.clone(), output: "o.wav".into(), duration: None, original: Some((std::env::temp_dir().join("a.mkv"), orig)), fill_downmix: None, original_mix: None, settings: Settings::default() };
+        let job = Job { input: std::env::temp_dir().join("b.mkv"), stream, mode: StretchMode::Resample, factor: 25.0 / 24.0, edit: edit.clone(), output: "o.wav".into(), duration: None, original: Some((std::env::temp_dir().join("a.mkv"), orig)), fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false };
         let p = crate::project::parse(&project_text(&job, &meta())).unwrap();
         assert_eq!(p.edit.cuts, edit.cuts);
         assert_eq!(p.edit.gaps, vec![GapFill { mode: GapMode::Repeat, repeat_crossfade: 0.02, ..GapFill::default() }]);
@@ -1395,7 +1477,7 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
     fn project_text_has_only_the_project_data() {
         let edit = Edit { cuts: vec![2.0], resume: vec![2.0], head: None, tail: None, offsets: vec![0.0, -0.5], gaps: vec![GapFill { mode: GapMode::Silence, fade: 0.02, ..GapFill::default() }], original_fx: Default::default(), pitch_cents: 0.0 };
         let stream = AudioStream { audio_index: 0, codec: "flac".into(), channels: 2, sample_rate: 48000, layout: String::new(), profile: String::new(), language: String::new(), title: String::new(), duration: None };
-        let job = Job { input: "a.mkv".into(), stream, mode: StretchMode::Untouched, factor: 1.0, edit, output: "o.wav".into(), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default() };
+        let job = Job { input: "a.mkv".into(), stream, mode: StretchMode::Untouched, factor: 1.0, edit, output: "o.wav".into(), duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false };
         let text = project_text(&job, &meta());
         assert!(text.starts_with(crate::project::FIRST_LINE));
         assert!(text.ends_with("cut=2.0,        00:00:02.000s, 0.5,   silence, 0.02,\n"), "{text}");
@@ -1435,6 +1517,8 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
             original,
             fill_downmix: None,
             original_mix: None, settings: Settings::default(),
+            frames: None,
+            frame_based: false,
         };
         export(&tools, job(Some((input.clone(), stream.clone())), "filled.wav"));
         let filled = rms(&tools, &dir.join("filled.wav"), 4.3, 0.6);

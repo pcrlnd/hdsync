@@ -1,15 +1,15 @@
 //! "Match to second track": sets the original's gain and compressor so that the original's level behaves like the
 //! second track's.
 //!
-//! Both tracks are measured on up to 400 s of excerpts taken where exactly one segment of the second track
-//! plays at full gain and no gap is filled (so the same stretch of film is heard on both). The loudness of
-//! 400 ms windows (100 ms hop), K-weighted as in LUFS (BS.1770), is compared as a distribution (quantiles), not
-//! window by window: the voices differ and the alignment may be rough. A candidate compressor is simulated with
-//! the real compressor's curve and smoothing (`drc::Compressor`) over the original's excerpts (in steps of 4
-//! samples, which is fast but overestimates the gain reduction a little); the best static gain for it is the
-//! median difference of the quantiles, the loss the mean absolute difference left. At the end the chosen
-//! settings are run with the real compressor, sample by sample, and the gain is corrected by the median
-//! difference that is left. The peaks and the share over 0 dBFS use the plain samples.
+//! Both tracks are measured on up to 400 s of excerpts taken within the chosen range of the timeline, where exactly one
+//! segment of the second track plays at full gain and no gap is filled (so the same stretch of film is heard on both).
+//! The loudness of 400 ms windows (100 ms hop), K-weighted as in LUFS (BS.1770), is compared as a distribution
+//! (quantiles), not window by window: the voices differ and the alignment may be rough. A candidate compressor is
+//! simulated with the real compressor's curve and smoothing (`drc::Compressor`) over the original's excerpts (in steps
+//! of 4 samples, which is fast but overestimates the gain reduction a little); the best static gain for it is the
+//! median difference of the quantiles, the loss the mean absolute difference left. At the end the chosen settings are
+//! run with the real compressor, sample by sample, and the gain is corrected by the median difference that is left. The
+//! peaks and the share over 0 dBFS use the plain samples.
 
 use crate::config::StretchMode;
 use crate::cut::Edit;
@@ -20,7 +20,7 @@ use rayon::prelude::*;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const NOT_ENOUGH: &str = "Not enough audio where both tracks play to match them";
+const NOT_ENOUGH: &str = "Not enough audio where both tracks play in the range to match them (select a longer one)";
 pub const CANCELLED: &str = "cancelled";
 
 /// Samples per block: the original's energy is scaled by the compressor's mean gain over each.
@@ -117,58 +117,19 @@ struct Piece {
     k: usize,
 }
 
-fn subtract(ranges: Vec<(f64, f64)>, cut: (f64, f64)) -> Vec<(f64, f64)> {
-    let mut out = Vec::new();
-    for (a, b) in ranges {
-        if cut.1 <= a || cut.0 >= b {
-            out.push((a, b));
-            continue;
-        }
-        if cut.0 > a {
-            out.push((a, cut.0));
-        }
-        if cut.1 < b {
-            out.push((cut.1, b));
-        }
-    }
-    out
-}
-
 /// The timeline ranges where one segment of the second track is audible at full gain, no fill is heard, and
 /// both tracks have audio (`dur0`, `dur1`: their lengths in seconds).
 fn usable_ranges(edit: &Edit, mode: StretchMode, ratio: f64, dur0: f64, dur1: f64) -> Vec<(f64, f64, usize)> {
-    // Neither an original fill nor a repeat copy may be heard.
-    let mut fills = edit.fill_ranges();
-    fills.extend(edit.joins().iter().filter_map(|j| j.repeat_range()));
-    let mut out = Vec::new();
-    let mut gains = Vec::new();
-    for k in 0..edit.len() {
-        let off = edit.offsets[k];
-        // Removed audio is not part of any segment; the fades at the head and the tail are not usable either.
-        let lo = if k == 0 { edit.head_fade().map_or(f64::NEG_INFINITY, |f| f.1) } else { edit.join(k - 1).b_fade.1 };
-        let hi = if k < edit.cuts.len() { edit.join(k).a_fade.0 } else { edit.tail_fade().map_or(f64::INFINITY, |f| f.0) };
-        let (s_lo, s_hi) = (timeline_time(mode, ratio, 0.0, off), timeline_time(mode, ratio, dur1, off));
-        let lo = lo.max(0.0).max(s_lo.min(s_hi));
-        let hi = hi.min(dur0).min(s_lo.max(s_hi));
-        if hi <= lo {
-            continue;
-        }
-        let mut ranges = vec![(lo, hi)];
-        for &f in &fills {
-            ranges = subtract(ranges, f);
-        }
-        for (a, b) in ranges {
-            // Make sure nothing else is audible there (segments much shorter than their fades).
-            let clean = [a + 1e-6, (a + b) / 2.0, b - 1e-6].iter().all(|&t| {
-                edit.gains(t, &mut gains);
-                gains.len() == 1 && gains[0].0 == crate::cut::Voice::Segment(k) && gains[0].1 >= 0.9999 && edit.fill_gain(t) == 0.0
-            });
-            if clean && b > a {
-                out.push((a, b, k));
-            }
-        }
-    }
-    out
+    edit.clean_ranges()
+        .into_iter()
+        .filter_map(|(a, b, k)| {
+            let off = edit.offsets[k];
+            let (s_lo, s_hi) = (timeline_time(mode, ratio, 0.0, off), timeline_time(mode, ratio, dur1, off));
+            let lo = a.max(0.0).max(s_lo.min(s_hi));
+            let hi = b.min(dur0).min(s_lo.max(s_hi));
+            (hi > lo).then_some((lo, hi, k))
+        })
+        .collect()
 }
 
 /// Chops the ranges into pieces of at most 10 s (none shorter than 2 s).
@@ -424,18 +385,22 @@ fn to_db(v: f64) -> f64 {
 /// Looks for the gain and compressor that make the original (`orig`) behave like `second`, in `edit` with the
 /// stretch `mode` and `ratio`. `edit.original_fx` gives the knee, attack and release that are kept (and the
 /// threshold and ratio when the compressor is not needed). Returns `Err("cancelled")` when `cancel` is set.
-pub fn match_fx(orig: &dyn SampleSource, second: &dyn SampleSource, edit: &Edit, mode: StretchMode, ratio: f64, cancel: &AtomicBool) -> Result<Matched, String> {
-    search(orig, second, edit, mode, ratio, cancel).map(|(m, _, _)| m)
+pub fn match_fx(orig: &dyn SampleSource, second: &dyn SampleSource, edit: &Edit, mode: StretchMode, ratio: f64, range: (f64, f64), cancel: &AtomicBool) -> Result<Matched, String> {
+    search(orig, second, edit, mode, ratio, range, cancel).map(|(m, _, _)| m)
 }
 
 /// Like [`match_fx`], with the candidates that were tried and the one chosen (index into them; None: gain only).
-fn search(orig: &dyn SampleSource, second: &dyn SampleSource, edit: &Edit, mode: StretchMode, ratio: f64, cancel: &AtomicBool) -> Result<(Matched, Vec<Cand>, Correction), String> {
+fn search(orig: &dyn SampleSource, second: &dyn SampleSource, edit: &Edit, mode: StretchMode, ratio: f64, range: (f64, f64), cancel: &AtomicBool) -> Result<(Matched, Vec<Cand>, Correction), String> {
     let cancelled = || cancel.load(Ordering::Relaxed);
     let secs = |src: &dyn SampleSource| src.len().unwrap_or_else(|| src.available()).max(0) as f64 / src.rate().max(1) as f64;
     let ratio = if ratio > 0.0 { ratio } else { 1.0 };
     let user = edit.original_fx.clamped();
     let r0 = orig.rate().max(1);
-    let ranges = usable_ranges(edit, mode, ratio, secs(orig), secs(second));
+    let ranges: Vec<(f64, f64, usize)> = usable_ranges(edit, mode, ratio, secs(orig), secs(second))
+        .into_iter()
+        .map(|(a, b, k)| (a.max(range.0), b.min(range.1), k))
+        .filter(|&(a, b, _)| b > a)
+        .collect();
     let mut pieces = select(chop(&ranges));
     if pieces.iter().map(|p| p.b - p.a).sum::<f64>() < USABLE_MIN_S {
         return Err(NOT_ENOUGH.into());
@@ -669,7 +634,7 @@ mod tests {
     }
 
     fn run(orig: Vec<f32>, second: Vec<f32>, edit: &Edit) -> Result<Matched, String> {
-        match_fx(&Mem(orig), &Mem(second), edit, StretchMode::Untouched, 1.0, &AtomicBool::new(false))
+        match_fx(&Mem(orig), &Mem(second), edit, StretchMode::Untouched, 1.0, (f64::NEG_INFINITY, f64::INFINITY), &AtomicBool::new(false))
     }
 
     #[test]
@@ -770,7 +735,7 @@ mod tests {
         let x = material(120.0, 2);
         let fx = OriginalFx { drc: true, threshold_db: -30.0, ratio: 4.0, gain_db: -5.0, ..OriginalFx::default() };
         let y = compress(&x, &fx);
-        let (m, _, c) = search(&Mem(x), &Mem(y), &Edit::new(0.0), StretchMode::Untouched, 1.0, &AtomicBool::new(false)).unwrap();
+        let (m, _, c) = search(&Mem(x), &Mem(y), &Edit::new(0.0), StretchMode::Untouched, 1.0, (f64::NEG_INFINITY, f64::INFINITY), &AtomicBool::new(false)).unwrap();
         assert!(m.fx.drc, "{m:?}");
         assert!(m.loss_exact <= c.loss_before + 1e-9, "{m:?} {c:?}");
         assert!(c.median_left.abs() <= 0.06, "{m:?} {c:?}");
@@ -902,7 +867,7 @@ mod tests {
         let edit = Edit::new(0.0);
         for (name, mode) in [("Resample", StretchMode::Resample), ("Untouched", StretchMode::Untouched)] {
             let start = Instant::now();
-            let r = search(o.as_ref(), s.as_ref(), &edit, mode, ratio, &AtomicBool::new(false));
+            let r = search(o.as_ref(), s.as_ref(), &edit, mode, ratio, (f64::NEG_INFINITY, f64::INFINITY), &AtomicBool::new(false));
             let took = start.elapsed();
             match r {
                 Ok((m, tried, _)) => {

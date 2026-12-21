@@ -30,6 +30,8 @@ pub enum Kind {
     Align,
     Search,
     ClearCuts,
+    /// Moved the delays and cuts onto the frames of the second track (frame-based editing).
+    SnapToFrames,
 }
 
 impl Kind {
@@ -47,6 +49,7 @@ impl Kind {
             Kind::Align => "line up with previous segment".to_owned(),
             Kind::Search => "search".to_owned(),
             Kind::ClearCuts => "clear cut points".to_owned(),
+            Kind::SnapToFrames => "snap to frames".to_owned(),
         }
     }
 }

@@ -9,6 +9,15 @@ use crate::render::{self, Request, View};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Vec2};
 use std::time::{Duration, Instant};
 
+/// What each output frame is made of for `edit` (drawn when zoomed in on frame-based editing).
+pub(super) struct FramePlan {
+    edit: crate::cut::Edit,
+    grid: crate::frames::FrameGrid,
+    /// Length of the second track the plan was made for.
+    len: f64,
+    pub(super) actions: Vec<crate::frames::FrameAction>,
+}
+
 pub(super) fn format_time(t: f64, millis: bool) -> String {
     let sign = if t < 0.0 { "-" } else { "" };
     let t = t.abs();
@@ -97,9 +106,20 @@ fn nice_step(target: f64) -> f64 {
     [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * base).find(|s| *s >= target * 0.9999).unwrap_or(10.0 * base)
 }
 
-/// A length of time for the label of the range a search compares: "5.1 s", or "40 ms" below a second.
+/// A length of time for the label of the range a search compares: "5.1 s", "40 ms" below a second, "4 min 05 s"
+/// from a minute and "1 h 02 min" from an hour.
 fn format_span(seconds: f64) -> String {
-    if seconds < 1.0 { format!("{:.0} ms", seconds * 1000.0) } else { format!("{seconds:.1} s") }
+    if seconds < 1.0 {
+        format!("{:.0} ms", seconds * 1000.0)
+    } else if seconds < 60.0 {
+        format!("{seconds:.1} s")
+    } else if seconds < 3600.0 {
+        let s = seconds.round() as u64;
+        format!("{} min {:02} s", s / 60, s % 60)
+    } else {
+        let m = (seconds / 60.0).round() as u64;
+        format!("{} h {:02} min", m / 60, m % 60)
+    }
 }
 
 /// Rounded box behind the track labels and the decoding indicator.
@@ -558,7 +578,10 @@ impl PitchApp {
         let time_x = |t: f64| col_x((t - view.pos) / view.step + (cols / 2) as f64);
 
         // Time grid and ruler.
-        Self::paint_time_ruler(&painter, &view, cols, area, full, &time_x, ppp, grid, weak, text_color, &mono);
+        Self::paint_time_ruler(&painter, &view, cols, area, full, &time_x, ppp, !self.frame_lines_visible(&view), grid, weak, text_color, &mono);
+
+        // Frame boundaries and the copy / re-encode strip (frame-based editing, zoomed in).
+        self.paint_frames(&ctx, &painter, area, &view, cols, ppp, &time_x, light);
 
         // Frequency grid.
         if has_spec {
@@ -703,8 +726,21 @@ impl PitchApp {
                 if !note_strip_hover {
                     let col = (p.x - area.left()) as f64 * ppp as f64;
                     let t = view.pos + (col - (cols / 2) as f64) * view.step;
-                    let span = self.pick_span(pick);
-                    Self::paint_pick_preview(&painter, area, pick, span, t, p, 1.0, &time_x, &small, light);
+                    let range = match pick {
+                        Pick::MatchFx { start: Some(s) } => Some((s.min(t), s.max(t))),
+                        _ => self.pick_span(pick).map(|s| (t - s / 2.0, t + s / 2.0)),
+                    };
+                    Self::paint_pick_preview(&painter, area, pick, range, t, p, 1.0, &time_x, &small, light);
+                }
+            }
+            // The chosen start stays visible when the mouse is elsewhere.
+            if let Pick::MatchFx { start: Some(s) } = pick {
+                if !response.hover_pos().is_some_and(|p| area.contains(p)) {
+                    let x = time_x(s);
+                    if x >= area.left() && x <= area.right() {
+                        let c = if light { Color32::from_rgb(0x15, 0x80, 0x3D) } else { icons::GREEN };
+                        painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.0, c));
+                    }
                 }
             }
         }
@@ -719,7 +755,7 @@ impl PitchApp {
                 // The same highlight as while the action waited for the click, fading out.
                 let h = small.size + 4.0;
                 let p = Pos2::new(time_x(centre), area.top() + h + 8.0);
-                Self::paint_pick_preview(&painter, area, pick, Some(span), centre, p, 1.0 - age, &time_x, &small, light);
+                Self::paint_pick_preview(&painter, area, pick, Some((centre - span / 2.0, centre + span / 2.0)), centre, p, 1.0 - age, &time_x, &small, light);
                 ctx.request_repaint();
             }
         }
@@ -876,6 +912,11 @@ impl PitchApp {
                 self.select_segment(self.edit.active_at(t));
             }
         }
+        if response.drag_started() {
+            // Frame mode: the offset only takes whole frames, so the drag is followed unsnapped from here.
+            self.drag_base = self.offset;
+            self.drag_raw = 0.0;
+        }
         // Only a drag that started inside the picture moves the timeline.
         let started_inside = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| area.contains(p));
         if response.dragged() && !blocked && started_inside {
@@ -883,8 +924,16 @@ impl PitchApp {
             if ui.input(|i| i.modifiers.shift) {
                 self.sync_edit();
                 self.record_held(crate::history::Kind::Move(self.active));
-                self.offset -= dx
+                match self.frames() {
+                    Some(grid) => {
+                        self.drag_raw -= dx;
+                        self.offset = grid.snap_offset(self.drag_base + self.drag_raw);
+                    }
+                    None => self.offset -= dx,
+                }
             } else {
+                self.drag_base = self.offset;
+                self.drag_raw = 0.0;
                 self.pos -= dx
             }
             self.clamp_pos();
@@ -1033,7 +1082,7 @@ impl PitchApp {
         }
     }
 
-    fn paint_time_ruler(painter: &egui::Painter, view: &View, cols: usize, area: Rect, full: Rect, time_x: &dyn Fn(f64) -> f32, ppp: f32, grid: Color32, weak: Color32, text_color: Color32, mono: &FontId) {
+    fn paint_time_ruler(painter: &egui::Painter, view: &View, cols: usize, area: Rect, full: Rect, time_x: &dyn Fn(f64) -> f32, ppp: f32, grid_lines: bool, grid: Color32, weak: Color32, text_color: Color32, mono: &FontId) {
         let min_gap = 110.0 * view.step * ppp as f64;
         let nice = [
             0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0,
@@ -1050,7 +1099,9 @@ impl PitchApp {
             if x < area.left() || x > area.right() {
                 continue;
             }
-            painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.0, grid));
+            if grid_lines {
+                painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.0, grid));
+            }
             painter.line_segment([Pos2::new(x, area.top() - 5.0), Pos2::new(x, area.top())], Stroke::new(1.0, weak));
             painter.text(Pos2::new(x + 3.0, full.top() + 3.0), Align2::LEFT_TOP, format_time(t, interval < 1.0), mono.clone(), text_color);
         }
@@ -1317,7 +1368,7 @@ impl PitchApp {
     /// `t`) and a label with the action's icon, the time and the range length. Drawn at the mouse while the action
     /// waits for a click (`opacity` 1) and fading out after it ran (`opacity` from 1 to 0).
     #[allow(clippy::too_many_arguments)]
-    fn paint_pick_preview(painter: &egui::Painter, area: Rect, pick: Pick, span: Option<f64>, t: f64, p: Pos2, opacity: f32, time_x: &dyn Fn(f64) -> f32, font: &FontId, light: bool) {
+    fn paint_pick_preview(painter: &egui::Painter, area: Rect, pick: Pick, range: Option<(f64, f64)>, t: f64, p: Pos2, opacity: f32, time_x: &dyn Fn(f64) -> f32, font: &FontId, light: bool) {
         let c = match (pick, light) {
             (Pick::Cut, true) => Color32::from_rgb(0xC2, 0x41, 0x0C),
             (Pick::Cut, false) => icons::AMBER,
@@ -1325,15 +1376,17 @@ impl PitchApp {
             (Pick::Search(_), false) => icons::CYAN,
             (Pick::MatchPitch, true) => Color32::from_rgb(0x6D, 0x28, 0xD9),
             (Pick::MatchPitch, false) => icons::VIOLET,
+            (Pick::MatchFx { .. }, true) => Color32::from_rgb(0x15, 0x80, 0x3D),
+            (Pick::MatchFx { .. }, false) => icons::GREEN,
         }
         .gamma_multiply(opacity);
         let base = c;
-        if let Some(span) = span {
-            let (x0, x1) = (time_x(t - span / 2.0).max(area.left()), time_x(t + span / 2.0).min(area.right()));
+        if let Some((ra, rb)) = range {
+            let (x0, x1) = (time_x(ra).max(area.left()), time_x(rb).min(area.right()));
             if x1 > x0 {
                 painter.rect_filled(Rect::from_min_max(Pos2::new(x0, area.top()), Pos2::new(x1, area.bottom())), 0.0, base.gamma_multiply(0.12));
             }
-            for ex in [time_x(t - span / 2.0), time_x(t + span / 2.0)] {
+            for ex in [time_x(ra), time_x(rb)] {
                 if ex >= area.left() && ex <= area.right() {
                     painter.line_segment([Pos2::new(ex, area.top()), Pos2::new(ex, area.bottom())], Stroke::new(1.0, c));
                 }
@@ -1343,8 +1396,8 @@ impl PitchApp {
             painter.line_segment([Pos2::new(p.x, area.top()), Pos2::new(p.x, area.bottom())], Stroke::new(1.0, c));
         }
         let mut text = format_time(t, true);
-        if let Some(span) = span {
-            text = format!("{text} \u{b7} {}", format_span(span));
+        if let Some((ra, rb)) = range {
+            text = format!("{text} \u{b7} {}", format_span(rb - ra));
         }
         let galley = painter.layout_no_wrap(icons::prefixed(pick.icon(), &text), font.clone(), c);
         let x = if p.x + 8.0 + galley.size().x + 6.0 > area.right() { p.x - 8.0 - galley.size().x - 6.0 } else { p.x + 8.0 };
@@ -1353,6 +1406,77 @@ impl PitchApp {
             paint_label_box_faded(painter, r, light, opacity);
             painter.galley(r.min + Vec2::new(3.0, 1.0), galley, c);
         }
+    }
+
+    /// Frame-based editing, zoomed in so that a frame is at least 6 pixels wide: thin lines at the output frame
+    /// boundaries and a strip along the top with each frame's fate (copy of a source frame or re-encoded), with a
+    /// tooltip.
+    /// Whether the frame boundaries are drawn: frame mode is on and a frame is at least 6 pixels wide.
+    fn frame_lines_visible(&self, view: &View) -> bool {
+        self.frames().is_some_and(|g| g.duration() / view.step >= 6.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_frames(&mut self, ctx: &egui::Context, painter: &egui::Painter, area: Rect, view: &View, cols: usize, ppp: f32, time_x: &dyn Fn(f64) -> f32, light: bool) {
+        if !self.frame_lines_visible(view) {
+            return;
+        }
+        let Some(grid) = self.frames() else { return };
+        let d = grid.duration();
+        let Some(plan) = self.frame_plan_for(grid) else { return };
+        let painter = painter.with_clip_rect(area);
+        let (t0, t1) = (view.column_time(0, cols), view.column_time(cols, cols));
+        let m0 = (t0 / d).floor().max(0.0) as usize;
+        let m1 = (t1 / d).ceil().max(0.0) as usize;
+        let line = if light { Color32::from_black_alpha(28) } else { Color32::from_white_alpha(28) };
+        let strip_h = 6.0;
+        let copy_shades = if light { [Color32::from_gray(120), Color32::from_gray(160)] } else { [Color32::from_gray(110), Color32::from_gray(150)] };
+        let encoded = Color32::from_rgba_unmultiplied(icons::AMBER.r(), icons::AMBER.g(), icons::AMBER.b(), 170);
+        for m in m0..=m1 {
+            let x = time_x(m as f64 * d);
+            painter.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.0, line));
+            if let Some(action) = plan.actions.get(m) {
+                let x1 = time_x((m + 1) as f64 * d);
+                let color = match action {
+                    crate::frames::FrameAction::Copy(_) => copy_shades[m % 2],
+                    crate::frames::FrameAction::Encode => encoded,
+                };
+                painter.rect_filled(Rect::from_min_max(Pos2::new(x, area.top()), Pos2::new(x1, area.top() + strip_h)), 0.0, color);
+            }
+        }
+        // Tooltip of the frame under the pointer in the strip.
+        let strip = Rect::from_min_max(area.min, Pos2::new(area.right(), area.top() + strip_h));
+        if let Some(p) = ctx.input(|i| i.pointer.hover_pos()).filter(|p| strip.contains(*p)) {
+            let t = view.pos + ((p.x - area.left()) as f64 * ppp as f64 - (cols / 2) as f64) * view.step;
+            let m = (t / d).floor();
+            if m >= 0.0 {
+                let m = m as usize;
+                if let Some(action) = plan.actions.get(m) {
+                    let text = match action {
+                        crate::frames::FrameAction::Copy(n) => format!("Frame {m} \u{b7} copy of source frame {n}"),
+                        crate::frames::FrameAction::Encode => format!("Frame {m} \u{b7} re-encoded"),
+                    };
+                    egui::Tooltip::always_open(ctx.clone(), painter.layer_id(), egui::Id::unique("frame_strip_tip"), egui::PopupAnchor::Pointer).show(|ui| {
+                        ui.label(text);
+                    });
+                }
+            }
+        }
+    }
+
+    /// The plan of the output frames for the current edit (see `frames::plan`), made again only when the edit, the
+    /// grid or the second track's length changed.
+    pub(super) fn frame_plan_for(&mut self, grid: crate::frames::FrameGrid) -> Option<&FramePlan> {
+        let len = self.tracks[1].as_ref().and_then(super::Track::duration)?;
+        let fresh = self.frame_plan.as_ref().is_some_and(|p| p.grid == grid && p.len == len && p.edit == self.edit);
+        if !fresh {
+            let d = grid.duration();
+            let source_frames = (((len - grid.phase) / d).floor().max(0.0)) as usize + grid.lead;
+            let end = track_bounds(&self.edit, crate::config::StretchMode::Untouched, self.ratio, len).1;
+            let actions = crate::frames::plan(&self.edit, &grid, source_frames, end);
+            self.frame_plan = Some(FramePlan { edit: self.edit.clone(), grid, len, actions });
+        }
+        self.frame_plan.as_ref()
     }
 
     fn paint_position_lines(&self, painter: &egui::Painter, area: Rect, col_x: &dyn Fn(f64) -> f32, cols: usize, light: bool) {
@@ -1878,22 +2002,38 @@ impl PitchApp {
         });
     }
 
-    /// The "Match to second track" button at the top of the Original popup (see `match_fx`). The popup stays open.
+    /// The "Match to second track" button at the top of the Original popup (see `match_fx`). Arms the two-click selector
+    /// (`Pick::MatchFx`) whatever the action mode is, and closes the popup.
     fn match_button(&mut self, ui: &mut egui::Ui) {
         let blocker = self.match_blocker();
-        let text = if self.matching.is_some() { "Matching\u{2026}" } else { "Match to second track" };
+        let armed = matches!(self.pick, Some(Pick::MatchFx { .. }));
+        let text = if self.matching.is_some() {
+            "Matching\u{2026}"
+        } else if let Some(Pick::MatchFx { start }) = self.pick {
+            if start.is_some() { "Click the end in the comparison\u{2026}" } else { "Click the start in the comparison\u{2026}" }
+        } else {
+            "Match to second track"
+        };
         let label = rich(icons::GAUGE, icons::GREEN, text, ui);
         let response = popup_button(ui, label, blocker.is_none());
         ui.add_space(4.0);
         let response = match blocker {
             Some(why) => response.on_disabled_hover_text(why),
             None => response.on_hover_text(
-                "Sets Gain, and the compressor's Threshold and Ratio if it helps, so the original's level behaves like the \
-                 second track's. Knee, Attack and Release are kept. A starting point to fine-tune by ear",
+                "Click, then click the start and the end of the range in the comparison (zoom and scroll in between as \
+                 needed): sets Gain, and the compressor's Threshold and Ratio if it helps, so the original's level behaves \
+                 like the second track's within that range. Knee, Attack and Release are kept. A starting point to \
+                 fine-tune by ear",
             ),
         };
         if response.clicked() {
-            self.start_match();
+            if armed {
+                self.pick = None;
+            } else if blocker.is_none() {
+                self.pick = Some(Pick::MatchFx { start: None });
+                self.message = None;
+                ui.close();
+            }
         }
     }
 

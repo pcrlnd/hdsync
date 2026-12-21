@@ -50,6 +50,8 @@ pub struct Project {
     /// The external video file for the preview (it takes the place of the original's own video).
     pub video: Option<PathBuf>,
     pub stretch_mode: StretchMode,
+    /// Frame-based editing was on (Untouched mode with an AC-3, E-AC-3 or AAC second track): written only when true.
+    pub frame_based: bool,
     pub fps_in: String,
     pub fps_out: String,
     /// Position of the position line, seconds.
@@ -102,7 +104,11 @@ pub fn write(p: &Project) -> String {
     if let Some(video) = &p.video {
         s += &format!("video={}\n", abs(video).display());
     }
-    s += &format!("stretch_mode={}\nfps_in={}\nfps_out={}\n", mode_name(p.stretch_mode), p.fps_in.trim(), p.fps_out.trim());
+    s += &format!("stretch_mode={}\n", mode_name(p.stretch_mode));
+    if p.frame_based {
+        s += "frame_based=1\n";
+    }
+    s += &format!("fps_in={}\nfps_out={}\n", p.fps_in.trim(), p.fps_out.trim());
     s += &format!("pos={:?}\n", p.pos);
     s += &format!("offset={:?}\n", ns(p.edit.offsets[0]));
     if let Some(h) = p.edit.head {
@@ -215,6 +221,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
     let (mut start, mut end) = (None, None);
     let mut fx = OriginalFx::default();
     let mut pitch_cents = 0.0;
+    let mut frame_based = false;
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() || line.starts_with('#') {
@@ -236,6 +243,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
             "second_stream" => second_stream = num("second_stream", v)?,
             "video" => video = Some(PathBuf::from(v)),
             "stretch_mode" => mode = Some(mode_from(v.trim()).ok_or_else(|| format!("unknown stretch mode: {v}"))?),
+            "frame_based" => frame_based = v.trim() == "1",
             "fps_in" => fps_in = Some(v.trim().to_owned()),
             "fps_out" => fps_out = Some(v.trim().to_owned()),
             "pos" => pos = num("pos", v)?,
@@ -340,6 +348,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
         second: (second, second_stream),
         video,
         stretch_mode: mode.ok_or("the project has no stretch mode")?,
+        frame_based,
         fps_in: fps_in.ok_or("the project has no input frame rate")?,
         fps_out: fps_out.ok_or("the project has no output frame rate")?,
         pos,
@@ -363,6 +372,7 @@ mod tests {
             second: (std::env::temp_dir().join("b.ac3"), 1),
             video: Some(std::env::temp_dir().join("v w.mkv")),
             stretch_mode: StretchMode::TimeStretch,
+            frame_based: false,
             fps_in: "25".into(),
             fps_out: "24000/1001".into(),
             pos: 123.456789012345,
@@ -473,6 +483,7 @@ mod tests {
             second: (PathBuf::from("X:\\code\\hdsync\\test\\hun_pal_tempo.wav"), 0),
             video: None,
             stretch_mode: StretchMode::Resample,
+            frame_based: false,
             fps_in: "25".into(),
             fps_out: "24000/1001".into(),
             pos: 3.0000000228732824,
@@ -511,6 +522,21 @@ original_drc_release_ms=200.0
 cut=2.0012500096857555, 00:00:02.001s, 0.5,     repeat, 0.005, 1
 cut=3.5037500228732825, 00:00:04.004s, 0.49625, repeat, 0.005, 1
 ";
+
+    #[test]
+    fn frame_based_round_trips_and_older_files_have_it_off() {
+        let off = example();
+        let text = write(&off);
+        assert!(!text.contains("frame_based"), "{text}");
+        assert!(!parse(&text).unwrap().frame_based);
+        let on = Project { frame_based: true, ..off.clone() };
+        let text_on = write(&on);
+        assert!(text_on.contains("stretch_mode=resample\nframe_based=1\nfps_in=25\n"), "{text_on}");
+        // The rest is read back as without the key (the example's paths and offsets are not exactly representable).
+        let plain = parse(&text).unwrap();
+        assert_eq!(parse(&text_on).unwrap(), Project { frame_based: true, ..plain.clone() });
+        assert_eq!(parse(&text_on.replace("frame_based=1", "frame_based=0")).unwrap(), plain);
+    }
 
     #[test]
     fn writes_the_example_exactly() {

@@ -12,6 +12,8 @@ mod drc;
 mod export;
 mod ffmpeg;
 mod fps;
+mod frame_export;
+mod frames;
 mod history;
 mod icons;
 #[cfg(target_os = "macos")]

@@ -644,6 +644,42 @@ impl Edit {
         self.fill_ranges().iter().any(|r| r.0 <= t1 && r.1 >= t0)
     }
 
+    /// The timeline ranges where exactly one segment `k` is heard at gain 1 and nothing else: no original fill, no
+    /// repeat copy, no fade at the head or tail, no crossfade or silence fade at a join. Ends are infinite where a
+    /// segment reaches the end of the timeline; no other limits (track lengths, stretch) are applied.
+    pub fn clean_ranges(&self) -> Vec<(f64, f64, usize)> {
+        // Neither an original fill nor a repeat copy may be heard.
+        let joins = self.joins();
+        let mut fills: Vec<(f64, f64)> = joins.iter().filter_map(Join::fill_range).collect();
+        fills.extend(joins.iter().filter_map(Join::repeat_range));
+        let mut out = Vec::new();
+        let mut gains = Vec::new();
+        for k in 0..self.len() {
+            // Removed audio is not part of any segment; the fades at the head and the tail are not clean either.
+            let lo = if k == 0 { self.head_fade().map_or(f64::NEG_INFINITY, |f| f.1) } else { joins[k - 1].b_fade.1 };
+            let hi = if k < self.cuts.len() { joins[k].a_fade.0 } else { self.tail_fade().map_or(f64::INFINITY, |f| f.0) };
+            if hi <= lo {
+                continue;
+            }
+            let mut ranges = vec![(lo, hi)];
+            for &f in &fills {
+                ranges = subtract_range(ranges, f);
+            }
+            for (a, b) in ranges {
+                // Make sure nothing else is audible there (segments much shorter than their fades).
+                let (ca, cb) = (a.max(-1e9), b.min(1e9));
+                let clean = [ca + 1e-6, (ca + cb) / 2.0, cb - 1e-6].iter().all(|&t| {
+                    self.gains(t, &mut gains);
+                    gains.len() == 1 && gains[0].0 == Voice::Segment(k) && gains[0].1 >= 0.9999 && self.fill_gain(t) == 0.0
+                });
+                if clean && b > a {
+                    out.push((a, b, k));
+                }
+            }
+        }
+        out
+    }
+
     /// Cuts the segment at timeline time `t`; both halves keep its offset and the new cut gets `fill`
     /// for when it becomes a gap. Returns the index of the new cut.
     /// `min_dist` (seconds of `u`) is the smallest distance to another cut.
@@ -723,6 +759,24 @@ impl Edit {
         }
         Ok(length)
     }
+}
+
+/// `ranges` without `cut`.
+fn subtract_range(ranges: Vec<(f64, f64)>, cut: (f64, f64)) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for (a, b) in ranges {
+        if cut.1 <= a || cut.0 >= b {
+            out.push((a, b));
+            continue;
+        }
+        if cut.0 > a {
+            out.push((a, cut.0));
+        }
+        if cut.1 < b {
+            out.push((cut.1, b));
+        }
+    }
+    out
 }
 
 /// The decoded (stretched) second track, read forward from a pipe and kept from the oldest frame still needed.

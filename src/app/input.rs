@@ -64,27 +64,27 @@ impl PitchApp {
             } else if ctrl && is(Key::O) {
                 self.open_dialog(if shift { 1 } else { 0 });
             } else if is(Key::ArrowLeft) {
-                if shift { self.begin_move(); self.offset += s1 } else { self.pos += s1 }
+                if shift { self.begin_move(); self.shift_offset(s1) } else { self.pos += s1 }
             } else if is(Key::ArrowRight) {
-                if shift { self.begin_move(); self.offset -= s1 } else { self.pos -= s1 }
+                if shift { self.begin_move(); self.shift_offset(-s1) } else { self.pos -= s1 }
             } else if is(Key::ArrowUp) {
-                if shift { self.begin_move(); self.offset -= s10 } else { self.pos -= s10 }
+                if shift { self.begin_move(); self.shift_offset(-s10) } else { self.pos -= s10 }
             } else if is(Key::ArrowDown) {
-                if shift { self.begin_move(); self.offset += s10 } else { self.pos += s10 }
+                if shift { self.begin_move(); self.shift_offset(s10) } else { self.pos += s10 }
             } else if is(Key::PageUp) {
-                if shift { self.begin_move(); self.offset -= s100 } else { self.pos -= s100 }
+                if shift { self.begin_move(); self.shift_offset(-s100) } else { self.pos -= s100 }
             } else if is(Key::PageDown) {
-                if shift { self.begin_move(); self.offset += s100 } else { self.pos += s100 }
+                if shift { self.begin_move(); self.shift_offset(s100) } else { self.pos += s100 }
             } else if is(Key::OpenBracket) || key == Key::OpenCurlyBracket || altgr_bracket == Some(true) {
-                if shift { self.begin_move(); self.offset -= s1000 } else { self.pos -= s1000 }
+                if shift { self.begin_move(); self.shift_offset(-s1000) } else { self.pos -= s1000 }
             } else if is(Key::CloseBracket) || key == Key::CloseCurlyBracket || altgr_bracket == Some(false) {
-                if shift { self.begin_move(); self.offset += s1000 } else { self.pos += s1000 }
+                if shift { self.begin_move(); self.shift_offset(s1000) } else { self.pos += s1000 }
             } else if is(Key::Home) {
                 self.pos = 0.0;
             } else if is(Key::End) {
                 self.pos = len.unwrap_or(self.pos);
             } else if is(Key::Num0) {
-                if shift { self.select_segment(self.shift_target()); self.record_new(EditKind::Reset(self.active)); self.offset = 0.0 } else { self.pos = 0.0 }
+                if shift { self.select_segment(self.shift_target()); self.record_new(EditKind::Reset(self.active)); self.reset_offset() } else { self.pos = 0.0 }
             } else if let Some(d) = digit {
                 if let Some(len) = len {
                     self.pos = len * 0.1 * (d + 1) as f64;
