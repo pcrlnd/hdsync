@@ -14,13 +14,14 @@
 use crate::config::StretchMode;
 use crate::cut::Edit;
 use crate::drc::{self, Compressor, OriginalFx};
+use crate::i18n::{tr, tr_mark, trf};
 use crate::render::{second_time, timeline_time};
 use crate::source::SampleSource;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const NOT_ENOUGH: &str = "Not enough audio where both tracks play in the range to match them (select a longer one)";
+const NOT_ENOUGH: &str = tr_mark!("Not enough audio where both tracks play in the range to match them (select a longer one)");
 pub const CANCELLED: &str = "cancelled";
 
 /// Samples per block: the original's energy is scaled by the compressor's mean gain over each.
@@ -403,7 +404,7 @@ fn search(orig: &dyn SampleSource, second: &dyn SampleSource, edit: &Edit, mode:
         .collect();
     let mut pieces = select(chop(&ranges));
     if pieces.iter().map(|p| p.b - p.a).sum::<f64>() < USABLE_MIN_S {
-        return Err(NOT_ENOUGH.into());
+        return Err(tr(NOT_ENOUGH).into());
     }
     let pre_s = drc::preroll_seconds(&OriginalFx { drc: true, ..user }).min(PREROLL_MAX_S);
     // Keep the per-sample indices within the budget.
@@ -421,7 +422,7 @@ fn search(orig: &dyn SampleSource, second: &dyn SampleSource, edit: &Edit, mode:
     let raw: Vec<f32> = prepared.iter().flat_map(|p| p.1.iter().copied()).collect();
     let sec: Vec<f32> = prepared.iter().flat_map(|p| p.2.iter().copied()).collect();
     if raw.len() < WINDOWS_MIN || sec.len() < WINDOWS_MIN {
-        return Err(NOT_ENOUGH.into());
+        return Err(tr(NOT_ENOUGH).into());
     }
     let second_peak = prepared.iter().fold(0f32, |m, p| m.max(p.3));
     let excerpts: Vec<OrigExcerpt> = prepared.into_iter().map(|p| p.0).collect();
@@ -561,17 +562,23 @@ fn choose(tried: &[Cand]) -> Cand {
 
 /// The message after a successful match.
 pub fn describe(m: &Matched) -> String {
-    let limit = if m.gain_limited { " (at its limit)" } else { "" };
+    let gain = format!("{:+.1}", m.fx.gain_db);
     let mut text = if m.fx.drc {
-        format!(
-            "Matched to the second track: gain {:+.1} dB{limit}, compressor {:.1} dB, {:.1}:1",
-            m.fx.gain_db, m.fx.threshold_db, m.fx.ratio
-        )
+        let threshold = format!("{:.1}", m.fx.threshold_db);
+        let ratio = format!("{:.1}", m.fx.ratio);
+        if m.gain_limited {
+            trf!("Matched to the second track: gain {gain} dB (at its limit), compressor {threshold} dB, {ratio}:1", gain, threshold, ratio)
+        } else {
+            trf!("Matched to the second track: gain {gain} dB, compressor {threshold} dB, {ratio}:1", gain, threshold, ratio)
+        }
+    } else if m.gain_limited {
+        trf!("Matched to the second track: gain {gain} dB (at its limit) (no compressor needed)", gain)
     } else {
-        format!("Matched to the second track: gain {:+.1} dB{limit} (no compressor needed)", m.fx.gain_db)
+        trf!("Matched to the second track: gain {gain} dB (no compressor needed)", gain)
     };
     if m.peak_db > 0.0 {
-        text += &format!("; loud peaks reach {:+.1} dBFS and can clip", m.peak_db);
+        text += "; ";
+        text += &trf!("loud peaks reach {peak} dBFS and can clip", peak = format!("{:+.1}", m.peak_db));
     }
     text
 }

@@ -18,6 +18,7 @@
 
 use crate::config::StretchMode;
 use crate::export::FillDownmix;
+use crate::i18n::{tr, trf};
 use crate::cut::{self, Edit, GapFill, GapMode, OriginalFx};
 use crate::pitch;
 use std::path::{Path, PathBuf};
@@ -207,12 +208,12 @@ pub fn is_project(path: &Path) -> bool {
 }
 
 fn num<T: std::str::FromStr>(key: &str, v: &str) -> Result<T, String> {
-    v.trim().parse().map_err(|_| format!("invalid value for {key}: {v}"))
+    v.trim().parse().map_err(|_| trf!("invalid value for {key}: {value}", key, value = v))
 }
 
 pub fn parse(text: &str) -> Result<Project, String> {
     if !is_project_text(text) {
-        return Err("this is not an hdsync project file".into());
+        return Err(tr("this is not an hdsync project file").into());
     }
     let mut version = None;
     let (mut original, mut original_stream) = (None, 0usize);
@@ -242,13 +243,13 @@ pub fn parse(text: &str) -> Result<Project, String> {
                 original_downmix = Some(match v.trim() {
                     "ffmpeg" => FillDownmix::Ffmpeg,
                     "dolby" => FillDownmix::Dolby,
-                    _ => return Err(format!("invalid value for original_downmix: {v}")),
+                    _ => return Err(trf!("invalid value for {key}: {value}", key = "original_downmix", value = v)),
                 })
             }
             "second" => second = Some(PathBuf::from(v)),
             "second_stream" => second_stream = num("second_stream", v)?,
             "video" => video = Some(PathBuf::from(v)),
-            "stretch_mode" => mode = Some(mode_from(v.trim()).ok_or_else(|| format!("unknown stretch mode: {v}"))?),
+            "stretch_mode" => mode = Some(mode_from(v.trim()).ok_or_else(|| trf!("unknown stretch mode: {mode}", mode = v))?),
             "frame_based" => frame_based = v.trim() == "1",
             "frame_copy_fills" => frame_copy_fills = v.trim() == "1",
             "fps_in" => fps_in = Some(v.trim().to_owned()),
@@ -264,7 +265,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
                 fx.drc = match v.trim() {
                     "on" => true,
                     "off" => false,
-                    _ => return Err(format!("invalid value for original_drc: {v}")),
+                    _ => return Err(trf!("invalid value for {key}: {value}", key = "original_drc", value = v)),
                 }
             }
             "original_drc_threshold_db" => fx.threshold_db = num("original_drc_threshold_db", v)?,
@@ -277,18 +278,18 @@ pub fn parse(text: &str) -> Result<Project, String> {
     }
     let version = match version {
         Some(v @ (VERSION | VERSION_REMOVED)) => v,
-        Some(v) => return Err(format!("unsupported project version {v}")),
-        None => return Err("the project has no version".into()),
+        Some(v) => return Err(trf!("unsupported project version {version}", version = v)),
+        None => return Err(tr("the project has no version").into()),
     };
     let fields = if version == VERSION_REMOVED { 7 } else { 6 };
     // Version 1 has nothing removed.
     let (start, end) = if version == VERSION_REMOVED { (start, end) } else { (None, None) };
-    let second = second.ok_or("the project has no second track")?;
+    let second = second.ok_or(tr("the project has no second track"))?;
     let (mut cuts, mut gaps, mut shifts, mut resume) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for v in cut_lines {
         let f: Vec<&str> = v.split(',').map(str::trim).collect();
         if f.len() != fields {
-            return Err(format!("invalid cut line (expected {fields} fields): cut={v}"));
+            return Err(trf!("invalid cut line (expected {fields} fields): cut={value}", fields, value = v));
         }
         // f[1], the position in the timeline, is only for people
         let name = f[3];
@@ -303,7 +304,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
         let m = [GapMode::Repeat, GapMode::Silence, GapMode::Original]
             .into_iter()
             .find(|m| m.label() == name)
-            .ok_or_else(|| format!("unknown gap mode: {name}"))?;
+            .ok_or_else(|| trf!("unknown gap mode: {name}", name))?;
         let mut g = GapFill { mode: m, ..GapFill::default() };
         let fade: f64 = num("cut", f[4])?;
         match m {
@@ -323,20 +324,20 @@ pub fn parse(text: &str) -> Result<Project, String> {
         gaps.push(g);
     }
     if offsets.len() != 1 {
-        return Err(format!("the project has {} segment offsets, expected 1", offsets.len()));
+        return Err(trf!("the project has {count} segment offsets, expected 1", count = offsets.len()));
     }
     for sh in shifts {
         let last = *offsets.last().unwrap();
         offsets.push(last - sh);
     }
     if cuts.iter().chain(&resume).chain(&offsets).any(|x| !x.is_finite()) || cuts.windows(2).any(|w| w[0] >= w[1]) {
-        return Err("the cut positions are not valid".into());
+        return Err(tr("the cut positions are not valid").into());
     }
     // `cuts[j] <= resume[j] < cuts[j + 1]`, `start < first end`, `last start < end`.
     let ordered = resume.iter().zip(&cuts).all(|(r, c)| r >= c)
         && resume.iter().zip(cuts.iter().skip(1)).all(|(r, c)| r < c);
     if !ordered {
-        return Err("the cut positions are not valid".into());
+        return Err(tr("the cut positions are not valid").into());
     }
     let first_end = cuts.first().copied().or(end);
     let last_start = resume.last().copied().or(start);
@@ -344,7 +345,7 @@ pub fn parse(text: &str) -> Result<Project, String> {
         && start.zip(first_end).is_none_or(|(a, b)| a < b)
         && end.zip(last_start).is_none_or(|(b, a)| a < b);
     if !bounds_ok {
-        return Err("the start or end position is not valid".into());
+        return Err(tr("the start or end position is not valid").into());
     }
     if !pos.is_finite() {
         pos = 0.0;
@@ -354,11 +355,11 @@ pub fn parse(text: &str) -> Result<Project, String> {
         original_downmix,
         second: (second, second_stream),
         video,
-        stretch_mode: mode.ok_or("the project has no stretch mode")?,
+        stretch_mode: mode.ok_or(tr("the project has no stretch mode"))?,
         frame_based,
         frame_copy_fills,
-        fps_in: fps_in.ok_or("the project has no input frame rate")?,
-        fps_out: fps_out.ok_or("the project has no output frame rate")?,
+        fps_in: fps_in.ok_or(tr("the project has no input frame rate"))?,
+        fps_out: fps_out.ok_or(tr("the project has no output frame rate"))?,
         pos,
         edit: Edit { cuts, resume, head: start, tail: end, offsets, gaps, original_fx: fx.clamped(), pitch_cents: pitch::clamp_cents(pitch_cents) },
     })

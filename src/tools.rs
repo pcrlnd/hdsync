@@ -4,6 +4,7 @@
 //! with its SHA-256, and the tools are saved to [`tools_dir`].
 
 use crate::ffmpeg;
+use crate::i18n::{tr, trf};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fmt::Write as _;
@@ -81,12 +82,12 @@ impl Platform {
             Os::Linux => "Linux",
             Os::Windows => "Windows",
             Os::MacOs => "macOS",
-            Os::Other => "this OS",
+            Os::Other => tr("this OS"),
         };
         let arch = match self.arch {
             Arch::X86_64 => "x86_64",
             Arch::Aarch64 => "aarch64",
-            Arch::Other => "this CPU",
+            Arch::Other => tr("this CPU"),
         };
         format!("{os} {arch}")
     }
@@ -265,10 +266,10 @@ impl Current {
     /// The installed version for display.
     pub fn text(&self) -> String {
         match self {
-            Current::Missing => "not installed".to_owned(),
-            Current::Elsewhere { version: Some(v), .. } => format!("not installed (elsewhere: {v})"),
-            Current::Elsewhere { version: None, .. } => "not installed (elsewhere)".to_owned(),
-            Current::Unknown(_) => "unknown".to_owned(),
+            Current::Missing => tr("not installed").to_owned(),
+            Current::Elsewhere { version: Some(v), .. } => trf!("not installed (elsewhere: {version})", version = v),
+            Current::Elsewhere { version: None, .. } => tr("not installed (elsewhere)").to_owned(),
+            Current::Unknown(_) => tr("unknown").to_owned(),
             Current::Found { version, .. } => version.clone(),
         }
     }
@@ -450,7 +451,7 @@ fn parse_release(text: &str, repo: &str) -> Result<Release, String> {
     let assets = json
         .get("assets")
         .and_then(|a| a.as_array())
-        .ok_or_else(|| format!("a release of {repo} has no assets"))?;
+        .ok_or_else(|| trf!("a release of {repo} has no assets", repo))?;
     let field = |a: &serde_json::Value, key: &str| a.get(key).and_then(|v| v.as_str()).map(str::to_owned);
     let assets = assets
         .iter()
@@ -461,7 +462,7 @@ fn parse_release(text: &str, repo: &str) -> Result<Release, String> {
 
 /// The tag and asset names out of the JSON of a GitHub release.
 pub fn parse_release_names(text: &str) -> Result<(String, Vec<String>), String> {
-    let r = parse_release(text, "the repository")?;
+    let r = parse_release(text, tr("the repository"))?;
     Ok((r.tag, r.assets.into_iter().map(|a| a.name).collect()))
 }
 
@@ -487,7 +488,7 @@ fn get_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
 /// "tags/latest" (the release tagged `latest`).
 fn release(agent: &ureq::Agent, repo: &str, which: &str) -> Result<Release, String> {
     let text = get_text(agent, &format!("{GITHUB_API}/{repo}/releases/{which}"))
-        .map_err(|e| format!("cannot read the release {which} of {repo}: {e}"))?;
+        .map_err(|e| trf!("cannot read the release {which} of {repo}: {error}", which, repo, error = e))?;
     parse_release(&text, repo)
 }
 
@@ -539,7 +540,7 @@ fn plan_for_asset(assets: &[Asset], asset: &Asset, list: Option<&str>) -> Result
     } else if let Some(hash) = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).filter(|h| is_sha256(h)) {
         Checksum::Known(hash.to_ascii_lowercase())
     } else {
-        return Err(format!("no SHA-256 is published for {}", asset.name));
+        return Err(trf!("no SHA-256 is published for {name}", name = asset.name));
     };
     Ok(Plan { url: asset.url.clone(), kind: Kind::of(&asset.name), checksum })
 }
@@ -579,7 +580,7 @@ fn resolve(agent: &ureq::Agent, source: &Source) -> Result<Resolved, String> {
             // version; only the release tagged `latest` has the `ffmpeg-nX.Y-latest-...` names.
             let release = release(agent, BTBN_REPO, "tags/latest")?;
             let names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
-            let name = pick_btbn(&names, tag).ok_or_else(|| format!("no stable {tag} GPL build in the release tagged latest of {BTBN_REPO}"))?;
+            let name = pick_btbn(&names, tag).ok_or_else(|| trf!("no stable {tag} GPL build in the release tagged latest of {repo}", tag, repo = BTBN_REPO))?;
             let asset = release.assets.iter().find(|a| a.name == name).expect("picked asset");
             Ok(Resolved {
                 plan: plan_for_asset(&release.assets, asset, Some("checksums.sha256"))?,
@@ -592,7 +593,7 @@ fn resolve(agent: &ureq::Agent, source: &Source) -> Result<Resolved, String> {
                 .assets
                 .iter()
                 .find(|a| a.name == *wanted)
-                .ok_or_else(|| format!("no {wanted} asset in the latest release of {SOX_REPO}"))?;
+                .ok_or_else(|| trf!("no {asset} asset in the latest release of {repo}", asset = wanted, repo = SOX_REPO))?;
             Ok(Resolved {
                 plan: plan_for_asset(&release.assets, asset, Some("SHA256SUMS"))?,
                 latest: clean_version(&release.tag),
@@ -800,7 +801,7 @@ impl Check {
         let results = match &job.resolved {
             Some(Ok(found)) => run_job(&self.dir, found, &job_rows, cancel),
             Some(Err(e)) => job_rows.iter().map(|_| Err(e.clone())).collect(),
-            None => job_rows.iter().map(|_| Err(format!("not available for {}", self.platform.describe()))).collect(),
+            None => job_rows.iter().map(|_| Err(trf!("not available for {platform}", platform = self.platform.describe()))).collect(),
         };
         for (row, result) in job_rows.iter().zip(&results) {
             row.finish(result);
@@ -829,11 +830,11 @@ impl Status {
     pub fn text(self) -> &'static str {
         match self {
             Status::Idle => "",
-            Status::Downloading => "downloading...",
-            Status::Unpacking => "unpacking...",
-            Status::Done => "done",
-            Status::Failed => "failed",
-            Status::Cancelled => "cancelled",
+            Status::Downloading => tr("downloading..."),
+            Status::Unpacking => tr("unpacking..."),
+            Status::Done => tr("done"),
+            Status::Failed => tr("failed"),
+            Status::Cancelled => tr("cancelled"),
         }
     }
 }
@@ -953,17 +954,17 @@ fn make_executable(_path: &Path) -> io::Result<()> {
 /// Renames `part` over `dest`. On Windows a running or locked program can't be overwritten, but
 /// it can be renamed: the old file is moved aside to `<dest>.old` (removed at the next check).
 fn install_file(part: &Path, dest: &Path) -> Result<(), String> {
-    make_executable(part).map_err(|e| format!("cannot set permissions of {}: {e}", part.display()))?;
+    make_executable(part).map_err(|e| trf!("cannot set permissions of {path}: {error}", path = part.display(), error = e))?;
     let Err(first) = std::fs::rename(part, dest) else { return Ok(()) };
     if !cfg!(windows) || !dest.exists() {
-        return Err(format!("cannot replace {}: {first}", dest.display()));
+        return Err(trf!("cannot replace {path}: {error}", path = dest.display(), error = first));
     }
     let old = with_suffix(dest, ".old");
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(dest, &old).map_err(|e| format!("cannot replace {} (is it running?): {e}", dest.display()))?;
+    std::fs::rename(dest, &old).map_err(|e| trf!("cannot replace {path} (is it running?): {error}", path = dest.display(), error = e))?;
     if let Err(e) = std::fs::rename(part, dest) {
         let _ = std::fs::rename(&old, dest);
-        return Err(format!("cannot replace {}: {e}", dest.display()));
+        return Err(trf!("cannot replace {path}: {error}", path = dest.display(), error = e));
     }
     Ok(())
 }
@@ -1012,19 +1013,19 @@ fn fetch(agent: &ureq::Agent, plan: &Plan, dest: &Path, cancel: &AtomicBool, pro
     let expected = match &plan.checksum {
         Checksum::Known(hash) => hash.clone(),
         Checksum::Url { url, name } => {
-            let text = get_text(agent, url).map_err(|e| format!("cannot read the checksum: {e}"))?;
-            parse_sha256(&text, name).ok_or("no SHA-256 for the download in the checksum file")?
+            let text = get_text(agent, url).map_err(|e| trf!("cannot read the checksum: {error}", error = e))?;
+            parse_sha256(&text, name).ok_or(tr("no SHA-256 for the download in the checksum file"))?
         }
         Checksum::NextToFinalUrl => {
             let url = format!("{}.sha256", transfer.final_url);
-            let text = get_text(agent, &url).map_err(|e| format!("cannot read the checksum: {e}"))?;
-            parse_sha256(&text, url_file_name(&transfer.final_url)).ok_or("the checksum file has no SHA-256")?
+            let text = get_text(agent, &url).map_err(|e| trf!("cannot read the checksum: {error}", error = e))?;
+            parse_sha256(&text, url_file_name(&transfer.final_url)).ok_or(tr("the checksum file has no SHA-256"))?
         }
     };
     let total = transfer.total;
     progress(0, total);
     let rx = spawn_reader(transfer.body);
-    let mut out = BufWriter::with_capacity(1 << 20, File::create(dest).map_err(|e| format!("cannot write {}: {e}", dest.display()))?);
+    let mut out = BufWriter::with_capacity(1 << 20, File::create(dest).map_err(|e| trf!("cannot write {path}: {error}", path = dest.display(), error = e))?);
     let mut hasher = Sha256::new();
     let mut received = 0u64;
     let mut idle = std::time::Instant::now();
@@ -1033,28 +1034,28 @@ fn fetch(agent: &ureq::Agent, plan: &Plan, dest: &Path, cancel: &AtomicBool, pro
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Ok(chunk)) => {
                 hasher.update(&chunk);
-                out.write_all(&chunk).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                out.write_all(&chunk).map_err(|e| trf!("cannot write {path}: {error}", path = dest.display(), error = e))?;
                 received += chunk.len() as u64;
                 progress(received, total);
                 idle = std::time::Instant::now();
             }
-            Ok(Err(e)) => return Err(format!("download failed: {e}")),
+            Ok(Err(e)) => return Err(trf!("download failed: {error}", error = e)),
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 if idle.elapsed() >= IDLE_TIMEOUT {
-                    return Err("download stalled (no data for 30 seconds)".to_owned());
+                    return Err(tr("download stalled (no data for 30 seconds)").to_owned());
                 }
             }
         }
     }
-    out.flush().map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+    out.flush().map_err(|e| trf!("cannot write {path}: {error}", path = dest.display(), error = e))?;
     if let Some(total) = total
         && received != total
     {
-        return Err(format!("download incomplete ({received} of {total} bytes)"));
+        return Err(trf!("download incomplete ({received} of {total} bytes)", received, total));
     }
     if hex(&hasher.finalize()) != expected {
-        return Err("SHA-256 mismatch, the download is corrupt".to_owned());
+        return Err(tr("SHA-256 mismatch, the download is corrupt").to_owned());
     }
     Ok(())
 }
@@ -1075,14 +1076,14 @@ fn base_name(path: &str) -> &str {
 fn write_entry(reader: &mut dyn Read, size: u64, target: &Target) -> Result<(), String> {
     let dest = target.dir.join(&target.file);
     let part = TempFile::new(target.dir, &target.file, "part");
-    let fail = |e: io::Error| format!("cannot write {}: {e}", part.path.display());
+    let fail = |e: io::Error| trf!("cannot write {path}: {error}", path = part.path.display(), error = e);
     let mut out = BufWriter::with_capacity(1 << 20, File::create(&part.path).map_err(fail)?);
     let mut buf = vec![0u8; CHUNK];
     let mut written = 0u64;
     target.row.progress(Status::Unpacking, 0, Some(size));
     loop {
         check_cancel(target.cancel)?;
-        let n = reader.read(&mut buf).map_err(|e| format!("cannot unpack {}: {e}", target.file))?;
+        let n = reader.read(&mut buf).map_err(|e| trf!("cannot unpack {file}: {error}", file = target.file, error = e))?;
         if n == 0 {
             break;
         }
@@ -1096,7 +1097,7 @@ fn write_entry(reader: &mut dyn Read, size: u64, target: &Target) -> Result<(), 
 }
 
 fn not_found(target: &Target) -> String {
-    format!("{} not found in the archive", target.file)
+    trf!("{file} not found in the archive", file = target.file)
 }
 
 fn fail_all(targets: &[Target], message: &str) -> Vec<Result<(), String>> {
@@ -1108,7 +1109,7 @@ fn unpack_tar(reader: impl Read, targets: &[Target]) -> Vec<Result<(), String>> 
     let mut archive = tar::Archive::new(reader);
     let entries = match archive.entries() {
         Ok(entries) => entries,
-        Err(e) => return fail_all(targets, &format!("cannot read the archive: {e}")),
+        Err(e) => return fail_all(targets, &trf!("cannot read the archive: {error}", error = e)),
     };
     for entry in entries {
         if results.iter().all(Option::is_some) {
@@ -1117,7 +1118,7 @@ fn unpack_tar(reader: impl Read, targets: &[Target]) -> Vec<Result<(), String>> 
         let mut entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                let message = format!("cannot read the archive: {e}");
+                let message = trf!("cannot read the archive: {error}", error = e);
                 for r in results.iter_mut().filter(|r| r.is_none()) {
                     *r = Some(Err(message.clone()));
                 }
@@ -1144,7 +1145,7 @@ fn unpack_zip(path: &Path, targets: &[Target]) -> Vec<Result<(), String>> {
     };
     let mut archive = match open() {
         Ok(a) => a,
-        Err(e) => return fail_all(targets, &format!("cannot read the archive: {e}")),
+        Err(e) => return fail_all(targets, &trf!("cannot read the archive: {error}", error = e)),
     };
     let mut names: Vec<(usize, String)> = Vec::new();
     for i in 0..archive.len() {
@@ -1176,7 +1177,7 @@ fn unpack(kind: Kind, path: &Path, targets: &[Target]) -> Vec<Result<(), String>
                 .and_then(|file| lzma_rust2::XzReaderMt::new(file, false, workers).map_err(|e| e.to_string()));
             match reader {
                 Ok(reader) => unpack_tar(reader, targets),
-                Err(e) => fail_all(targets, &format!("cannot read the archive: {e}")),
+                Err(e) => fail_all(targets, &trf!("cannot read the archive: {error}", error = e)),
             }
         }
         // the download is the program itself
@@ -1198,12 +1199,12 @@ fn run_job(dir: &Path, found: &Resolved, rows: &[&Row], cancel: &AtomicBool) -> 
         row.begin(share);
     }
     if let Err(e) = std::fs::create_dir_all(dir) {
-        return all(format!("cannot create {}: {e}", dir.display()));
+        return all(trf!("cannot create {path}: {error}", path = dir.display(), error = e));
     }
     let download = TempFile::new(dir, rows[0].name, "download");
     // fail early if the folder is not writable
     if let Err(e) = File::create(&download.path) {
-        return all(format!("cannot write to {}: {e}", dir.display()));
+        return all(trf!("cannot write to {path}: {error}", path = dir.display(), error = e));
     }
     let report = |done: u64, total: Option<u64>| {
         for row in rows {

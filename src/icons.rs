@@ -3,6 +3,7 @@
 
 use eframe::egui::{Color32, FontData, FontDefinitions, FontFamily, RichText};
 use crate::config::{FontChoice, IconStyle};
+use crate::i18n::{tr, Lang};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -69,6 +70,7 @@ pub const MOVE_HORIZONTAL: &str = "\u{e1c6}";
 pub const PLAY: &str = "\u{e13c}";
 pub const SQUARE: &str = "\u{e167}";
 pub const HEADPHONES: &str = "\u{e0f1}";
+pub const LANGUAGES: &str = "\u{e0fe}";
 
 // A bright palette. Each icon keeps its colour in both themes,
 // so the shades are picked to read on dark and on light backgrounds.
@@ -143,7 +145,12 @@ pub fn apply_small_text(ctx: &eframe::egui::Context) {
 /// families, so icon codepoints (Private Use Area) render inside normal text.
 /// With `FontChoice::System` the system UI and monospace fonts go in front of egui's
 /// own fonts. Returns a message if a system font could not be found.
-pub fn install_fonts(ctx: &eframe::egui::Context, choice: FontChoice) -> Option<String> {
+///
+/// `lang` decides the rest: a choice without its characters is replaced by Inter + JetBrains Mono, the bundled
+/// Noto CJK subsets are fallbacks (the language's own first), and for Japanese, Korean and Chinese the system's
+/// font comes last, for file names with other characters.
+pub fn install_fonts(ctx: &eframe::egui::Context, choice: FontChoice, lang: Lang) -> Option<String> {
+    let choice = choice.effective(lang);
     let mut fonts = FontDefinitions::default();
     let mut problem = None;
     match choice {
@@ -156,7 +163,7 @@ pub fn install_fonts(ctx: &eframe::egui::Context, choice: FontChoice) -> Option<
             ] {
                 match data {
                     Some(data) => prepend_font(&mut fonts, name, data, family),
-                    None => problem = Some("System font not found, using egui's font".to_owned()),
+                    None => problem = Some(tr("System font not found, using egui's font").to_owned()),
                 }
             }
         }
@@ -181,17 +188,21 @@ pub fn install_fonts(ctx: &eframe::egui::Context, choice: FontChoice) -> Option<
             FontData::from_static(include_bytes!("../assets/fonts/GeistMono-Regular.ttf")),
         ),
     }
+    // Inter behind the other choices, for language names in the menu that they lack.
+    if choice != FontChoice::InterJetBrains {
+        append_font(&mut fonts, "fallback-inter", FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")));
+    }
+    for (name, data) in cjk_subsets(lang) {
+        append_font(&mut fonts, name, FontData::from_static(data));
+    }
     let mut data = FontData::from_static(include_bytes!("../assets/fonts/lucide.ttf"));
     // Lucide glyphs fill 0..1 em above the baseline; this moves their centre to ~0.36 em, the middle of Ubuntu's cap height and of the text row.
     data.tweak.y_offset_factor = 0.16;
     data.tweak.scale = 1.05;
-    fonts.font_data.insert("lucide".to_owned(), Arc::new(data));
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push("lucide".to_owned());
+    append_font(&mut fonts, "lucide", data);
+    // After lucide: system CJK fonts have glyphs of their own in the Private Use Area.
+    if let Some(data) = system_cjk_font(lang) {
+        append_font(&mut fonts, "system-cjk", data);
     }
     ctx.set_fonts(fonts);
     apply_small_text(ctx);
@@ -204,6 +215,33 @@ fn prepend_font(fonts: &mut FontDefinitions, name: &str, data: FontData, family:
     fonts.families.entry(family).or_default().insert(0, name.to_owned());
 }
 
+/// Puts a font at the end of the proportional and the monospace family.
+fn append_font(fonts: &mut FontDefinitions, name: &str, data: FontData) {
+    fonts.font_data.insert(name.to_owned(), Arc::new(data));
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push(name.to_owned());
+    }
+}
+
+/// The bundled Noto CJK subsets, the one of `lang` first: the same codepoint looks different per language.
+fn cjk_subsets(lang: Lang) -> Vec<(&'static str, &'static [u8])> {
+    let mut subsets: Vec<(&str, &[u8])> = vec![
+        ("noto-sc", include_bytes!("../assets/fonts/NotoSansSC-Subset.otf")),
+        ("noto-tc", include_bytes!("../assets/fonts/NotoSansTC-Subset.otf")),
+        ("noto-jp", include_bytes!("../assets/fonts/NotoSansJP-Subset.otf")),
+        ("noto-kr", include_bytes!("../assets/fonts/NotoSansKR-Subset.otf")),
+    ];
+    let first = match lang {
+        Lang::ZhHant => 1,
+        Lang::Ja => 2,
+        Lang::Ko => 3,
+        _ => 0,
+    };
+    let own = subsets.remove(first);
+    subsets.insert(0, own);
+    subsets
+}
+
 /// Puts a bundled sans font and monospace font in front of egui's fonts.
 fn install_pair(fonts: &mut FontDefinitions, sans: FontData, mono: FontData) {
     prepend_font(fonts, "bundled-sans", sans, FontFamily::Proportional);
@@ -212,24 +250,47 @@ fn install_pair(fonts: &mut FontDefinitions, sans: FontData, mono: FontData) {
 
 /// The system's UI font and monospace font (normal weight, style and width), if found.
 fn system_fonts() -> (Option<FontData>, Option<FontData>) {
-    use fontique::{Collection, CollectionOptions, GenericFamily, QueryFamily, QueryStatus, SourceCache, SourceCacheOptions};
+    use fontique::{Collection, CollectionOptions, GenericFamily, QueryFamily, SourceCache, SourceCacheOptions};
     let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: true });
     let mut source_cache = SourceCache::new(SourceCacheOptions::default());
     let mut first = |generic: GenericFamily| {
         let mut query = collection.query(&mut source_cache);
         query.set_families([QueryFamily::Generic(generic)]);
         query.set_attributes(fontique::Attributes::default());
-        let mut found = None;
-        query.matches_with(|font| {
-            found = Some(font.clone());
-            QueryStatus::Stop
-        });
-        found.map(|font| {
-            let (blob, _id) = font.blob.into_raw_parts();
-            FontData::from_blob(blob, font.index)
-        })
+        first_font(&mut query)
     };
     let ui = first(GenericFamily::SystemUi).or_else(|| first(GenericFamily::SansSerif));
     let mono = first(GenericFamily::Monospace);
     (ui, mono)
+}
+
+/// The system's fallback font for the script of a CJK language, if found; None for other languages.
+fn system_cjk_font(lang: Lang) -> Option<FontData> {
+    use fontique::{Collection, CollectionOptions, Script, SourceCache, SourceCacheOptions};
+    let (script, locale) = match lang {
+        Lang::Ja => (b"Hani", "ja"),
+        Lang::Ko => (b"Hang", "ko"),
+        Lang::ZhHans => (b"Hani", "zh-CN"),
+        Lang::ZhHant => (b"Hani", "zh-TW"),
+        _ => return None,
+    };
+    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: true });
+    let mut source_cache = SourceCache::new(SourceCacheOptions::default());
+    let mut query = collection.query(&mut source_cache);
+    query.set_fallbacks((Script::from_bytes(*script), locale));
+    query.set_attributes(fontique::Attributes::default());
+    first_font(&mut query)
+}
+
+/// The first font that matches the query.
+fn first_font(query: &mut fontique::Query<'_>) -> Option<FontData> {
+    let mut found = None;
+    query.matches_with(|font| {
+        found = Some(font.clone());
+        fontique::QueryStatus::Stop
+    });
+    found.map(|font| {
+        let (blob, _id) = font.blob.into_raw_parts();
+        FontData::from_blob(blob, font.index)
+    })
 }

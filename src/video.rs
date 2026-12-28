@@ -12,6 +12,7 @@
 //! repeat a wrong picture (the one before `c` is dropped), so the first [`SKIP`] slots are not used.
 
 use crate::ffmpeg::{self, VideoInfo};
+use crate::i18n::{tr, trf};
 use crate::render;
 use crate::cut::{Edit, Place};
 use crate::config::{StretchMode, VideoDecoding};
@@ -234,7 +235,7 @@ pub fn decoder_label(name: &str) -> &'static str {
         "cuda" => "CUDA",
         "vaapi" => "VA-API",
         "videotoolbox" => "VideoToolbox",
-        _ => "processor",
+        _ => tr("processor"),
     }
 }
 
@@ -469,7 +470,7 @@ pub fn run(spec: &Spec, plan: &Plan, killer: &Arc<Killer>, sink: &mut dyn FnMut(
     let tonemap = is_hdr(info) && tonemap_available(&spec.ffmpeg);
     let list = usable(&info.codec, candidates(spec.platform, info, spec.out, spec.decoding));
     let size = spec.out.0 as usize * spec.out.1 as usize * 3;
-    let mut last_error = String::from("ffmpeg delivered no picture");
+    let mut last_error = String::from(tr("ffmpeg delivered no picture"));
     for cand in list {
         if killer.cancelled() {
             return RunResult::Cancelled;
@@ -478,7 +479,7 @@ pub fn run(spec: &Spec, plan: &Plan, killer: &Arc<Killer>, sink: &mut dyn FnMut(
         cmd.args(ffmpeg_args(&spec.path, info, plan, &cand, tonemap)).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return RunResult::Failed(format!("cannot run ffmpeg: {e}")),
+            Err(e) => return RunResult::Failed(trf!("cannot run ffmpeg: {error}", error = e)),
         };
         let mut stdout = child.stdout.take().unwrap();
         let err = drain_stderr(child.stderr.take());
@@ -557,7 +558,8 @@ pub fn run(spec: &Spec, plan: &Plan, killer: &Arc<Killer>, sink: &mut dyn FnMut(
         if !msg.is_empty() {
             last_error = msg;
         } else {
-            last_error = format!("{} gave no picture in {} s", cand.name, timeout.as_secs());
+            let decoder = if cand.name == "software" { tr("software") } else { cand.name };
+            last_error = trf!("{decoder} gave no picture in {seconds} s", decoder, seconds = timeout.as_secs());
         }
     }
     RunResult::Failed(last_error)

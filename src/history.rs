@@ -1,6 +1,7 @@
 //! Undo history of the cut and delay state: snapshots taken before each change, with consecutive changes of
 //! the same kind merged into one step while they are part of one gesture.
 
+use crate::i18n::{tr, trf};
 use std::time::{Duration, Instant};
 
 /// Most steps kept.
@@ -39,20 +40,20 @@ pub enum Kind {
 impl Kind {
     pub fn label(self) -> String {
         match self {
-            Kind::Move(k) => format!("move segment {}", k + 1),
-            Kind::Reset(k) => format!("reset delay of segment {}", k + 1),
-            Kind::Gap(j) => format!("change gap {}", j + 1),
-            Kind::OriginalFx => "change original gain/compressor".to_owned(),
-            Kind::Pitch => "change pitch".to_owned(),
-            Kind::Cut => "cut".to_owned(),
-            Kind::Delete => "remove cut".to_owned(),
-            Kind::DeleteSegment(k) => format!("delete segment {}", k + 1),
-            Kind::DeleteSegmentClose(k) => format!("delete segment {} and close the gap", k + 1),
-            Kind::Align => "line up with previous segment".to_owned(),
-            Kind::Search => "search".to_owned(),
-            Kind::ClearCuts => "clear cut points".to_owned(),
-            Kind::SnapToFrames => "snap to frames".to_owned(),
-            Kind::CopyFillsFromOriginal => "copy fills from original".to_owned(),
+            Kind::Move(k) => trf!("move segment {number}", number = k + 1),
+            Kind::Reset(k) => trf!("reset delay of segment {number}", number = k + 1),
+            Kind::Gap(j) => trf!("change gap {number}", number = j + 1),
+            Kind::OriginalFx => tr("change original gain/compressor").to_owned(),
+            Kind::Pitch => tr("change pitch").to_owned(),
+            Kind::Cut => tr("cut##undo step").to_owned(),
+            Kind::Delete => tr("remove cut").to_owned(),
+            Kind::DeleteSegment(k) => trf!("delete segment {number}", number = k + 1),
+            Kind::DeleteSegmentClose(k) => trf!("delete segment {number} and close the gap", number = k + 1),
+            Kind::Align => tr("line up with previous segment").to_owned(),
+            Kind::Search => tr("search##undo step").to_owned(),
+            Kind::ClearCuts => tr("clear cut points").to_owned(),
+            Kind::SnapToFrames => tr("snap to frames").to_owned(),
+            Kind::CopyFillsFromOriginal => tr("copy fills from original").to_owned(),
         }
     }
 }

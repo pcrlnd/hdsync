@@ -13,6 +13,7 @@
 
 use crate::cut::Edit;
 use crate::ffmpeg::{self, AudioStream, Tools};
+use crate::i18n::{tr, tr_mark, trf};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Stdio;
@@ -28,7 +29,7 @@ const DOLBY_RATES: [u32; 3] = [48000, 44100, 32000];
 const DTS_RATES: [u32; 9] = [48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000];
 
 /// Why DTS-HD and the like are refused.
-const DTS_CORE_ONLY: &str = "Frame-based editing supports DTS core only (ffmpeg cannot encode DTS-HD extensions; a lossless DTS-HD MA track can be decoded to WAV/W64 and edited losslessly instead)";
+const DTS_CORE_ONLY: &str = tr_mark!("Frame-based editing supports DTS core only (ffmpeg cannot encode DTS-HD extensions; a lossless DTS-HD MA track can be decoded to WAV/W64 and edited losslessly instead)");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameCodec {
@@ -899,34 +900,34 @@ pub fn split_frames(codec: FrameCodec, data: &[u8]) -> Vec<(usize, usize)> {
 
 // ------------------------------------------------------------------------------------------------ probing
 
-const NEEDS_TRACK: &str = "Frame-based editing needs an AC-3, E-AC-3, AAC or DTS second track";
+const NEEDS_TRACK: &str = tr_mark!("Frame-based editing needs an AC-3, E-AC-3, AAC or DTS second track");
 
 /// How many packets are looked at.
 const PROBE_PACKETS: usize = 16;
 
 /// The frame grid of `stream` of `file`, or why frame-based editing is not possible for it.
 pub fn probe_grid(tools: &Tools, file: &Path, stream: &AudioStream) -> Result<FrameGrid, String> {
-    let codec = FrameCodec::from_name(&stream.codec).ok_or(NEEDS_TRACK)?;
+    let codec = FrameCodec::from_name(&stream.codec).ok_or(tr(NEEDS_TRACK))?;
     let profile = stream.profile.to_ascii_lowercase();
     if codec == FrameCodec::Aac && !profile.is_empty() && profile != "lc" {
-        return Err("Frame-based editing needs AAC-LC: ffmpeg can only encode AAC-LC (this is HE-AAC or another profile)".into());
+        return Err(tr("Frame-based editing needs AAC-LC: ffmpeg can only encode AAC-LC (this is HE-AAC or another profile)").into());
     }
     if codec == FrameCodec::Eac3 && profile.contains("atmos") {
-        return Err("Frame-based editing does not support E-AC-3 with Dolby Atmos".into());
+        return Err(tr("Frame-based editing does not support E-AC-3 with Dolby Atmos").into());
     }
     if codec == FrameCodec::Dts {
         // ffprobe's profile names: "DTS", "DTS-ES", "DTS 96/24", "DTS-HD MA", "DTS-HD HRA", "DTS Express", "DTS:X ..."
         if profile.contains("hd") || profile.contains("express") || profile.contains("dts:x") {
-            return Err(DTS_CORE_ONLY.into());
+            return Err(tr(DTS_CORE_ONLY).into());
         }
         if profile.contains("es") || profile.contains("96/24") {
-            return Err("Frame-based editing does not support DTS-ES or DTS 96/24: ffmpeg cannot encode their extension audio".into());
+            return Err(tr("Frame-based editing does not support DTS-ES or DTS 96/24: ffmpeg cannot encode their extension audio").into());
         }
         if !DTS_RATES.contains(&stream.sample_rate) {
-            return Err(format!("ffmpeg cannot encode DTS at {} Hz", stream.sample_rate));
+            return Err(trf!("ffmpeg cannot encode DTS at {rate} Hz", rate = stream.sample_rate));
         }
     } else if codec != FrameCodec::Aac && !DOLBY_RATES.contains(&stream.sample_rate) {
-        return Err(format!("ffmpeg cannot encode {} at {} Hz (48000, 44100 or 32000 Hz only)", if codec == FrameCodec::Ac3 { "AC-3" } else { "E-AC-3" }, stream.sample_rate));
+        return Err(trf!("ffmpeg cannot encode {codec} at {rate} Hz (48000, 44100 or 32000 Hz only)", codec = if codec == FrameCodec::Ac3 { "AC-3" } else { "E-AC-3" }, rate = stream.sample_rate));
     }
     let (first_pts, start_time, dur_time, rate, skip) = probe_packets(tools, file, stream)?;
     let bytes = extract_frames(tools, file, stream, codec)?;
@@ -935,7 +936,7 @@ pub fn probe_grid(tools: &Tools, file: &Path, stream: &AudioStream) -> Result<Fr
     }
     let frames = split_frames(codec, &bytes);
     if frames.is_empty() {
-        return Err("Cannot read the frames of the second track".into());
+        return Err(tr("Cannot read the frames of the second track").into());
     }
     let mut expected = match codec {
         FrameCodec::Aac => 1024,
@@ -949,32 +950,32 @@ pub fn probe_grid(tools: &Tools, file: &Path, stream: &AudioStream) -> Result<Fr
         match codec {
             FrameCodec::Ac3 => {}
             FrameCodec::Eac3 => {
-                let h = parse_dolby(f).ok_or("Cannot read the E-AC-3 frame headers")?;
+                let h = parse_dolby(f).ok_or(tr("Cannot read the E-AC-3 frame headers"))?;
                 if h.strmtyp != Some(0) {
-                    return Err("Frame-based editing does not support E-AC-3 with dependent substreams".into());
+                    return Err(tr("Frame-based editing does not support E-AC-3 with dependent substreams").into());
                 }
                 if h.substreamid != Some(0) {
-                    return Err("Frame-based editing does not support E-AC-3 with several programs".into());
+                    return Err(tr("Frame-based editing does not support E-AC-3 with several programs").into());
                 }
                 if h.joc() {
-                    return Err("Frame-based editing does not support E-AC-3 with Dolby Atmos".into());
+                    return Err(tr("Frame-based editing does not support E-AC-3 with Dolby Atmos").into());
                 }
                 if h.samples != 1536 {
-                    return Err(format!("Frame-based editing needs E-AC-3 frames of 6 blocks (this has {} samples per frame)", h.samples));
+                    return Err(trf!("Frame-based editing needs E-AC-3 frames of 6 blocks (this has {samples} samples per frame)", samples = h.samples));
                 }
             }
             FrameCodec::Aac => {
-                let h = parse_adts(f).ok_or("Cannot read the AAC frame headers")?;
+                let h = parse_adts(f).ok_or(tr("Cannot read the AAC frame headers"))?;
                 if h.channel_configuration == 0 {
-                    return Err("Frame-based editing does not support AAC with a program config element (channel configuration 0)".into());
+                    return Err(tr("Frame-based editing does not support AAC with a program config element (channel configuration 0)").into());
                 }
                 if h.profile != 1 {
-                    return Err("Frame-based editing needs AAC-LC: ffmpeg can only encode AAC-LC".into());
+                    return Err(tr("Frame-based editing needs AAC-LC: ffmpeg can only encode AAC-LC").into());
                 }
                 expected = h.samples();
             }
             FrameCodec::Dts => {
-                let h = parse_dts(f).ok_or("Cannot read the DTS frame headers")?;
+                let h = parse_dts(f).ok_or(tr("Cannot read the DTS frame headers"))?;
                 dts_frame_refusals(&h)?;
                 drc |= h.flag(DtsField::Dynf);
                 history |= h.flag(DtsField::Hflag);
@@ -987,7 +988,7 @@ pub fn probe_grid(tools: &Tools, file: &Path, stream: &AudioStream) -> Result<Fr
         samples = expected;
     }
     if samples != expected {
-        return Err(format!("Unexpected frame length of {samples} samples (expected {expected})"));
+        return Err(trf!("Unexpected frame length of {samples} samples (expected {expected})", samples, expected));
     }
     // In whole samples.
     let phase_samples = match skip {
@@ -1014,22 +1015,26 @@ pub fn dts_layout(amode: u32, lfe: bool) -> Option<&'static str> {
 /// What makes one DTS core frame unfit for frame-based editing.
 fn dts_frame_refusals(h: &DtsHeader) -> Result<(), String> {
     if h.flag(DtsField::ExtAudio) {
-        return Err("Frame-based editing does not support DTS-ES, DTS 96/24 or other core frames with extension audio: ffmpeg cannot encode it".into());
+        return Err(tr("Frame-based editing does not support DTS-ES, DTS 96/24 or other core frames with extension audio: ffmpeg cannot encode it").into());
     }
     if h.samples != 512 {
-        return Err(format!("Frame-based editing needs DTS frames of 512 samples (this has {} samples per frame)", h.samples));
+        return Err(trf!("Frame-based editing needs DTS frames of 512 samples (this has {samples} samples per frame)", samples = h.samples));
     }
     if !h.flag(DtsField::Ftype) {
-        return Err("Frame-based editing does not support DTS termination frames".into());
+        return Err(tr("Frame-based editing does not support DTS termination frames").into());
     }
     if h.crc_present() {
         // The CRC words (frame header, audio header, side information) are part of the frame's layout, which
         // ffmpeg's encoder does not write.
-        return Err("Frame-based editing does not support DTS frames with CRC words (CPF set): ffmpeg's encoder writes none".into());
+        return Err(tr("Frame-based editing does not support DTS frames with CRC words (CPF set): ffmpeg's encoder writes none").into());
     }
     let (amode, lfe) = (h.get(DtsField::Amode), h.get(DtsField::Lff) != 0);
     if dts_layout(amode, lfe).is_none() {
-        return Err(format!("ffmpeg cannot encode this DTS channel arrangement (AMODE {amode}{}); mono, stereo, 4.0, 5.0 and 5.1 only", if lfe { " with LFE" } else { "" }));
+        return Err(if lfe {
+            trf!("ffmpeg cannot encode this DTS channel arrangement (AMODE {amode} with LFE); mono, stereo, 4.0, 5.0 and 5.1 only", amode)
+        } else {
+            trf!("ffmpeg cannot encode this DTS channel arrangement (AMODE {amode}); mono, stereo, 4.0, 5.0 and 5.1 only", amode)
+        });
     }
     Ok(())
 }
@@ -1041,14 +1046,14 @@ fn dts_stream_refusals(bytes: &[u8]) -> Result<(), String> {
         && let Some(len) = dts_len(&bytes[p..])
         && bytes.get(p + len..p + len + 4) == Some(&DTS_EXSS_SYNC[..])
     {
-        return Err(DTS_CORE_ONLY.into());
+        return Err(tr(DTS_CORE_ONLY).into());
     }
     if bytes.windows(4).position(|w| w == DTS_SYNC).is_none() {
         if DTS_OTHER_SYNCS.iter().any(|s| bytes.starts_with(s)) {
-            return Err("Frame-based editing does not support 14-bit or little-endian DTS".into());
+            return Err(tr("Frame-based editing does not support 14-bit or little-endian DTS").into());
         }
         if bytes.windows(4).any(|w| w == DTS_EXSS_SYNC) {
-            return Err(DTS_CORE_ONLY.into());
+            return Err(tr(DTS_CORE_ONLY).into());
         }
     }
     Ok(())
@@ -1064,20 +1069,20 @@ fn probe_packets(tools: &Tools, file: &Path, stream: &AudioStream) -> Result<(f6
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("cannot run ffprobe: {e}"))?;
+        .map_err(|e| trf!("cannot run ffprobe: {error}", error = e))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(err.lines().last().unwrap_or("ffprobe failed").to_owned());
+        return Err(err.lines().last().unwrap_or(tr("ffprobe failed")).to_owned());
     }
-    let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe output: {e}"))?;
+    let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| trf!("ffprobe output: {error}", error = e))?;
     let num = |v: &Value| match v {
         Value::String(s) => s.parse::<f64>().ok(),
         Value::Number(n) => n.as_f64(),
         _ => None,
     };
-    let packets = json["packets"].as_array().ok_or("ffprobe found no packets")?;
-    let first = packets.iter().find_map(|p| num(&p["pts_time"])).ok_or("The second track's packets have no times")?;
-    let dur = packets.iter().find_map(|p| num(&p["duration_time"])).filter(|d| *d > 0.0).ok_or("The second track's packets have no duration")?;
+    let packets = json["packets"].as_array().ok_or(tr("ffprobe found no packets"))?;
+    let first = packets.iter().find_map(|p| num(&p["pts_time"])).ok_or(tr("The second track's packets have no times"))?;
+    let dur = packets.iter().find_map(|p| num(&p["duration_time"])).filter(|d| *d > 0.0).ok_or(tr("The second track's packets have no duration"))?;
     let s = &json["streams"][0];
     let start = num(&s["start_time"]).unwrap_or(0.0);
     let rate = num(&s["sample_rate"]).map(|r| r as u32).filter(|r| *r > 0).unwrap_or(stream.sample_rate);
@@ -1094,10 +1099,10 @@ fn extract_frames(tools: &Tools, file: &Path, stream: &AudioStream, codec: Frame
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("cannot run ffmpeg: {e}"))?;
+        .map_err(|e| trf!("cannot run ffmpeg: {error}", error = e))?;
     if !out.status.success() || out.stdout.is_empty() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Cannot read the frames of the second track: {}", err.lines().last().unwrap_or("ffmpeg failed")));
+        return Err(trf!("Cannot read the frames of the second track: {error}", error = err.lines().last().unwrap_or(tr("ffmpeg failed"))));
     }
     Ok(out.stdout)
 }

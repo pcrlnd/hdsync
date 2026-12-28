@@ -15,6 +15,7 @@ mod fps;
 mod frame_export;
 mod frames;
 mod history;
+mod i18n;
 mod icons;
 #[cfg(target_os = "macos")]
 mod macos_open;

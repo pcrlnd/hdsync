@@ -5,6 +5,7 @@ use super::menus::rich;
 use crate::config::{Config, NoteMarks, PlayMode, StepUnit};
 use crate::playback::Which;
 use crate::icons;
+use crate::i18n::{tr, trf};
 use crate::render::{self, Request, View};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureOptions, Vec2};
 use std::time::{Duration, Instant};
@@ -400,7 +401,7 @@ impl PitchApp {
         let timeline = self.timeline_len().filter(|l| *l > 0.0);
         let bar_resp = ui
             .interact(bar_rect, ui.scope_id().with("overview"), Sense::click_and_drag())
-            .on_hover_text("Drag to scroll, click to jump");
+            .on_hover_text(tr("Drag to scroll, click to jump"));
         if let Some(len) = timeline {
             if bar_resp.dragged() {
                 self.pos += bar_resp.drag_delta().x as f64 / bar_rect.width() as f64 * len;
@@ -467,7 +468,7 @@ impl PitchApp {
                 let handle = Rect::from_min_size(Pos2::new(full.left() + 2.0, rects[p].top()), Vec2::new(38.0, rects[p].height().min(GB_TOP)));
                 let mut r = ui.interact(handle, ui.scope_id().with(("pane_drag", p)), Sense::drag());
                 if self.pane_drag.is_none() {
-                    r = r.on_hover_text("Drag to move this pane");
+                    r = r.on_hover_text(tr("Drag to move this pane"));
                 }
                 let r = r.on_hover_cursor(egui::CursorIcon::Grab);
                 if r.drag_started() {
@@ -511,8 +512,8 @@ impl PitchApp {
         let sb_rect = Rect::from_min_max(Pos2::new(area.right() + 2.0, spec_rect.top()), Pos2::new(area.right() + 2.0 + FREQ_SB_W, zoom_rects[0].top() - 2.0));
         let freq_ctl = if has_spec {
             let zoom_resps = [
-                ui.interact(zoom_rects[0], ui.scope_id().with("freq_zoom_in"), Sense::click()).on_hover_text("Zoom the frequency axis in"),
-                ui.interact(zoom_rects[1], ui.scope_id().with("freq_zoom_out"), Sense::click()).on_hover_text("Zoom the frequency axis out"),
+                ui.interact(zoom_rects[0], ui.scope_id().with("freq_zoom_in"), Sense::click()).on_hover_text(tr("Zoom the frequency axis in")),
+                ui.interact(zoom_rects[1], ui.scope_id().with("freq_zoom_out"), Sense::click()).on_hover_text(tr("Zoom the frequency axis out")),
             ];
             if zoom_resps[0].clicked() && self.cfg.freq_zoom < 10 {
                 self.freq_zoom(1);
@@ -522,7 +523,7 @@ impl PitchApp {
             }
             let sb_resp = ui
                 .interact(sb_rect, ui.scope_id().with("freq_scroll"), Sense::click_and_drag())
-                .on_hover_text("Drag to move the frequency range");
+                .on_hover_text(tr("Drag to move the frequency range"));
             self.freq_scrollbar_interact(sb_rect, &sb_resp);
             self.freq_wheel(ui, full, area, spec_rect);
             blocked = blocked || sb_resp.dragged();
@@ -635,13 +636,13 @@ impl PitchApp {
             };
             if has_spec {
                 let log = self.cfg.log_frequency;
-                let tip = if log { "Frequency axis: logarithmic (click for linear)" } else { "Frequency axis: linear (click for logarithmic)" };
+                let tip = if log { tr("Frequency axis: logarithmic (click for linear)") } else { tr("Frequency axis: linear (click for logarithmic)") };
                 if Self::toggle_icon(ui, &painter, &visuals, ico(spec_rect, 0, GB), "freq_axis_toggle", log, tip) {
                     self.cfg.log_frequency = !log;
                 }
                 if spec_fit >= 2 {
                     let flipped = self.cfg.low_frequencies_at_top;
-                    let tip = if flipped { "Spectrogram: low frequencies at the top (click to put them at the bottom)" } else { "Spectrogram: low frequencies at the bottom (click to put them at the top)" };
+                    let tip = if flipped { tr("Spectrogram: low frequencies at the top (click to put them at the bottom)") } else { tr("Spectrogram: low frequencies at the bottom (click to put them at the top)") };
                     if Self::flip_button(ui, &painter, &visuals, ico(spec_rect, 1, GB), "spec_flip", flipped, tip) {
                         self.cfg.low_frequencies_at_top = !flipped;
                     }
@@ -656,7 +657,7 @@ impl PitchApp {
                     }
                 } else if spec_slots == 3 {
                     let rect = ico(spec_rect, 2, preset_w);
-                    let resp = Self::text_button(ui, &painter, &visuals, rect, "preset_menu", "kHz", false, "Show 0-4, 8, 16 or 24 kHz");
+                    let resp = Self::text_button(ui, &painter, &visuals, rect, "preset_menu", "kHz", false, tr("Show 0-4, 8, 16 or 24 kHz"));
                     egui::Popup::menu(&resp).show(|ui| {
                         for (label, x) in PRESETS {
                             let active = self.cfg.max_frequency == x && self.cfg.freq_zoom == 0;
@@ -671,13 +672,13 @@ impl PitchApp {
             }
             if has_meter && env_slots >= 1 {
                 let lin = self.cfg.meter_linear;
-                let tip = if lin { "Level meter: linear amplitude (click for dB scale)" } else { "Level meter: dB scale (click for linear amplitude)" };
+                let tip = if lin { tr("Level meter: linear amplitude (click for dB scale)") } else { tr("Level meter: dB scale (click for linear amplitude)") };
                 if Self::toggle_icon(ui, &painter, &visuals, ico(env_rect, 0, GB), "meter_scale_toggle", !lin, tip) {
                     self.cfg.meter_linear = !lin;
                 }
                 if env_slots >= 2 {
                     let down = self.cfg.meter_grows_down;
-                    let tip = if down { "Level meter: bars grow down from the top (click to make them grow up from the bottom)" } else { "Level meter: bars grow up from the bottom (click to make them grow down from the top)" };
+                    let tip = if down { tr("Level meter: bars grow down from the top (click to make them grow up from the bottom)") } else { tr("Level meter: bars grow up from the bottom (click to make them grow down from the top)") };
                     if Self::flip_button(ui, &painter, &visuals, ico(env_rect, 1, GB), "meter_flip", down, tip) {
                         self.cfg.meter_grows_down = !down;
                     }
@@ -721,7 +722,7 @@ impl PitchApp {
             let r = ui
                 .interact(rect, ui.scope_id().with(("gap_label", j)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Click to change how this gap is filled");
+                .on_hover_text(tr("Click to change how this gap is filled"));
             if r.clicked() {
                 self.gap_popup = Some((j, Pos2::new(rect.left(), rect.bottom() + 4.0)));
             }
@@ -818,13 +819,13 @@ impl PitchApp {
             // A greyed eye still takes the click, so it never reaches the picture.
             let r = ui.interact(rect, ui.scope_id().with(("track_eye", i)), Sense::click());
             let text = if !can {
-                "At least one track stays visible"
+                tr("At least one track stays visible")
             } else {
                 match (i, self.is_shown(i)) {
-                    (0, true) => "Hide the original (H)",
-                    (0, false) => "Show the original (H)",
-                    (_, true) => "Hide the second track",
-                    (_, false) => "Show the second track",
+                    (0, true) => tr("Hide the original (H)"),
+                    (0, false) => tr("Show the original (H)"),
+                    (_, true) => tr("Hide the second track"),
+                    (_, false) => tr("Show the second track"),
                 }
             };
             let r = if can { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
@@ -1271,10 +1272,11 @@ impl PitchApp {
     fn preset_tip(&self, x: u32) -> String {
         // The lowest rate among the open tracks, for the presets above its Nyquist frequency.
         let low = self.tracks.iter().flatten().map(|t| t.source.rate()).min();
-        let mut tip = format!("Show 0-{} kHz", x / 1000);
+        let mut tip = trf!("Show 0-{khz} kHz", khz = x / 1000);
         if let Some(rate) = low.filter(|r| r / 2 < x) {
             let (rate_khz, nyquist_khz) = (rate as f64 / 1000.0, rate as f64 / 2000.0);
-            tip += &format!("\nA track is {rate_khz} kHz: it has nothing above {nyquist_khz} kHz");
+            tip.push('\n');
+            tip += &trf!("A track is {rate_khz} kHz: it has nothing above {nyquist_khz} kHz", rate_khz, nyquist_khz);
         }
         tip
     }
@@ -1345,7 +1347,7 @@ impl PitchApp {
                 Self::tick_label(painter, area, full.left() + 4.0 + GB, y, stack_bottom, "-6".to_string(), small, weak);
             }
         }
-        painter.text(Pos2::new(full.left() + 4.0, wave_rect.top() + 2.0), Align2::LEFT_TOP, "wave", small.clone(), weak);
+        painter.text(Pos2::new(full.left() + 4.0, wave_rect.top() + 2.0), Align2::LEFT_TOP, tr("wave"), small.clone(), weak);
     }
 
     fn paint_freq_zoom_buttons(&self, painter: &egui::Painter, visuals: &egui::Visuals, light: bool, rects: &[Rect; 2], resps: &[egui::Response; 2], text_color: Color32) {
@@ -1517,9 +1519,9 @@ impl PitchApp {
                 let m = m as usize;
                 if let Some(action) = plan.actions.get(m) {
                     let text = match action {
-                        crate::frames::FrameAction::Copy(n) => format!("Frame {m}\ncopy of source frame {n}"),
-                        crate::frames::FrameAction::CopyOriginal(n) => format!("Frame {m}\ncopy of original frame {n}"),
-                        crate::frames::FrameAction::Encode => format!("Frame {m}\nre-encoded"),
+                        crate::frames::FrameAction::Copy(n) => trf!("Frame {m}\ncopy of source frame {n}", m, n),
+                        crate::frames::FrameAction::CopyOriginal(n) => trf!("Frame {m}\ncopy of original frame {n}", m, n),
+                        crate::frames::FrameAction::Encode => trf!("Frame {m}\nre-encoded", m),
                     };
                     egui::Tooltip::always_open(ctx.clone(), painter.layer_id(), egui::Id::unique("frame_strip_tip"), egui::PopupAnchor::Pointer).show(|ui| {
                         ui.label(text);
@@ -1687,11 +1689,17 @@ impl PitchApp {
                         }
                     }
                     if r >= area.left() && l <= area.right() {
-                        let mode = match j.repeat {
-                            Some(rep) if rep.count > 1 => format!("{} \u{d7}{}", j.mode.label(), rep.count),
-                            _ => j.mode.label().to_owned(),
+                        // `GapMode::label` is also written to project files, so the shown names are picked here.
+                        let name = match j.mode {
+                            crate::cut::GapMode::Repeat => tr("repeat"),
+                            crate::cut::GapMode::Silence => tr("silence"),
+                            crate::cut::GapMode::Original => tr("original"),
                         };
-                        let text = format!("gap {:.3} ms \u{b7} {mode}", (j.s - j.e) * 1000.0);
+                        let mode = match j.repeat {
+                            Some(rep) if rep.count > 1 => format!("{name} \u{d7}{}", rep.count),
+                            _ => name.to_owned(),
+                        };
+                        let text = trf!("gap {ms} ms \u{b7} {mode}", ms = format!("{:.3}", (j.s - j.e) * 1000.0), mode);
                         let rect = label(text, (l + r) / 2.0, label_y);
                         painter.rect_stroke(rect, 5.0, Stroke::new(1.0, marker.gamma_multiply(0.6)), egui::StrokeKind::Inside);
                         gap_labels.push((j.index, rect));
@@ -1709,7 +1717,7 @@ impl PitchApp {
                     curve(j.a_fade, &|t| j.out_gain(t), falling);
                     curve(j.b_fade, &|t| j.in_gain(t), rising);
                     if r >= area.left() && l <= area.right() {
-                        label(format!("overlap {:.3} ms", (j.e - j.s) * 1000.0), (l + r) / 2.0, label_y);
+                        label(trf!("overlap {ms} ms", ms = format!("{:.3}", (j.e - j.s) * 1000.0)), (l + r) / 2.0, label_y);
                     }
                 }
             }
@@ -1785,7 +1793,7 @@ impl PitchApp {
             let stream_x = 41.0 + name_w + 18.0;
             let matched_x = stream_x + stream.size().x + 18.0;
             let text_w = matched.as_ref().map_or(stream_x + stream.size().x, |m| matched_x + m.size().x);
-            let waiting = track.awaiting_downmix.then(|| layout("waiting for the downmix choice".to_owned(), weak));
+            let waiting = track.awaiting_downmix.then(|| layout(tr("waiting for the downmix choice").to_owned(), weak));
             let text_w = waiting.as_ref().map_or(text_w, |w| text_w.max(matched_x + w.size().x));
             let mut h = name.size().y + 8.0;
             let progress = track.progress.as_ref().filter(|p| !p.is_finished());
@@ -1880,44 +1888,44 @@ impl PitchApp {
     /// The Steps button: how far the movement keys move the timeline and the second track.
     fn steps_menu(&mut self, ui: &mut egui::Ui) {
         let steps = format!("{} / {} / {} / {}", self.step_text(0), self.step_text(1), self.step_text(2), self.step_text(3));
-        ui.menu_button(rich(icons::MOVE_HORIZONTAL, icons::ORANGE, "Steps", ui), |ui| {
+        ui.menu_button(rich(icons::MOVE_HORIZONTAL, icons::ORANGE, tr("Steps"), ui), |ui| {
             ui.horizontal(|ui| {
                 let mut unit = self.cfg.step_unit;
-                ui.selectable_value(&mut unit, StepUnit::Columns, "Columns")
-                    .on_hover_text("The steps follow the time zoom");
-                ui.selectable_value(&mut unit, StepUnit::Ms, "Milliseconds")
-                    .on_hover_text("The steps stay the same at any zoom");
+                ui.selectable_value(&mut unit, StepUnit::Columns, tr("Columns"))
+                    .on_hover_text(tr("The steps follow the time zoom"));
+                ui.selectable_value(&mut unit, StepUnit::Ms, tr("Milliseconds"))
+                    .on_hover_text(tr("The steps stay the same at any zoom"));
                 self.set_step_unit(unit);
             });
             ui.add_space(4.0);
             let (suffix, max) = match self.cfg.step_unit {
-                StepUnit::Columns => (" col", 1_000_000.0),
-                StepUnit::Ms => (" ms", 3_600_000.0),
+                StepUnit::Columns => (format!(" {}", tr("col")), 1_000_000.0),
+                StepUnit::Ms => (" ms".to_owned(), 3_600_000.0),
             };
             let col_ms = self.step() * 1000.0;
             egui::Grid::new("steps_grid").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
-                for (i, keys) in ["Left / Right", "Up / Down", "PgUp / PgDn", "[ / ]"].iter().enumerate() {
+                for (i, keys) in [tr("Left / Right"), tr("Up / Down"), "PgUp / PgDn", "[ / ]"].iter().enumerate() {
                     ui.label(RichText::new(*keys).strong());
                     let v = &mut self.cfg.move_steps[i];
                     let speed = (*v * 0.02).max(0.01);
-                    ui.add(egui::DragValue::new(v).range(0.001..=max).speed(speed).max_decimals(3).suffix(suffix));
+                    ui.add(egui::DragValue::new(v).range(0.001..=max).speed(speed).max_decimals(3).suffix(&suffix));
                     let other = match self.cfg.step_unit {
                         StepUnit::Columns => format_ms(*v * col_ms),
-                        StepUnit::Ms => format!("{} columns", trim_num(*v / col_ms)),
+                        StepUnit::Ms => trf!("{n} columns", n = trim_num(*v / col_ms)),
                     };
                     ui.label(RichText::new(format!("= {other}")).weak());
                     ui.end_row();
                 }
             });
             ui.add_space(4.0);
-            ui.label(RichText::new("With Shift the same keys move the second track.").small().weak());
-            if ui.button(rich(icons::ROTATE_CCW, icons::ORANGE, "Default: 1 / 10 / 100 / 1000 columns", ui)).clicked() {
+            ui.label(RichText::new(tr("With Shift the same keys move the second track.")).small().weak());
+            if ui.button(rich(icons::ROTATE_CCW, icons::ORANGE, tr("Default: 1 / 10 / 100 / 1000 columns"), ui)).clicked() {
                 self.cfg.step_unit = StepUnit::Columns;
                 self.cfg.move_steps = crate::config::DEFAULT_MOVE_STEPS;
             }
         })
         .response
-        .on_hover_text(format!("How far the movement keys move: {steps}"));
+        .on_hover_text(trf!("How far the movement keys move: {steps}", steps));
     }
 
     /// Master volume: speaker icon (click toggles mute) and a slider; applies to the playback output at once.
@@ -1925,8 +1933,8 @@ impl PitchApp {
         let mut db = self.cfg.play_volume_db;
         let muted = self.muted;
         let glyph = if muted || db <= -40.0 { icons::VOLUME_X } else { icons::VOLUME_2 };
-        let mute_tip = if muted { "Unmute" } else { "Mute" };
-        let tip = format!("Playback volume: {db:+.0} dB (does not affect the export). Double-click: 0 dB");
+        let mute_tip = if muted { tr("Unmute") } else { tr("Mute") };
+        let tip = trf!("Playback volume: {db} dB (does not affect the export). Double-click: 0 dB", db = format!("{db:+.0}"));
         let mut toggle = false;
         ui.spacing_mut().item_spacing.x = 4.0;
         if icons::icons_shown() {
@@ -1970,13 +1978,12 @@ impl PitchApp {
     /// Play / stop button and the Playback menu (length, channels).
     fn playback_controls(&mut self, ui: &mut egui::Ui, size: Vec2) {
         let playing = self.preparing_or_playing();
-        let mode_name = match self.cfg.play_mode {
-            PlayMode::Second => "second track only (P)",
-            PlayMode::Both => "both mixed (O)",
-            PlayMode::Split => "original left / second right (L)",
+        let play_tip = match self.cfg.play_mode {
+            PlayMode::Second => tr("Play from the position line: second track only (P). P: second track only, O: both mixed, L: original left / second right, Shift+P: original only"),
+            PlayMode::Both => tr("Play from the position line: both mixed (O). P: second track only, O: both mixed, L: original left / second right, Shift+P: original only"),
+            PlayMode::Split => tr("Play from the position line: original left / second right (L). P: second track only, O: both mixed, L: original left / second right, Shift+P: original only"),
         };
-        let play_tip = format!("Play from the position line: {mode_name}. P: second track only, O: both mixed, L: original left / second right, Shift+P: original only");
-        let (glyph, tip) = if playing { (icons::SQUARE, "Stop (Esc)") } else { (icons::PLAY, play_tip.as_str()) };
+        let (glyph, tip) = if playing { (icons::SQUARE, tr("Stop (Esc)")) } else { (icons::PLAY, play_tip) };
         let any = self.tracks.iter().any(Option::is_some);
         let btn = egui::Button::new(icons::icon(glyph, icons::GREEN)).min_size(size);
         if ui.add_enabled(any || playing, btn).on_hover_text(tip).clicked() {
@@ -1987,12 +1994,12 @@ impl PitchApp {
             }
         }
         let summary = format!("{:.2} s", self.cfg.play_seconds);
-        ui.menu_button(rich(icons::HEADPHONES, icons::GREEN, "Playback", ui), |ui| {
+        ui.menu_button(rich(icons::HEADPHONES, icons::GREEN, tr("Playback"), ui), |ui| {
             egui::Grid::new("playback_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label(RichText::new("Length").strong());
+                ui.label(RichText::new(tr("Length")).strong());
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut self.cfg.play_seconds).range(0.5..=60.0).speed(0.05).max_decimals(2).suffix(" s"));
-                    if ui.small_button("Default").on_hover_text("5 s").clicked() {
+                    if ui.small_button(tr("Default")).on_hover_text("5 s").clicked() {
                         self.cfg.play_seconds = crate::playback::DEFAULT_SECONDS;
                     }
                 });
@@ -2002,15 +2009,15 @@ impl PitchApp {
             let cur = self.cfg.play_mode;
             egui::Grid::new("playback_keys").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                 for (key, text, mode) in [
-                    ("P", "second track only", Some(PlayMode::Second)),
-                    ("O", "both tracks mixed", Some(PlayMode::Both)),
-                    ("L", "original left, second track right", Some(PlayMode::Split)),
-                    ("Shift+P", "original only", None),
-                    ("Esc", "stop", None),
+                    ("P", tr("second track only"), Some(PlayMode::Second)),
+                    ("O", tr("both tracks mixed"), Some(PlayMode::Both)),
+                    ("L", tr("original left, second track right"), Some(PlayMode::Split)),
+                    ("Shift+P", tr("original only"), None),
+                    ("Esc", tr("stop"), None),
                 ] {
                     ui.label(RichText::new(key).strong().monospace());
                     if mode == Some(cur) {
-                        ui.label(format!("{text} · play button"));
+                        ui.label(format!("{text} · {}", tr("play button")));
                     } else {
                         ui.label(text);
                     }
@@ -2018,12 +2025,12 @@ impl PitchApp {
                 }
             });
             ui.add_space(4.0);
-            ui.label(RichText::new("Keys play from the mouse position over the picture, otherwise from the position line.").small().weak());
-            ui.label(RichText::new("Space: play until stopped / stop").strong());
-            ui.label(RichText::new("From the position line, in the play mode above; P, O, L and Shift+P then switch what is heard.").small().weak());
+            ui.label(RichText::new(tr("Keys play from the mouse position over the picture, otherwise from the position line.")).small().weak());
+            ui.label(RichText::new(tr("Space: play until stopped / stop")).strong());
+            ui.label(RichText::new(tr("From the position line, in the play mode above; P, O, L and Shift+P then switch what is heard.")).small().weak());
         })
         .response
-        .on_hover_text(format!("Playback: {summary}"));
+        .on_hover_text(trf!("Playback: {summary}", summary));
         self.volume_control(ui);
         self.original_fx_button(ui);
     }
@@ -2032,7 +2039,7 @@ impl PitchApp {
     /// you edit in it and closes on a click outside, Esc or the button again.
     fn original_fx_button(&mut self, ui: &mut egui::Ui) {
         let fx = self.edit.original_fx;
-        let mut state = String::from("Original");
+        let mut state = String::from(tr("Original"));
         let mut parts = Vec::new();
         if fx.gain_db != 0.0 {
             parts.push(format!("{:+.1} dB", fx.gain_db));
@@ -2043,9 +2050,9 @@ impl PitchApp {
         if !parts.is_empty() {
             state += &format!(" {}", parts.join(" \u{b7} "));
         }
-        let tip = "Gain and compressor (DRC) of the original track: heard whenever the original plays, and used for the \
+        let tip = tr("Gain and compressor (DRC) of the original track: heard whenever the original plays, and used for the \
                    gaps filled from it, in playback and in the export. The level meter and the waveform show it; the \
-                   spectrogram shows the original unchanged";
+                   spectrogram shows the original unchanged");
         let stay_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         let enabled = self.tracks[0].is_some();
         let copied = self.fill_copy().is_some();
@@ -2053,7 +2060,7 @@ impl PitchApp {
             let response = egui::containers::menu::MenuButton::new(rich(icons::SLIDERS, icons::GREEN, &state, ui))
                 .config(stay_open)
                 .ui(ui, |ui| {
-                    ui.label(RichText::new("Original track").strong());
+                    ui.label(RichText::new(tr("Original track")).strong());
                     self.match_button(ui);
                     self.original_fx_ui(ui);
                 })
@@ -2065,7 +2072,7 @@ impl PitchApp {
             }
             response
                 .on_hover_text(tip)
-                .on_disabled_hover_text(if copied { super::FILL_COPY_FX_NOTE.to_owned() } else { format!("{tip}. Open the original track first") });
+                .on_disabled_hover_text(if copied { tr(super::FILL_COPY_FX_NOTE).to_owned() } else { trf!("{tip}. Open the original track first", tip) });
         });
     }
 
@@ -2075,11 +2082,11 @@ impl PitchApp {
         let blocker = self.match_blocker();
         let armed = matches!(self.pick, Some(Pick::MatchFx { .. }));
         let text = if self.matching.is_some() {
-            "Matching\u{2026}"
+            tr("Matching\u{2026}")
         } else if let Some(Pick::MatchFx { start }) = self.pick {
-            if start.is_some() { "Click the end in the comparison\u{2026}" } else { "Click the start in the comparison\u{2026}" }
+            if start.is_some() { tr("Click the end in the comparison\u{2026}") } else { tr("Click the start in the comparison\u{2026}") }
         } else {
-            "Match to second track"
+            tr("Match to second track")
         };
         let label = rich(icons::GAUGE, icons::GREEN, text, ui);
         let response = popup_button(ui, label, blocker.is_none());
@@ -2087,10 +2094,10 @@ impl PitchApp {
         let response = match blocker {
             Some(why) => response.on_disabled_hover_text(why),
             None => response.on_hover_text(
-                "Click, then click the start and the end of the range in the comparison (zoom and scroll in between as \
+                tr("Click, then click the start and the end of the range in the comparison (zoom and scroll in between as \
                  needed): sets Gain, and the compressor's Threshold and Ratio if it helps, so the original's level behaves \
                  like the second track's within that range. Knee, Attack and Release are kept. A starting point to \
-                 fine-tune by ear",
+                 fine-tune by ear"),
             ),
         };
         if response.clicked() {
@@ -2108,21 +2115,21 @@ impl PitchApp {
         let small = Vec2::new(row_h, row_h);
         let group_a = |this: &mut Self, ui: &mut egui::Ui| {
             let btn = |t: &str| egui::Button::new(t).min_size(small);
-            if ui.add_enabled(this.cfg.zoom > -8, btn(icons::MINUS)).on_hover_text("Zoom out").clicked() {
+            if ui.add_enabled(this.cfg.zoom > -8, btn(icons::MINUS)).on_hover_text(tr("Zoom out")).clicked() {
                 this.zoom(-1);
             }
-            ui.label(rich(icons::RULER, icons::CYAN, "Zoom", ui))
-                .on_hover_text(format!("{} (+ / - keys, Shift+wheel)", format_step(this.step())));
-            if ui.add_enabled(this.cfg.zoom < 8, btn(icons::PLUS)).on_hover_text("Zoom in").clicked() {
+            ui.label(rich(icons::RULER, icons::CYAN, tr("Zoom"), ui))
+                .on_hover_text(trf!("{step} (+ / - keys, Shift+wheel)", step = format_step(this.step())));
+            if ui.add_enabled(this.cfg.zoom < 8, btn(icons::PLUS)).on_hover_text(tr("Zoom in")).clicked() {
                 this.zoom(1);
             }
             ui.separator();
-            if ui.add_enabled(this.cfg.brightness > 1.0, btn(icons::MINUS)).on_hover_text("Darker").clicked() {
+            if ui.add_enabled(this.cfg.brightness > 1.0, btn(icons::MINUS)).on_hover_text(tr("Darker")).clicked() {
                 this.darker();
             }
-            ui.label(rich(icons::CONTRAST, icons::YELLOW, "Brightness", ui))
+            ui.label(rich(icons::CONTRAST, icons::YELLOW, tr("Brightness"), ui))
                 .on_hover_text(format!("x{:.0} (Ctrl++ / Ctrl+-)", this.cfg.brightness));
-            if ui.add_enabled(this.cfg.brightness < 4000.0, btn(icons::PLUS)).on_hover_text("Brighter").clicked() {
+            if ui.add_enabled(this.cfg.brightness < 4000.0, btn(icons::PLUS)).on_hover_text(tr("Brighter")).clicked() {
                 this.brighter();
             }
             ui.separator();
@@ -2137,9 +2144,9 @@ impl PitchApp {
             let shown = [this.cfg.show_spectrogram, this.cfg.show_level_meter, this.cfg.show_waveform];
             let count = shown.iter().filter(|s| **s).count();
             let items = [
-                ("Spectrogram", icons::AUDIO_LINES, icons::VIOLET),
-                ("Level meter", icons::CHART_COLUMN, icons::GREEN),
-                ("Waveform", icons::AUDIO_WAVEFORM, icons::SKY),
+                (tr("Spectrogram"), icons::AUDIO_LINES, icons::VIOLET),
+                (tr("Level meter"), icons::CHART_COLUMN, icons::GREEN),
+                (tr("Waveform"), icons::AUDIO_WAVEFORM, icons::SKY),
             ];
             for (i, (label, glyph, color)) in items.into_iter().enumerate() {
                 let last = shown[i] && count == 1;
@@ -2155,9 +2162,16 @@ impl PitchApp {
                 let mut checked = shown[i];
                 let resp = ui.add_enabled(!last, egui::Checkbox::new(&mut checked, text));
                 if last {
-                    resp.on_disabled_hover_text("At least one pane must stay visible");
+                    resp.on_disabled_hover_text(tr("At least one pane must stay visible"));
                 } else {
-                    resp.on_hover_text(format!("{} the {}", if shown[i] { "Hide" } else { "Show" }, label.to_lowercase()));
+                    resp.on_hover_text(match (i, shown[i]) {
+                        (0, true) => tr("Hide the spectrogram"),
+                        (0, false) => tr("Show the spectrogram"),
+                        (1, true) => tr("Hide the level meter"),
+                        (1, false) => tr("Show the level meter"),
+                        (_, true) => tr("Hide the waveform"),
+                        (_, false) => tr("Show the waveform"),
+                    });
                 }
                 if checked != shown[i] {
                     match i {

@@ -1,5 +1,6 @@
 //! compare2's `s` search: find the offset where the two spectrograms differ least.
 
+use crate::i18n::tr;
 use crate::render::{Tracks, View};
 use crate::spectrum::{self, Column, ColumnCache};
 use rayon::prelude::*;
@@ -63,7 +64,7 @@ pub struct SearchResult {
 /// Finds how much to add to the offset (seconds), searching in steps of `step`.
 pub fn run(cache: &ColumnCache, tracks: &Tracks, view: &View, step: f64, window: usize) -> Result<SearchResult, String> {
     let (Some(a), Some(b)) = (&tracks[0], &tracks[1]) else {
-        return Err("open two tracks first".into());
+        return Err(tr("open two tracks first").into());
     };
     let fmax = view
         .fmax

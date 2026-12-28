@@ -46,8 +46,22 @@ Options, install locations and manual downloads: [docs/install.md](docs/install.
 
 [Manual](docs/manual.md) · [Install](docs/install.md) · [Configuration](docs/configuration.md) · [Project file](docs/project_file.md) · [Changelog](changelog.md)
 
+## Languages and fonts
+
+The language is set in View > Language, the font in View > Font. A font that does not support the chosen language is greyed out.
+
+| Languages | Inter + JetBrains Mono | IBM Plex | Geist | Fira | egui default | System default |
+|---|---|---|---|---|---|---|
+| English, Catalan, Czech, German, Spanish (Spain), Spanish (Latin America), French, Hungarian, Italian, Polish, Portuguese (Brazil), Romanian, Slovak, Turkish | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Russian, Ukrainian | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ |
+| Vietnamese | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ |
+| Japanese, Korean, Chinese (Simplified), Chinese (Traditional) | ✅ * | ❌ | ❌ | ❌ | ❌ | ✅ * |
+
+\* The Japanese, Korean and Chinese characters come from the bundled Noto Sans fonts.
+
 ## Credits
 
 - Inspired by compare2 from [hdaudio-tools](https://github.com/gereoffy/hdaudio-tools) by A'rpi.
 - Icons: [Lucide](https://lucide.dev)
-- Fonts: Fira Sans, Fira Code, IBM Plex, Inter, JetBrains Mono, Geist
+- Flags: [flag-icons](https://github.com/lipis/flag-icons)
+- Fonts: Fira Sans, Fira Code, IBM Plex, Inter, JetBrains Mono, Geist, Noto Sans CJK

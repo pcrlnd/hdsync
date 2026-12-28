@@ -5,8 +5,9 @@ Settings are stored in `config.toml` next to the binary. Missing keys use the de
 | Key | Description | Default |
 | --- | --- | --- |
 | `theme` | `system`, `dark` or `light` | `system` |
+| `language` | language of the UI: `en`, `ca`, `cs`, `de`, `es`, `es-419`, `fr`, `hu`, `it`, `pl`, `pt-br`, `ro`, `sk`, `tr`, `vi`, `ru`, `uk`, `ja`, `ko`, `zh-hans` or `zh-hant` | `en` |
 | `ui_scale` | UI scaling in percent: 80 to 150 in steps of 10 | `100` |
-| `font` | `inter-jetbrains`, `ibm-plex`, `geist`, `fira` (bundled font pairs), `egui` (Ubuntu and Hack) or `system` (the system's UI and monospace fonts) | `inter-jetbrains` |
+| `font` | `inter-jetbrains`, `ibm-plex`, `geist`, `fira` (bundled font pairs), `egui` (Ubuntu and Hack) or `system` (the system's UI and monospace fonts); a font without the characters of the chosen `language` is greyed out in the menu and Inter + JetBrains Mono is used meanwhile, the choice being kept | `inter-jetbrains` |
 | `icons` | Menu and button icons: `colored`, `monochrome` or `none` | `colored` |
 | `stretch_mode` | `resample`, `time-stretch` or `untouched` | `resample` |
 | `frame_based` | Frame-based editing in Untouched mode (the Frame-based button): delays and cuts move in whole frames of an AC-3, E-AC-3, AAC-LC or DTS core second track | `false` |

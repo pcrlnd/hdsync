@@ -10,6 +10,7 @@
 //! is peeked first), splits the lines, stamps every message with the moment it was read and passes it on.
 
 use crate::ffmpeg::{self, VideoInfo};
+use crate::i18n::trf;
 use crate::video;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -602,7 +603,7 @@ impl Client {
                 });
             }
         }
-        let child = cmd.spawn().map_err(|e| format!("cannot start mpv: {e}"))?;
+        let child = cmd.spawn().map_err(|e| trf!("cannot start mpv: {error}", error = e))?;
         let cleanup = (!cfg!(windows)).then(|| PathBuf::from(&name));
         let server = name.clone();
         let io = Io { connect: Box::new(move |gone| connect(&name, Instant::now() + CONNECT_TIMEOUT, gone)), child: Some(child), cleanup, quit: true };

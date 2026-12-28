@@ -210,7 +210,7 @@ fn heading_job(text: &str, ui: &egui::Ui) -> Option<LayoutJob> {
 
 /// Minimal markdown rendering for the changelog: headings, bullets, nested bullets, code spans.
 pub(super) fn changelog_ui(ui: &mut egui::Ui, text: &str, font: FontChoice) {
-    let style = CodeStyle::new(ui, font);
+    let style = CodeStyle::new(ui, font.effective(crate::i18n::current()));
     let mut first_heading = true;
     for line in text.lines() {
         if line.trim().is_empty() {

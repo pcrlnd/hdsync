@@ -7,6 +7,7 @@
 use crate::config::{Config, ExportFormat, Normalize, StretchMode};
 use crate::cut::{self, Edit, Progress};
 use crate::ffmpeg::{self, AudioStream, Tools};
+use crate::i18n::{tr, trf};
 use crate::source::SampleSource;
 use crossbeam_channel::Receiver;
 use std::io::{Read, Write};
@@ -191,14 +192,15 @@ impl ExportFormat {
         match self {
             Self::Wav => None,
             Self::Flac | Self::Aac | Self::Opus if channels > 8 => {
-                Some(format!("{} supports up to 8 channels, the second track has {channels}", self.label()))
+                Some(trf!("{format} supports up to 8 channels, the second track has {channels}", format = self.label(), channels))
             }
-            Self::Ac3 | Self::Eac3 if channels > 6 => Some(format!(
-                "{} supports up to 5.1 (6 channels), the second track has {channels}; ffmpeg would silently mix it down",
-                self.label()
+            Self::Ac3 | Self::Eac3 if channels > 6 => Some(trf!(
+                "{format} supports up to 5.1 (6 channels), the second track has {channels}; ffmpeg would silently mix it down",
+                format = self.label(),
+                channels,
             )),
             Self::Ac3 | Self::Eac3 if !layout.is_empty() && !AC3_LAYOUTS.contains(&layout) => {
-                Some(format!("{} cannot encode the channel layout {layout}", self.label()))
+                Some(trf!("{format} cannot encode the channel layout {layout}", format = self.label(), layout))
             }
             _ => None,
         }
@@ -218,10 +220,10 @@ impl ExportFormat {
     /// A note for the window when the output has another sample rate than the second track.
     pub fn rate_note(self, rate: u32) -> Option<String> {
         let out = self.output_rate(rate);
-        (out != rate).then(|| format!("{} Hz is resampled to {} kHz ({} only does {})", rate, out as f64 / 1000.0, self.label(), match self {
+        (out != rate).then(|| trf!("{rate} Hz is resampled to {khz} kHz ({format} only does {rates})", rate, khz = out as f64 / 1000.0, format = self.label(), rates = match self {
             Self::Opus => "48 kHz",
-            Self::Aac => "up to 96 kHz",
-            _ => "32, 44.1 and 48 kHz",
+            Self::Aac => tr("up to 96 kHz"),
+            _ => tr("32, 44.1 and 48 kHz"),
         }))
     }
 
@@ -399,28 +401,33 @@ pub struct GainPlan {
 /// Decides the constant gain from the measurement. Peak: target minus the measured sample peak. LUFS: target minus the
 /// integrated loudness, lowered when the true peak would get above the ceiling (no limiter). Silence: no gain.
 pub fn plan_gain(s: &Settings, m: &Measurement) -> GainPlan {
-    let silent = |what: &str| GainPlan { gain_db: 0.0, note: format!("{what}, not normalized") };
+    let silent = |note: &str| GainPlan { gain_db: 0.0, note: note.to_owned() };
     let tenth = |v: f64| format!("{}", (v * 10.0).round() / 10.0);
     match s.normalize {
         Normalize::Off => GainPlan { gain_db: 0.0, note: String::new() },
         Normalize::Peak => {
-            let (peak, unit) = (m.sample_peak, "dBFS");
+            let peak = m.sample_peak;
             if !peak.is_finite() {
-                return silent("the audio is silent");
+                return silent(tr("the audio is silent, not normalized"));
             }
             let gain = s.peak_db - peak;
-            GainPlan { gain_db: gain, note: format!("peak {peak:.1} {unit} to {} {unit} ({gain:+.1} dB)", tenth(s.peak_db)) }
+            GainPlan { gain_db: gain, note: trf!("peak {peak} dBFS to {target} dBFS ({gain} dB)", peak = format!("{peak:.1}"), target = tenth(s.peak_db), gain = format!("{gain:+.1}")) }
         }
         Normalize::Lufs => {
             if !m.integrated.is_finite() || m.integrated <= -69.95 || !m.true_peak.is_finite() {
-                return silent("the audio is silent or too short to measure");
+                return silent(tr("the audio is silent or too short to measure, not normalized"));
             }
             let mut gain = s.lufs - m.integrated;
             if m.true_peak + gain > s.tp_ceiling {
                 gain = s.tp_ceiling - m.true_peak;
                 return GainPlan {
                     gain_db: gain,
-                    note: format!("{:.1} LUFS, held back by the {} dBTP ceiling ({gain:+.1} dB)", m.integrated + gain, tenth(s.tp_ceiling)),
+                    note: trf!(
+                        "{loudness} LUFS, held back by the {ceiling} dBTP ceiling ({gain} dB)",
+                        loudness = format!("{:.1}", m.integrated + gain),
+                        ceiling = tenth(s.tp_ceiling),
+                        gain = format!("{gain:+.1}"),
+                    ),
                 };
             }
             GainPlan { gain_db: gain, note: format!("{:.1} LUFS ({gain:+.1} dB)", s.lufs) }
@@ -445,7 +452,7 @@ struct Tap<W: Write> {
 impl<W: Write> Write for Tap<W> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if data.len() % 4 != 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "partial sample"));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, tr("partial sample")));
         }
         self.buf.clear();
         for c in data.chunks_exact(4) {
@@ -598,12 +605,12 @@ impl Running {
     /// What the progress bar is about.
     pub fn label(&self) -> &'static str {
         if let Some(stage) = &self.frame_stage {
-            return crate::frame_export::STAGES[(stage.load(Ordering::Relaxed) as usize).min(crate::frame_export::STAGES.len() - 1)];
+            return tr(crate::frame_export::STAGES[(stage.load(Ordering::Relaxed) as usize).min(crate::frame_export::STAGES.len() - 1)]);
         }
         match (self.passes, self.pass.load(Ordering::Relaxed)) {
-            (1, _) => "exporting",
-            (_, 1) => "Measuring (1/2)",
-            _ => "Encoding (2/2)",
+            (1, _) => tr("exporting"),
+            (_, 1) => tr("Measuring (1/2)"),
+            _ => tr("Encoding (2/2)"),
         }
     }
 
@@ -691,7 +698,7 @@ impl Proc {
         if status.success() {
             Ok(text)
         } else {
-            let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("failed").trim().to_owned();
+            let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(tr("failed")).trim().to_owned();
             Err(format!("{}: {last}", self.name))
         }
     }
@@ -712,7 +719,7 @@ impl Read for SharedPipe {
 }
 
 pub(crate) fn spawn(name: &'static str, cmd: &mut std::process::Command) -> Result<Proc, String> {
-    cmd.spawn().map(|c| Proc::new(name, c)).map_err(|e| format!("cannot run {name}: {e}"))
+    cmd.spawn().map(|c| Proc::new(name, c)).map_err(|e| trf!("cannot run {name}: {error}", name, error = e))
 }
 
 /// The sox effects (name and arguments) that stretch and pitch the second track: Resample `speed <factor>`, Time-stretch
@@ -743,21 +750,21 @@ pub fn start(tools: &Tools, job: Job, ctx: eframe::egui::Context) -> Result<Runn
     let rate = job.stream.sample_rate;
     let channels = job.stream.channels as usize;
     if channels == 0 || rate == 0 {
-        return Err("the second track's channel count or sample rate is unknown".into());
+        return Err(tr("the second track's channel count or sample rate is unknown").into());
     }
     if let Some(grid) = job.frames {
         return start_frames(tools, job, grid, ctx);
     }
     if let Some(why) = job.settings.format.unavailable(channels, &job.stream.layout, rate) {
-        return Err(format!("cannot export as {}: {why}", job.settings.format.label()));
+        return Err(trf!("cannot export as {format}: {reason}", format = job.settings.format.label(), reason = why));
     }
     let stretch = sox_effects(job.mode, job.factor, job.edit.pitch_cents);
     let sox = match (stretch.is_empty(), &tools.sox) {
-        (false, None) => return Err("sox was not found: download it with Tools setup, or put it next to hdsync or add it to PATH".into()),
+        (false, None) => return Err(tr("sox was not found: download it with Tools setup, or put it next to hdsync or add it to PATH").into()),
         (_, sox) => sox.clone(),
     };
     if job.mode != StretchMode::Untouched && !(job.factor.is_finite() && job.factor > 0.0) {
-        return Err("the frame rates are not valid".into());
+        return Err(tr("the frame rates are not valid").into());
     }
     // The pitch keeps the length: only the stretch changes it.
     let speed = if job.mode != StretchMode::Untouched { job.factor } else { 1.0 };
@@ -783,9 +790,9 @@ pub fn start(tools: &Tools, job: Job, ctx: eframe::egui::Context) -> Result<Runn
         }
         let clips = job.settings.clips();
         let advice = match job.settings.normalize {
-            Normalize::Off => "lower the original's gain or use Peak/LUFS normalization",
-            Normalize::Peak => "lower the peak target",
-            Normalize::Lufs => "lower the true-peak ceiling",
+            Normalize::Off => tr("lower the original's gain or use Peak/LUFS normalization"),
+            Normalize::Peak => tr("lower the peak target"),
+            Normalize::Lufs => tr("lower the true-peak ceiling"),
         };
         let _ = tx.send(result.map(|(frames, note, over, out_peak)| Finished {
             seconds: frames as f64 / rate as f64,
@@ -869,13 +876,13 @@ fn run(
         } else {
             let mut cmd = ffmpeg::command(&tools.ffmpeg);
             cmd.args(measure_args(channels, layout, rate));
-            Sink::Process("ffmpeg (measuring)", cmd)
+            Sink::Process(tr("ffmpeg (measuring)"), cmd)
         };
         let r = run_pass(tools, sox, stretch, job, channels, progress, sink, 1.0)?;
         let mut m = if s.normalize == Normalize::Peak {
             Measurement { integrated: f64::NEG_INFINITY, sample_peak: to_db(r.peak as f64), true_peak: f64::NEG_INFINITY }
         } else {
-            parse_ebur128(&r.stderr).ok_or("ffmpeg (measuring): no loudness summary")?
+            parse_ebur128(&r.stderr).ok_or(tr("ffmpeg (measuring): no loudness summary"))?
         };
         // ebur128 prints one decimal, the pass knows the sample peak exactly.
         m.sample_peak = to_db(r.peak as f64);
@@ -893,7 +900,7 @@ fn run(
     let mut cmd = ffmpeg::command(&tools.ffmpeg);
     cmd.args(encoder_args(s, channels, layout, rate)).arg(&job.output);
     *encoding = true;
-    let r = run_pass(tools, sox, stretch, job, channels, progress, Sink::Process("ffmpeg (encoding)", cmd), gain)?;
+    let r = run_pass(tools, sox, stretch, job, channels, progress, Sink::Process(tr("ffmpeg (encoding)"), cmd), gain)?;
     Ok((r.frames, note, r.over, r.out_peak))
 }
 
@@ -949,7 +956,7 @@ fn run_pass(
         // A broken pipe usually means the encoder failed: report its message.
         Err(PipeError::Render(e)) => match encoder.map(Proc::finish) {
             Some(Err(enc_err)) => Err(enc_err),
-            _ => Err(format!("export: {e}")),
+            _ => Err(trf!("export: {error}", error = e)),
         },
     }
 }
@@ -989,7 +996,7 @@ pub(crate) fn pipeline<W: Write>(
     }
     dec.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut procs: Vec<Proc> = Vec::new();
-    let mut decoder = spawn("ffmpeg (decoding)", &mut dec).map_err(PipeError::Failed)?;
+    let mut decoder = spawn(tr("ffmpeg (decoding)"), &mut dec).map_err(PipeError::Failed)?;
     let dec_out = decoder.child.stdout.take().unwrap();
     procs.push(decoder);
 
@@ -1024,7 +1031,7 @@ pub(crate) fn pipeline<W: Write>(
     if let (Some((path, stream)), true) = (&job.original, job.edit.joins().iter().any(|j| j.fill_range().is_some())) {
         let mut cmd = original_decode_command(tools, path, stream, channels, &job.stream.layout, job.fill_downmix.unwrap_or(FillDownmix::Ffmpeg), Some(rate));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        match spawn("ffmpeg (decoding the original)", &mut cmd) {
+        match spawn(tr("ffmpeg (decoding the original)"), &mut cmd) {
             Ok(mut p) => {
                 // One handle goes to the cutter, one stays here so the pipe stays open until the end.
                 let out = Arc::new(Mutex::new(p.child.stdout.take().unwrap()));
@@ -1063,7 +1070,7 @@ pub(crate) fn pipeline<W: Write>(
                 }
                 if failed {
                     procs.into_iter().for_each(Proc::kill);
-                    return Err(PipeError::Failed(p.finish().err().unwrap_or_else(|| "failed".into())));
+                    return Err(PipeError::Failed(p.finish().err().unwrap_or_else(|| tr("failed").into())));
                 }
                 p.kill();
             }

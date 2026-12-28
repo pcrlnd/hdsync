@@ -7,6 +7,7 @@ use super::video_window::VideoSource;
 use super::PitchApp;
 use crate::config::VideoPlayer;
 use crate::ffmpeg::VideoInfo;
+use crate::i18n::tr;
 use crate::mpv::{self, Action, Clock, Client, Ctl, Incoming, Kind, SyncControl, Tracker};
 use crossbeam_channel::Receiver;
 use serde_json::json;
@@ -222,7 +223,7 @@ impl PitchApp {
             Some((_, None)) => {
                 if !self.mpv.missing_told {
                     self.mpv.missing_told = true;
-                    self.info("mpv was not found, using the built-in player");
+                    self.info(tr("mpv was not found, using the built-in player"));
                 }
                 Active::Builtin
             }

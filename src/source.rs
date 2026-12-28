@@ -3,6 +3,7 @@
 
 use crate::export::{self, FillDownmix};
 use crate::ffmpeg::{self, AudioStream, Tools};
+use crate::i18n::{tr, trf};
 use eframe::egui;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -243,8 +244,12 @@ impl MatchTo {
             FillDownmix::Ffmpeg => "ffmpeg",
             FillDownmix::Dolby => "Dolby",
         };
-        let kind = if self.channels > from.channels { "upmix" } else { "downmix" };
-        format!("\u{2192} {} ({how} {kind})", crate::ffmpeg::layout_label(&self.layout, self.channels))
+        let layout = crate::ffmpeg::layout_label(&self.layout, self.channels);
+        if self.channels > from.channels {
+            trf!("\u{2192} {layout} ({how} upmix)", layout, how)
+        } else {
+            trf!("\u{2192} {layout} ({how} downmix)", layout, how)
+        }
     }
 }
 
@@ -491,7 +496,7 @@ fn decode_upfront(
         Some(m) => {
             let mut first = export::original_decode_command(tools, path, stream, m.channels as usize, &m.layout, m.downmix, None);
             first.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = first.spawn().map_err(|e| format!("cannot run ffmpeg: {e}"))?;
+            let mut child = first.spawn().map_err(|e| trf!("cannot run ffmpeg: {error}", error = e))?;
             let pipe = child.stdout.take().unwrap();
             err_readers.push(stderr_thread(child.stderr.take()));
             kids.0.push(child);
@@ -505,7 +510,7 @@ fn decode_upfront(
         }
     }
     mono.args(["-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"]).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = mono.spawn().map_err(|e| format!("cannot run ffmpeg: {e}"))?;
+    let mut child = mono.spawn().map_err(|e| trf!("cannot run ffmpeg: {error}", error = e))?;
     let mut stdout = child.stdout.take().unwrap();
     err_readers.push(stderr_thread(child.stderr.take()));
     kids.0.push(child);
@@ -564,7 +569,7 @@ fn decode_upfront(
     let decoded = src.progress.done.load(Ordering::Relaxed);
     if !success && decoded == 0 {
         let _ = std::fs::remove_file(&partial);
-        let last = errors.iter().find_map(|e| e.lines().rev().find(|l| !l.trim().is_empty())).unwrap_or("ffmpeg failed");
+        let last = errors.iter().find_map(|e| e.lines().rev().find(|l| !l.trim().is_empty())).unwrap_or(tr("ffmpeg failed"));
         return Err(last.to_owned());
     }
     match out_file.map(|f| f.into_inner()) {

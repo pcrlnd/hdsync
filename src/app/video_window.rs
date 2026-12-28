@@ -8,6 +8,7 @@ use super::PitchApp;
 use crate::config::VideoDecoding;
 use crate::video::{self, Frame, Platform, Spec, Stream};
 use crate::ffmpeg::{self, VideoInfo};
+use crate::i18n::{tr, trf};
 use crossbeam_channel::Receiver;
 use eframe::egui::{self, Color32, Key, Pos2, Rect, TextureHandle, TextureOptions, Vec2, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId};
 use std::path::{Path, PathBuf};
@@ -146,7 +147,7 @@ fn video_slot_of(external: bool, has_video: [bool; 2]) -> Option<usize> {
 
 /// The text for the message bar when an external video was set.
 fn external_text(path: &Path) -> String {
-    format!("Video for the preview: {}", file_name(path))
+    trf!("Video for the preview: {file}", file = file_name(path))
 }
 
 fn file_name(path: &Path) -> String {
@@ -206,13 +207,13 @@ impl PitchApp {
     pub(super) fn video_swap(&mut self) {
         self.vid.probes.swap(0, 1);
         if self.video_close_external() {
-            self.info("The external video was closed with the swap");
+            self.info(tr("The external video was closed with the swap"));
         }
     }
 
     /// The file dialog of File > Open video for preview.
     pub(super) fn video_dialog(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Open video for the preview").add_filter("Video", super::VIDEO_EXTENSIONS).add_filter("All files", &["*"]);
+        let mut dialog = rfd::FileDialog::new().set_title(tr("Open video for the preview")).add_filter(tr("Video"), super::VIDEO_EXTENSIONS).add_filter(tr("All files"), &["*"]);
         if !self.cfg.last_dir.is_empty() && Path::new(&self.cfg.last_dir).is_dir() {
             dialog = dialog.set_directory(&self.cfg.last_dir);
         }
@@ -224,7 +225,7 @@ impl PitchApp {
     /// Probes `path` in the background; `video_poll_probes` makes it the external video when it has a picture.
     fn video_choose(&mut self, path: PathBuf) {
         let Some(tools) = self.tools.clone() else {
-            self.error("ffmpeg was not found, so files cannot be opened.");
+            self.error(tr("ffmpeg was not found, so files cannot be opened."));
             return;
         };
         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -251,7 +252,7 @@ impl PitchApp {
         self.vid.external_job = None;
         match result {
             Ok(Some(info)) => self.video_open_external(path, info),
-            Ok(None) => self.error(format!("{}: no video stream in this file", path.display())),
+            Ok(None) => self.error(trf!("{file}: no video stream in this file", file = path.display())),
             Err(e) => self.error(format!("{}: {e}", path.display())),
         }
     }
@@ -347,7 +348,7 @@ impl PitchApp {
     /// V and the View menu: switches the window on or off.
     pub(super) fn set_video_preview(&mut self, on: bool) {
         if on && !self.video_available() {
-            let text = if self.video_probing() { "Still looking for video in the open files." } else { "No open file has video." };
+            let text = if self.video_probing() { tr("Still looking for video in the open files.") } else { tr("No open file has video.") };
             self.info(text);
             return;
         }
@@ -522,7 +523,7 @@ impl PitchApp {
                     sh.loading = false;
                     rt.still = None;
                 } else if stream.error.is_some() || stream.ended {
-                    sh.error = stream.error.clone().or(Some("no picture at this time".into()));
+                    sh.error = stream.error.clone().or(Some(tr("no picture at this time").into()));
                     sh.loading = false;
                     rt.still = None;
                 }
@@ -692,8 +693,8 @@ impl PitchApp {
                 painter.image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
             let text = match (&shown.error, shown.moment) {
-                (Some(e), _) => Some(format!("No picture: {e}")),
-                (None, Some(t)) if shown.loading => Some(format!("{t:.3} s \u{b7} loading")),
+                (Some(e), _) => Some(trf!("No picture: {error}", error = e)),
+                (None, Some(t)) if shown.loading => Some(trf!("{time} s \u{b7} loading", time = format!("{t:.3}"))),
                 _ => None,
             };
             if let Some(text) = text {

@@ -6,6 +6,7 @@ use super::mpv_bridge::MpvSearch;
 use super::windows::{title_frame, window_new};
 use super::PitchApp;
 use crate::ffmpeg;
+use crate::i18n::{tr, trf};
 use crate::icons;
 use crate::tools::{self, Action, Check, Status, ToolInfo};
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -50,12 +51,12 @@ fn mpv_shown(configured: &str, search: &MpvSearch) -> String {
 
 /// The text after the decoding radios: which decoder shows the open built-in video.
 fn decoder_note(player: VideoPlayer, video_open: bool, name: Option<&str>) -> Option<String> {
-    (player == VideoPlayer::Builtin && video_open).then_some(name).flatten().map(|n| format!("now: {n}"))
+    (player == VideoPlayer::Builtin && video_open).then_some(name).flatten().map(|n| trf!("now: {name}", name = n))
 }
 
 /// The hint of the empty field.
 fn mpv_hint(search: &MpvSearch) -> &'static str {
-    if *search == MpvSearch::Searching { "searching..." } else { "not found" }
+    if *search == MpvSearch::Searching { tr("searching...") } else { tr("not found") }
 }
 
 /// The new `mpv_path` after `typed` is applied to the field that showed `shown`; `None`: nothing changes.
@@ -76,8 +77,8 @@ fn mpv_note(configured: &str, search: &MpvSearch) -> Option<String> {
     }
     match search {
         MpvSearch::Searching | MpvSearch::Found(_, true) => None,
-        MpvSearch::Found(p, false) => Some(format!("No mpv at this location, using {}", p.display())),
-        MpvSearch::Missing => Some("No mpv at this location, and none found automatically".to_owned()),
+        MpvSearch::Found(p, false) => Some(trf!("No mpv at this location, using {path}", path = p.display())),
+        MpvSearch::Missing => Some(tr("No mpv at this location, and none found automatically").to_owned()),
     }
 }
 
@@ -102,9 +103,9 @@ fn mpv_location_row(ui: &mut egui::Ui, id: egui::Id, edit: &mut Option<String>, 
     }
     let (mut choose, mut auto) = (false, false);
     let rect = ui.horizontal(|ui| {
-        choose = ui.button("Choose\u{2026}").clicked();
+        choose = ui.button(tr("Choose\u{2026}")).clicked();
         let differs = edit.as_ref().is_some_and(|e| e.trim() != shown.trim());
-        auto = ui.add_enabled(!configured.trim().is_empty() || differs, egui::Button::new("Automatic")).clicked();
+        auto = ui.add_enabled(!configured.trim().is_empty() || differs, egui::Button::new(tr("Automatic"))).clicked();
     }).response.rect;
     (choose, auto, rect)
 }
@@ -139,13 +140,13 @@ struct VideoGridOut {
 fn video_grid(ui: &mut egui::Ui, g: &VideoGridIn, edit: &mut Option<String>) -> VideoGridOut {
     let mut out = VideoGridOut { picked_player: None, picked_decoding: None, choose: false, auto: false, grid_rect: egui::Rect::NOTHING, buttons_rect: egui::Rect::NOTHING };
     let grid = egui::Grid::new("tools_video_grid").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
-        ui.label("Player");
+        ui.label(tr("Player"));
         ui.horizontal(|ui| {
             ui.set_min_width(MPV_COL_W);
             if ui.radio(g.player == VideoPlayer::Mpv, "mpv").clicked() {
                 out.picked_player = Some(VideoPlayer::Mpv);
             }
-            if ui.radio(g.player == VideoPlayer::Builtin, "Built-in").clicked() {
+            if ui.radio(g.player == VideoPlayer::Builtin, tr("Built-in")).clicked() {
                 out.picked_player = Some(VideoPlayer::Builtin);
             }
         });
@@ -155,13 +156,13 @@ fn video_grid(ui: &mut egui::Ui, g: &VideoGridIn, edit: &mut Option<String>) -> 
             ui.label("");
             ui.scope(|ui| {
                 ui.set_width(MPV_COL_W);
-                let text = icons::prefixed(icons::TRIANGLE_ALERT, "Experimental: a simple preview window, not a real player. Smooth on Windows with H.264, laggy on macOS, untested on Linux. Use mpv for a reliable preview.");
+                let text = icons::prefixed(icons::TRIANGLE_ALERT, tr("Experimental: a simple preview window, not a real player. Smooth on Windows with H.264, laggy on macOS, untested on Linux. Use mpv for a reliable preview."));
                 ui.add(egui::Label::new(RichText::new(text).small().color(icons::YELLOW)).wrap());
             });
             ui.label("");
             ui.end_row();
         }
-        ui.label("mpv location");
+        ui.label(tr("mpv location"));
         (out.choose, out.auto, out.buttons_rect) = mpv_location_row(ui, g.id, edit, g.configured, g.shown, g.hint);
         ui.end_row();
         if let Some(note) = g.note {
@@ -175,22 +176,22 @@ fn video_grid(ui: &mut egui::Ui, g: &VideoGridIn, edit: &mut Option<String>) -> 
         }
         let builtin = g.player == VideoPlayer::Builtin;
         ui.add_enabled_ui(builtin, |ui| {
-            ui.label("Decoding");
-        }).response.on_disabled_hover_text("Only for the built-in window");
+            ui.label(tr("Decoding"));
+        }).response.on_disabled_hover_text(tr("Only for the built-in window"));
         ui.add_enabled_ui(builtin, |ui| {
             ui.horizontal(|ui| {
                 ui.set_min_width(MPV_COL_W);
-                if ui.radio(g.decoding == VideoDecoding::Gpu, "Graphics card").clicked() {
+                if ui.radio(g.decoding == VideoDecoding::Gpu, tr("Graphics card")).clicked() {
                     out.picked_decoding = Some(VideoDecoding::Gpu);
                 }
-                if ui.radio(g.decoding == VideoDecoding::Cpu, "Processor").clicked() {
+                if ui.radio(g.decoding == VideoDecoding::Cpu, tr("Processor")).clicked() {
                     out.picked_decoding = Some(VideoDecoding::Cpu);
                 }
                 if let Some(note) = g.decoder_note {
                     ui.label(RichText::new(note).small().weak());
                 }
             });
-        }).response.on_disabled_hover_text("Only for the built-in window");
+        }).response.on_disabled_hover_text(tr("Only for the built-in window"));
         ui.label("");
         ui.end_row();
     });
@@ -234,13 +235,13 @@ fn spawn_check(ctx: &egui::Context) -> Option<CheckState> {
 
 fn status_cell(info: &ToolInfo) -> (&'static str, Option<Color32>) {
     match info.action {
-        Action::Install => ("not installed", Some(icons::ORANGE)),
-        Action::Update => ("update available", Some(icons::AMBER)),
-        Action::Download => ("download available", Some(icons::AMBER)),
-        Action::UpToDate => ("up to date", Some(icons::LIME)),
-        Action::Newer => ("newer than the release", None),
-        Action::Unavailable => ("no build for this system", None),
-        Action::Failed => ("could not check", Some(icons::RED)),
+        Action::Install => (tr("not installed"), Some(icons::ORANGE)),
+        Action::Update => (tr("update available"), Some(icons::AMBER)),
+        Action::Download => (tr("download available"), Some(icons::AMBER)),
+        Action::UpToDate => (tr("up to date"), Some(icons::LIME)),
+        Action::Newer => (tr("newer than the release"), None),
+        Action::Unavailable => (tr("no build for this system"), None),
+        Action::Failed => (tr("could not check"), Some(icons::RED)),
     }
 }
 
@@ -266,7 +267,7 @@ impl PitchApp {
                 }
                 None => {
                     self.show_tools = false;
-                    self.error("Cannot find the folder of hdsync to download the tools to.");
+                    self.error(tr("Cannot find the folder of hdsync to download the tools to."));
                 }
             },
         }
@@ -308,7 +309,7 @@ impl PitchApp {
                 false
             }
             Err(TryRecvError::Disconnected) => {
-                finished.push((r.names.clone(), r.names.iter().map(|_| Err("the download stopped unexpectedly".to_owned())).collect()));
+                finished.push((r.names.clone(), r.names.iter().map(|_| Err(tr("the download stopped unexpectedly").to_owned())).collect()));
                 false
             }
         });
@@ -337,12 +338,15 @@ impl PitchApp {
             self.tools = ffmpeg::locate(self.cfg.tools_mode, &self.cfg.ffmpeg_path, &self.cfg.sox_path);
         }
         if !problems.is_empty() {
-            self.error(format!("Download failed: {}", problems.join("; ")));
+            self.error(trf!("Download failed: {problems}", problems = problems.join("; ")));
         } else if !saved.is_empty() {
-            let dir = tools::tools_dir().map_or(String::new(), |d| format!(" to {}", d.display()));
-            self.info(format!("Downloaded {}{dir}", saved.join(", ")));
+            let names = saved.join(", ");
+            self.info(match tools::tools_dir() {
+                Some(d) => trf!("Downloaded {names} to {dir}", names, dir = d.display()),
+                None => trf!("Downloaded {names}", names),
+            });
         } else if cancelled {
-            self.info("Download cancelled");
+            self.info(tr("Download cancelled"));
         }
     }
 
@@ -351,11 +355,11 @@ impl PitchApp {
         self.cfg.tools_mode = mode;
         self.tools = ffmpeg::locate(mode, &self.cfg.ffmpeg_path, &self.cfg.sox_path);
         match self.tools.as_ref().and_then(|t| t.ffmpeg.parent()).map(|d| d.display().to_string()) {
-            Some(d) if !self.tools_missing() => self.info(format!("Using ffmpeg from {d}")),
+            Some(d) if !self.tools_missing() => self.info(trf!("Using ffmpeg from {dir}", dir = d)),
             _ => match mode {
-                ToolsMode::Downloaded => self.error("The tools are not downloaded yet: use Download below"),
-                ToolsMode::Manual if self.cfg.ffmpeg_path.trim().is_empty() => self.error("Tools were not found: choose the folder of ffmpeg and ffprobe below"),
-                _ => self.error("Tools were not found"),
+                ToolsMode::Downloaded => self.error(tr("The tools are not downloaded yet: use Download below")),
+                ToolsMode::Manual if self.cfg.ffmpeg_path.trim().is_empty() => self.error(tr("Tools were not found: choose the folder of ffmpeg and ffprobe below")),
+                _ => self.error(tr("Tools were not found")),
             },
         }
         self.save_config(ctx, true);
@@ -372,13 +376,13 @@ impl PitchApp {
         }
         let Some(file) = dialog.pick_file() else { return };
         if !ffmpeg::sox_works(&file) {
-            self.error(format!("{} does not run as sox", file.display()));
+            self.error(trf!("{path} does not run as sox", path = file.display()));
             return;
         }
         self.cfg.sox_path = file.to_string_lossy().into_owned();
         self.tools = ffmpeg::locate(self.cfg.tools_mode, &self.cfg.ffmpeg_path, &self.cfg.sox_path);
         self.save_config(ctx, true);
-        self.info(format!("Using sox from {}", file.display()));
+        self.info(trf!("Using sox from {path}", path = file.display()));
     }
 
     pub(super) fn tools_window_ui(&mut self, ctx: &egui::Context) {
@@ -412,7 +416,7 @@ impl PitchApp {
         let mut picked_decoding: Option<VideoDecoding> = None;
         let mut choose_mpv = false;
         let max_height = (ctx.content_rect().height() - 90.0).max(200.0);
-        window_new(ctx, icons::prefixed(icons::FILE_INPUT, "Tools setup"), true)
+        window_new(ctx, icons::prefixed(icons::FILE_INPUT, tr("Tools setup")), true)
             .collapsible(false)
             .title_frame(title_frame(ctx))
             .resizable(false)
@@ -421,40 +425,40 @@ impl PitchApp {
             .open(&mut open)
             .show(ctx, |ui| {
               egui::ScrollArea::vertical().auto_shrink([true, true]).max_height(max_height).show(ui, |ui| {
-                if ui.radio(mode == ToolsMode::Auto, "Find automatically").clicked() {
+                if ui.radio(mode == ToolsMode::Auto, tr("Find automatically")).clicked() {
                     picked_mode = Some(ToolsMode::Auto);
                 }
-                ui.label(RichText::new("Looks in the tools folder, the folder of hdsync, in PATH (and Homebrew on macOS).").small().weak());
+                ui.label(RichText::new(tr("Looks in the tools folder, the folder of hdsync, in PATH (and Homebrew on macOS).")).small().weak());
                 ui.add_space(6.0);
 
-                if ui.radio(mode == ToolsMode::Manual, "Set up manually").clicked() {
+                if ui.radio(mode == ToolsMode::Manual, tr("Set up manually")).clicked() {
                     picked_mode = Some(ToolsMode::Manual);
                 }
-                ui.label(RichText::new("Uses the ffmpeg, ffprobe and sox you choose.").small().weak());
+                ui.label(RichText::new(tr("Uses the ffmpeg, ffprobe and sox you choose.")).small().weak());
                 if mode == ToolsMode::Manual {
                     ui.add_space(2.0);
                     egui::Grid::new("tools_manual_grid").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
-                        ui.label("ffmpeg and ffprobe");
+                        ui.label(tr("ffmpeg and ffprobe"));
                         if ffmpeg_path.is_empty() {
-                            ui.label(RichText::new("not set").weak());
+                            ui.label(RichText::new(tr("not set")).weak());
                         } else {
                             ui.add(egui::Label::new(&ffmpeg_path).extend());
                         }
-                        if ui.button("Choose folder\u{2026}").clicked() {
+                        if ui.button(tr("Choose folder\u{2026}")).clicked() {
                             choose_folder = true;
                         }
                         ui.end_row();
                         ui.label("sox");
                         if sox_path.is_empty() {
-                            ui.label(RichText::new("found automatically").weak());
+                            ui.label(RichText::new(tr("found automatically")).weak());
                         } else {
                             ui.add(egui::Label::new(&sox_path).extend());
                         }
                         ui.horizontal(|ui| {
-                            if ui.button("Choose\u{2026}").clicked() {
+                            if ui.button(tr("Choose\u{2026}")).clicked() {
                                 choose_sox = true;
                             }
-                            if ui.add_enabled(!sox_path.is_empty(), egui::Button::new("Automatic")).clicked() {
+                            if ui.add_enabled(!sox_path.is_empty(), egui::Button::new(tr("Automatic"))).clicked() {
                                 sox_auto = true;
                             }
                         });
@@ -463,12 +467,12 @@ impl PitchApp {
                 }
                 ui.add_space(6.0);
 
-                if ui.radio(mode == ToolsMode::Downloaded, "Download to the tools folder").clicked() {
+                if ui.radio(mode == ToolsMode::Downloaded, tr("Download to the tools folder")).clicked() {
                     picked_mode = Some(ToolsMode::Downloaded);
                 }
                 ui.scope(|ui| {
                     ui.set_max_width(700.0);
-                    ui.label(RichText::new(format!("Downloads ffmpeg, ffprobe and sox to {tools_dir} and uses only those.")).small().weak());
+                    ui.label(RichText::new(trf!("Downloads ffmpeg, ffprobe and sox to {dir} and uses only those.", dir = tools_dir)).small().weak());
                 });
                 if mode == ToolsMode::Downloaded {
                     ui.add_space(4.0);
@@ -476,12 +480,12 @@ impl PitchApp {
                         CheckState::Checking(_) => {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label("Checking the installed and the latest versions\u{2026}");
+                                ui.label(tr("Checking the installed and the latest versions\u{2026}"));
                             });
                         }
                         CheckState::Ready(check) => {
                             egui::Grid::new("tools_grid").num_columns(4).spacing([16.0, 8.0]).striped(true).show(ui, |ui| {
-                                for h in ["Tool", "Installed", "Latest", "Status"] {
+                                for h in [tr("Tool"), tr("Installed"), tr("Latest"), tr("Status")] {
                                     ui.label(RichText::new(h).strong());
                                 }
                                 ui.end_row();
@@ -502,9 +506,9 @@ impl PitchApp {
                                         };
                                         ui.add(bar.desired_width(150.0).text(row.status.text()));
                                     } else if row.status == Status::Failed {
-                                        ui.add(egui::Label::new(RichText::new("failed").color(icons::RED)).extend());
+                                        ui.add(egui::Label::new(RichText::new(tr("failed")).color(icons::RED)).extend());
                                     } else if row.status == Status::Cancelled {
-                                        ui.add(egui::Label::new("cancelled").extend());
+                                        ui.add(egui::Label::new(tr("cancelled")).extend());
                                     } else {
                                         let (text, color) = status_cell(info);
                                         let text = match color {
@@ -532,14 +536,14 @@ impl PitchApp {
                             let any_available = (0..check.jobs.len()).any(|j| check.job_available(j));
                             let missing = check.tools.iter().any(|t| t.action == Action::Install);
                             if !win.running.is_empty() {
-                                if ui.button("Cancel").clicked() {
+                                if ui.button(tr("Cancel")).clicked() {
                                     cancel_all = true;
                                 }
                             } else if todo {
-                                if ui.button(if missing { "Download" } else { "Update" }).clicked() {
+                                if ui.button(if missing { tr("Download") } else { tr("Update") }).clicked() {
                                     start.extend((0..check.jobs.len()).filter(|&j| check.job_todo(j) && check.job_available(j) && !running_job(j)));
                                 }
-                            } else if ui.add_enabled(any_available, egui::Button::new("Download again")).clicked() {
+                            } else if ui.add_enabled(any_available, egui::Button::new(tr("Download again"))).clicked() {
                                 start.extend((0..check.jobs.len()).filter(|&j| check.job_available(j) && !running_job(j)));
                             }
                         }
@@ -548,12 +552,12 @@ impl PitchApp {
 
                 ui.add_space(6.0);
                 ui.separator();
-                ui.label(RichText::new("In use").strong());
+                ui.label(RichText::new(tr("In use")).strong());
                 egui::Grid::new("tools_in_use_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                     let rows = [
-                        ("ffmpeg", in_use.as_ref().map(|t| t.ffmpeg.display().to_string()), "not found"),
-                        ("ffprobe", in_use.as_ref().map(|t| t.ffprobe.display().to_string()), "not found"),
-                        ("sox", in_use.as_ref().and_then(|t| t.sox.as_ref()).map(|p| p.display().to_string()), "not found"),
+                        ("ffmpeg", in_use.as_ref().map(|t| t.ffmpeg.display().to_string()), tr("not found")),
+                        ("ffprobe", in_use.as_ref().map(|t| t.ffprobe.display().to_string()), tr("not found")),
+                        ("sox", in_use.as_ref().and_then(|t| t.sox.as_ref()).map(|p| p.display().to_string()), tr("not found")),
                     ];
                     for (name, path, missing) in rows {
                         ui.label(name);
@@ -567,7 +571,7 @@ impl PitchApp {
 
                 ui.add_space(6.0);
                 ui.separator();
-                ui.label(RichText::new("Video").strong());
+                ui.label(RichText::new(tr("Video")).strong());
                 let grid = VideoGridIn {
                     player,
                     decoding,
@@ -582,7 +586,7 @@ impl PitchApp {
                 (picked_player, picked_decoding, choose_mpv, mpv_auto) = (out.picked_player, out.picked_decoding, out.choose, out.auto);
                 ui.scope(|ui| {
                     ui.set_max_width(520.0);
-                    ui.label(RichText::new("mpv is optional (never downloaded): without it the built-in window shows the video. Decoding is for the built-in window only.").small().weak());
+                    ui.label(RichText::new(tr("mpv is optional (never downloaded): without it the built-in window shows the video. Decoding is for the built-in window only.")).small().weak());
                 });
               });
             });

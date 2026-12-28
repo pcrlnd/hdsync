@@ -35,6 +35,7 @@
 //! (a voice is a segment or one copy of a repeat gap, see [`Voice`]), plus fill_gain(t) times the original track.
 
 pub use crate::drc::OriginalFx;
+use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -720,17 +721,17 @@ impl Edit {
     /// `min_dist` (seconds of `u`) is the smallest distance to another cut.
     pub fn split(&mut self, t: f64, min_dist: f64, fill: GapFill) -> Result<usize, &'static str> {
         let Place::Inside(k) = self.locate(t) else {
-            return Err("Click inside a segment, not in a gap or overlap.");
+            return Err(tr("Click inside a segment, not in a gap or overlap."));
         };
         let u = t + self.offsets[k];
         let (start, end) = (self.start_u(k), self.end_u(k));
         if start.is_some_and(|s| u < s) || end.is_some_and(|e| u > e) {
-            return Err("Click inside a segment, not before the start or after the end.");
+            return Err(tr("Click inside a segment, not before the start or after the end."));
         }
         // The segment's own ends: the cut or resume point next to it, or the head or tail.
         let close = |c: Option<f64>| c.is_some_and(|c| (c - u).abs() < min_dist);
         if close(start) || close(end) {
-            return Err("Too close to another cut.");
+            return Err(tr("Too close to another cut."));
         }
         self.cuts.insert(k, u);
         self.resume.insert(k, u);
@@ -761,10 +762,10 @@ impl Edit {
     pub fn delete_segment(&mut self, k: usize, ripple: bool, source_end: f64) -> Result<f64, &'static str> {
         let n = self.len();
         if n < 2 {
-            return Err("The only segment cannot be deleted.");
+            return Err(tr("The only segment cannot be deleted."));
         }
         if k >= n {
-            return Err("No segment here to delete.");
+            return Err(tr("No segment here to delete."));
         }
         let start = self.start_u(k).unwrap_or(0.0).max(0.0);
         let end = self.end_u(k).unwrap_or(source_end);

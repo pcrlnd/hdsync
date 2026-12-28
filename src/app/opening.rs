@@ -4,6 +4,7 @@
 
 use super::{PitchApp, StreamPicker};
 use crate::ffmpeg::{self, AudioStream, Tools, VideoInfo};
+use crate::i18n::{tr, trf};
 use crate::project::{self, Project};
 use crate::source::FileId;
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -91,8 +92,8 @@ pub(super) fn file_use(has_audio: bool, has_video: bool, original_open: bool) ->
     match (has_audio, has_video, original_open) {
         (true, _, _) => FileUse::Track,
         (false, true, true) => FileUse::ExternalVideo,
-        (false, true, false) => FileUse::Refused(format!("{}; open the original first to use it as the video", ffmpeg::NO_AUDIO)),
-        (false, false, _) => FileUse::Refused(ffmpeg::NO_AUDIO.to_owned()),
+        (false, true, false) => FileUse::Refused(tr("no audio stream in this file; open the original first to use it as the video").to_owned()),
+        (false, false, _) => FileUse::Refused(tr(ffmpeg::NO_AUDIO).to_owned()),
     }
 }
 
@@ -102,7 +103,7 @@ fn probe_file(tools: &Tools, path: &Path) -> TrackResult {
         Ok(streams) => Ok(Opened::Track(Probed { path: path.to_path_buf(), id: FileId::of(path), streams })),
         Err(e) if e == ffmpeg::NO_AUDIO => match ffmpeg::probe_video_external(tools, path) {
             Ok(Some(info)) => Ok(Opened::Video(path.to_path_buf(), info)),
-            _ => Err(format!("{}: {e}", path.display())),
+            _ => Err(format!("{}: {}", path.display(), tr(ffmpeg::NO_AUDIO))),
         },
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -110,9 +111,9 @@ fn probe_file(tools: &Tools, path: &Path) -> TrackResult {
 
 /// Reads a project and probes its files. Everything is checked here, so on an error nothing is changed.
 fn load_project(tools: Option<Tools>, list: &Path) -> Result<ProjectLoad, String> {
-    let text = std::fs::read_to_string(list).map_err(|e| format!("cannot read: {e}"))?;
+    let text = std::fs::read_to_string(list).map_err(|e| trf!("cannot read: {error}", error = e))?;
     let project = project::parse(&text)?;
-    let tools = tools.ok_or("ffmpeg was not found, so files cannot be opened.")?;
+    let tools = tools.ok_or(tr("ffmpeg was not found, so files cannot be opened."))?;
     let dir = list.parent().map(Path::to_path_buf).unwrap_or_default();
     // A stored path that no longer exists: the same file name next to the project file.
     let find = |path: &Path| -> Result<PathBuf, String> {
@@ -120,15 +121,19 @@ fn load_project(tools: Option<Tools>, list: &Path) -> Result<ProjectLoad, String
             return Ok(path.to_path_buf());
         }
         let near = path.file_name().map(|n| dir.join(n));
-        near.filter(|p| p.is_file()).ok_or_else(|| format!("{} was not found", path.display()))
+        near.filter(|p| p.is_file()).ok_or_else(|| trf!("{path} was not found", path = path.display()))
     };
     let open = |path: &Path, stream: usize| -> Result<Picked, String> {
         let path = find(path)?;
-        let streams = ffmpeg::probe(&tools, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let streams = ffmpeg::probe(&tools, &path).map_err(|e| {
+            // `NO_AUDIO` stays English where it is compared.
+            let e = if e == ffmpeg::NO_AUDIO { tr(ffmpeg::NO_AUDIO).to_owned() } else { e };
+            format!("{}: {e}", path.display())
+        })?;
         let stream = streams
             .into_iter()
             .find(|s| s.audio_index == stream)
-            .ok_or_else(|| format!("{} has no audio stream {}", path.display(), stream + 1))?;
+            .ok_or_else(|| trf!("{path} has no audio stream {number}", path = path.display(), number = stream + 1))?;
         let id = FileId::of(&path);
         Ok(Picked { path, id, stream })
     };
@@ -139,13 +144,13 @@ fn load_project(tools: Option<Tools>, list: &Path) -> Result<ProjectLoad, String
         let path = find(p)?;
         match ffmpeg::probe_video_external(&tools, &path) {
             Ok(Some(info)) => Ok((path, info)),
-            Ok(None) => Err(format!("{} has no video stream", path.display())),
+            Ok(None) => Err(trf!("{path} has no video stream", path = path.display())),
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
     });
     let (video, video_error) = match video {
         Some(Ok(v)) => (Some(v), None),
-        Some(Err(e)) => (None, Some(format!("The video of the project was not opened: {e}"))),
+        Some(Err(e)) => (None, Some(trf!("The video of the project was not opened: {error}", error = e))),
         None => (None, None),
     };
     Ok(ProjectLoad { project, original, second, video, video_error })
@@ -155,7 +160,7 @@ fn load_project(tools: Option<Tools>, list: &Path) -> Result<ProjectLoad, String
 fn probe_all(tools: &Tools, paths: &[PathBuf]) -> Vec<TrackResult> {
     std::thread::scope(|s| {
         let jobs: Vec<_> = paths.iter().take(2).map(|p| s.spawn(|| probe_file(tools, p))).collect();
-        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("open thread ended unexpectedly".to_owned()))).collect()
+        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err(tr("open thread ended unexpectedly").to_owned()))).collect()
     })
 }
 
@@ -184,7 +189,7 @@ pub(super) fn plan_batch(kinds: &[Kind], cmdline: bool, original_taken: bool) ->
     let original = original_taken || plan.tracks.iter().any(|t| t.1 == 0);
     for i in (0..kinds.len()).filter(|&i| kinds[i] == Kind::VideoOnly) {
         if plan.video.is_some() || plan.refused.iter().any(|r| r.0 < i) {
-            plan.refused.push((i, "only the first video file is used for the preview".to_owned()));
+            plan.refused.push((i, tr("only the first video file is used for the preview").to_owned()));
         } else if let FileUse::Refused(e) = file_use(false, true, original) {
             plan.refused.push((i, e));
         } else {
@@ -218,7 +223,7 @@ pub(super) fn drop_slots(count: usize, original_taken: bool) -> Vec<usize> {
 
 /// The message of the status line while files are opening.
 pub(super) fn opening_text(labels: &[&str]) -> Option<String> {
-    (!labels.is_empty()).then(|| format!("Opening {}...", labels.join(", ")))
+    (!labels.is_empty()).then(|| trf!("Opening {files}...", files = labels.join(", ")))
 }
 
 fn file_label(path: &Path) -> String {
@@ -391,7 +396,7 @@ impl PitchApp {
             self.cfg.last_dir = dir.to_string_lossy().into_owned();
         }
         let Some(tools) = self.tools.clone() else {
-            self.error("ffmpeg was not found, so files cannot be opened.");
+            self.error(tr("ffmpeg was not found, so files cannot be opened."));
             return;
         };
         if self.picker.as_ref().is_some_and(|p| p.slot == slot) {
@@ -431,14 +436,14 @@ impl PitchApp {
             let result = match rx.try_recv() {
                 Ok(r) => Some(r),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("open thread ended unexpectedly".to_owned())),
+                Err(TryRecvError::Disconnected) => Some(Err(tr("open thread ended unexpectedly").to_owned())),
             };
             if let Some(result) = result {
                 let list = list.clone();
                 self.opening.project = None;
                 match result.and_then(|load| self.apply_project(load)) {
                     Ok(warning) => {
-                        self.info(format!("Opened project {}", list.display()));
+                        self.info(trf!("Opened project {path}", path = list.display()));
                         if let Some(w) = warning {
                             self.error(w);
                         }
@@ -450,7 +455,7 @@ impl PitchApp {
         self.opening.tracks.poll(|rx| match rx.try_recv() {
             Ok(r) => Some(r),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err("open thread ended unexpectedly".to_owned())),
+            Err(TryRecvError::Disconnected) => Some(Err(tr("open thread ended unexpectedly").to_owned())),
         });
         // A project that is being read goes first, and the stream picker holds the files behind it.
         loop {
@@ -477,7 +482,7 @@ impl PitchApp {
             return;
         }
         let Some(probed) = c.probed else {
-            self.error("ffmpeg was not found, so files cannot be opened.");
+            self.error(tr("ffmpeg was not found, so files cannot be opened."));
             return;
         };
         let kinds: Vec<Kind> = probed.iter().map(kind_of).collect();

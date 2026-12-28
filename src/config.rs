@@ -1,5 +1,6 @@
 //! `config.toml`, stored next to the executable.
 
+use crate::i18n::{tr, trf, Lang};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -42,14 +43,30 @@ impl FontChoice {
         Self::Egui,
         Self::System,
     ];
+
+    /// Whether the font has the characters of the language.
+    pub fn supports(self, lang: Lang) -> bool {
+        let cjk = matches!(lang, Lang::Ja | Lang::Ko | Lang::ZhHans | Lang::ZhHant);
+        match self {
+            Self::InterJetBrains | Self::System => true,
+            Self::Plex | Self::Geist | Self::Fira => !cjk && !matches!(lang, Lang::Vi | Lang::Ru | Lang::Uk),
+            Self::Egui => !cjk && lang != Lang::Vi,
+        }
+    }
+
+    /// The font that is installed for `lang`: this one, or Inter + JetBrains Mono if it lacks the language.
+    pub fn effective(self, lang: Lang) -> Self {
+        if self.supports(lang) { self } else { Self::InterJetBrains }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Fira => "Fira Sans + Fira Code",
             Self::Plex => "IBM Plex Sans + IBM Plex Mono",
             Self::InterJetBrains => "Inter + JetBrains Mono",
             Self::Geist => "Geist + Geist Mono",
-            Self::Egui => "egui default",
-            Self::System => "System default",
+            Self::Egui => tr("egui default"),
+            Self::System => tr("System default"),
         }
     }
 }
@@ -75,9 +92,17 @@ impl StretchMode {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Resample => "Resample",
-            Self::TimeStretch => "Time-stretch",
-            Self::Untouched => "Untouched",
+            Self::Resample => tr("Resample (sox speed)"),
+            Self::TimeStretch => tr("Time-stretch (sox tempo)"),
+            Self::Untouched => tr("Untouched"),
+        }
+    }
+    /// What the mode does to the audio, shown as hover text.
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Resample => tr("The audio is resampled without pitch correction, so its pitch changes in proportion to the length"),
+            Self::TimeStretch => tr("The length changes and the pitch is corrected in proportion, so the pitch stays as it was"),
+            Self::Untouched => tr("The length of the audio is not changed"),
         }
     }
 }
@@ -120,9 +145,9 @@ impl Envelope {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::Rms => "RMS level",
-            Self::Peak => "Peak level",
+            Self::Off => tr("Off"),
+            Self::Rms => tr("RMS level"),
+            Self::Peak => tr("Peak level"),
         }
     }
 }
@@ -304,6 +329,8 @@ pub const DEFAULT_MOVE_STEPS: [f64; 4] = [1.0, 10.0, 100.0, 1000.0];
 #[serde(default)]
 pub struct Config {
     pub theme: Theme,
+    /// Language of the UI (`en`, `hu`, `de`, `zh-hans`, ...; see `Lang`).
+    pub language: Lang,
     /// UI scaling in percent: 80 to 150 in steps of 10.
     pub ui_scale: u32,
     pub font: FontChoice,
@@ -452,6 +479,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: Theme::System,
+            language: Lang::En,
             ui_scale: 100,
             font: FontChoice::InterJetBrains,
             stretch_mode: StretchMode::Resample,
@@ -761,18 +789,18 @@ impl Config {
     pub fn gap_last_summary(&self) -> String {
         use crate::cut::GapMode;
         match self.gap_last {
-            None => "nothing yet".into(),
+            None => tr("nothing yet").into(),
             Some(l) => match l.mode {
-                GapMode::Repeat if l.repeats > 1 => format!("repeat ×{}, crossfade {} ms", l.repeats, l.repeat_crossfade_ms),
-                GapMode::Repeat => format!("repeat, crossfade {} ms", l.repeat_crossfade_ms),
-                GapMode::Silence => format!("silence, fade {} ms", l.fade_ms),
-                GapMode::Original => format!("fill from original, crossfade {} ms", l.crossfade_ms),
+                GapMode::Repeat if l.repeats > 1 => trf!("repeat ×{count}, crossfade {ms} ms", count = l.repeats, ms = l.repeat_crossfade_ms),
+                GapMode::Repeat => trf!("repeat, crossfade {ms} ms", ms = l.repeat_crossfade_ms),
+                GapMode::Silence => trf!("silence, fade {ms} ms", ms = l.fade_ms),
+                GapMode::Original => trf!("fill from original, crossfade {ms} ms", ms = l.crossfade_ms),
             },
         }
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = path().ok_or("cannot find the program folder")?;
+        let path = path().ok_or(tr("cannot find the program folder"))?;
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -781,6 +809,26 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fonts_without_a_language_fall_back_to_inter() {
+        use FontChoice::{Egui, Fira, Geist, InterJetBrains, Plex, System};
+        for (font, lang, supported) in [
+            (Plex, Lang::Hu, true),
+            (Plex, Lang::Ru, false),
+            (Geist, Lang::Vi, false),
+            (Fira, Lang::Uk, false),
+            (Fira, Lang::Ja, false),
+            (Egui, Lang::Ru, true),
+            (Egui, Lang::Vi, false),
+            (Egui, Lang::ZhHant, false),
+            (System, Lang::Ko, true),
+        ] {
+            assert_eq!(font.supports(lang), supported, "{font:?} {lang:?}");
+            assert_eq!(font.effective(lang), if supported { font } else { InterJetBrains }, "{font:?} {lang:?}");
+        }
+        assert!(Lang::ALL.into_iter().all(|lang| InterJetBrains.supports(lang)));
+    }
 
     #[test]
     fn fft_window_maps_to_nearest_choice() {
@@ -807,6 +855,17 @@ mod tests {
         // Missing keys (older configs) give the defaults.
         let old: Config = toml::from_str("video_preview = true").unwrap();
         assert_eq!((old.video_player, old.video_decoding), (VideoPlayer::Mpv, VideoDecoding::Gpu));
+    }
+
+    #[test]
+    fn language_round_trip_and_default() {
+        assert_eq!(toml::from_str::<Config>("").unwrap().language, Lang::En);
+        for language in Lang::ALL {
+            let c = Config { language, ..Config::default() };
+            let text = toml::to_string_pretty(&c).unwrap();
+            assert!(text.contains(&format!("language = \"{}\"", language.code())));
+            assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+        }
     }
 
     #[test]

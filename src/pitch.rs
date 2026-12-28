@@ -8,6 +8,7 @@
 //! the tracks share add up, different voices do not.
 
 use crate::config::StretchMode;
+use crate::i18n::{tr, trf};
 use crate::playback::read_resampled_part;
 use crate::render::{Tracks, View};
 use realfft::RealFftPlanner;
@@ -79,7 +80,7 @@ pub fn total_percent(cents: f64, ratio: f64) -> f64 {
 /// The text of the pitch button: the sox value in cents and the percentage compared to the resampled sound, in
 /// Resample mode also, in parentheses, the percentage compared to the second track at its own frame rate.
 pub fn button_text(mode: StretchMode, cents: f64, ratio: f64) -> String {
-    let base = format!("Pitch: {cents:+.2} / {:+.2}%", percent(cents));
+    let base = trf!("Pitch: {cents} / {percent}%", cents = format!("{cents:+.2}"), percent = format!("{:+.2}", percent(cents)));
     if mode == StretchMode::Resample { format!("{base} ({:+.2}%)", total_percent(cents, ratio)) } else { base }
 }
 
@@ -93,13 +94,20 @@ pub fn suggests_time_stretch(mode: StretchMode, cents: f64, ratio: f64) -> bool 
 pub fn hover_text(mode: StretchMode, cents: f64, ratio: f64, fps_in: &str, fps_out: &str) -> String {
     let (fps_in, fps_out) = (fps_in.trim(), fps_out.trim());
     match mode {
-        StretchMode::Resample => format!(
-            "sox pitch {cents:+.2} cents: {:+.2}% compared to the resampled sound ({fps_out} fps), {:+.2}% compared to the second track at {fps_in} fps",
-            percent(cents),
-            total_percent(cents, ratio)
+        StretchMode::Resample => trf!(
+            "sox pitch {cents} cents: {percent}% compared to the resampled sound ({fps_out} fps), {total}% compared to the second track at {fps_in} fps",
+            cents = format!("{cents:+.2}"),
+            percent = format!("{:+.2}", percent(cents)),
+            fps_out,
+            total = format!("{:+.2}", total_percent(cents, ratio)),
+            fps_in,
         ),
-        StretchMode::Untouched => format!("sox pitch {cents:+.2} cents: {:+.2}% compared to the second track", percent(cents)),
-        StretchMode::TimeStretch => "Time-stretch keeps the pitch; the pitch setting is used in Resample and Untouched mode".to_owned(),
+        StretchMode::Untouched => trf!(
+            "sox pitch {cents} cents: {percent}% compared to the second track",
+            cents = format!("{cents:+.2}"),
+            percent = format!("{:+.2}", percent(cents)),
+        ),
+        StretchMode::TimeStretch => tr("Time-stretch keeps the pitch; the pitch setting is used in Resample and Untouched mode").to_owned(),
     }
 }
 
@@ -148,7 +156,7 @@ fn frame_len(rate: u32, span: f64) -> Option<usize> {
 /// `span` seconds, spread evenly over it and overlapping by three quarters (a frame lasts as long as the longer of
 /// the two lengths). Frame `i` of the original and of the second track cover the same moment.
 pub fn frame_plan(rates: [u32; 2], span: f64) -> Result<([usize; 2], Vec<f64>), String> {
-    let too_short = || "The range is too short to measure the pitch; zoom out".to_owned();
+    let too_short = || tr("The range is too short to measure the pitch; zoom out").to_owned();
     let lens = [frame_len(rates[0], span).ok_or_else(too_short)?, frame_len(rates[1], span).ok_or_else(too_short)?];
     let dur = (0..2).map(|i| lens[i] as f64 / rates[i] as f64).fold(0.0, f64::max);
     let room = (span - dur).max(0.0);
@@ -314,13 +322,14 @@ fn measure(frames: [&[Vec<f32>]; 2], rates: [u32; 2], lens: [usize; 2]) -> Resul
     let top = FMAX.min(rates[0] as f64 / 2.0).min(rates[1] as f64 / 2.0);
     let bins = (1200.0 * (top / FMIN).log2()).floor() as usize;
     if bins < 2 * MAX_SHIFT as usize {
-        return Err("The sample rates are too low to measure the pitch".into());
+        return Err(tr("The sample rates are too low to measure the pitch").into());
     }
     let rms = |f: &[f32]| (f.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>() / f.len().max(1) as f64).sqrt();
-    for (i, who) in ["The original", "The second track"].iter().enumerate() {
+    let silent = [tr("The original is silent here; try a place with music"), tr("The second track is silent here; try a place with music")];
+    for (i, message) in silent.into_iter().enumerate() {
         let all: Vec<f32> = frames[i].iter().flatten().copied().collect();
         if rms(&all) < SILENCE_RMS as f64 {
-            return Err(format!("{who} is silent here; try a place with music"));
+            return Err(message.into());
         }
     }
     let an = [Analyzer::new(rates[0], lens[0], bins), Analyzer::new(rates[1], lens[1], bins)];
@@ -334,7 +343,7 @@ fn measure(frames: [&[Vec<f32>]; 2], rates: [u32; 2], lens: [usize; 2]) -> Resul
         used += 1;
     }
     if used == 0 {
-        return Err("No moment where both tracks are audible here; try a place with music".into());
+        return Err(tr("No moment where both tracks are audible here; try a place with music").into());
     }
     sum.iter_mut().for_each(|s| *s /= used as f64);
     Ok(judge(&sum))
@@ -345,17 +354,17 @@ fn measure(frames: [&[Vec<f32>]; 2], rates: [u32; 2], lens: [usize; 2]) -> Resul
 /// both cover the same moment. Fails when a track is silent or the peak does not stand out clearly.
 pub fn estimate(frames: [&[Vec<f32>]; 2], rates: [u32; 2], lens: [usize; 2]) -> Result<Found, String> {
     let found = measure(frames, rates, lens)?;
-    if found.is_clear() { Ok(found) } else { Err("No clear pitch difference found here: search the delay first (S), or try a place with music".into()) }
+    if found.is_clear() { Ok(found) } else { Err(tr("No clear pitch difference found here: search the delay first (S), or try a place with music").into()) }
 }
 
 /// The frames of both tracks around timeline time `center` over `span` seconds, as heard without the pitch setting
 /// (see [`run`]): their FFT lengths, rates and frames.
 fn read_frames(tracks: &Tracks, view: &View, center: f64, span: f64) -> Result<([usize; 2], [u32; 2], [Vec<Vec<f32>>; 2]), String> {
     let (Some(orig), Some(second)) = (&tracks[0], &tracks[1]) else {
-        return Err("Open two tracks first".into());
+        return Err(tr("Open two tracks first").into());
     };
     if view.mode == StretchMode::TimeStretch {
-        return Err("Pitch is not used in Time-stretch mode".into());
+        return Err(tr("Pitch is not used in Time-stretch mode").into());
     }
     let rates = [orig.rate(), second.rate()];
     let (lens, starts) = frame_plan(rates, span)?;

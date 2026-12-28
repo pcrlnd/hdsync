@@ -5,6 +5,7 @@ use crate::project;
 use crate::playback::{self, Which};
 use crate::ffmpeg::{self, AudioStream, Tools};
 use crate::history::{History, Kind as EditKind};
+use crate::i18n::{self, tr, tr_mark, trf, Lang};
 use crate::icons;
 use crate::render::{self, Renderer, View};
 use crate::pitch;
@@ -173,11 +174,11 @@ impl Pick {
     /// The hint shown while the action waits for a click.
     fn hint(self) -> &'static str {
         match self {
-            Pick::Cut => "Click where to cut (Esc cancels)",
-            Pick::Search(_) => "Click where to search (wheel: range, Esc cancels)",
-            Pick::MatchPitch => "Click where to match the pitch (wheel: range, Esc cancels)",
-            Pick::MatchFx { start: None } => "Click where the range to match starts (Esc cancels)",
-            Pick::MatchFx { start: Some(_) } => "Click where the range to match ends (Esc cancels)",
+            Pick::Cut => tr("Click where to cut (Esc cancels)"),
+            Pick::Search(_) => tr("Click where to search (wheel: range, Esc cancels)"),
+            Pick::MatchPitch => tr("Click where to match the pitch (wheel: range, Esc cancels)"),
+            Pick::MatchFx { start: None } => tr("Click where the range to match starts (Esc cancels)"),
+            Pick::MatchFx { start: Some(_) } => tr("Click where the range to match ends (Esc cancels)"),
         }
     }
 
@@ -300,9 +301,12 @@ pub struct PitchApp {
     show_update: bool,
     update: UpdateState,
     logo: Option<TextureHandle>,
+    /// The flags of View > Language in the order of `Lang::ALL`, loaded when the submenu is first opened.
+    flags: Option<Vec<TextureHandle>>,
     applied_theme: Option<Theme>,
     applied_scale: u32,
     applied_font: FontChoice,
+    applied_language: Lang,
     zoom_accum: f32,
     /// Fractional wheel notches / pinch left over for the frequency zoom beside the picture.
     freq_zoom_accum: f32,
@@ -402,7 +406,7 @@ enum UpdateState {
 
 
 /// Why the original's gain and compressor cannot be changed while the fills are copied from its frames.
-pub(super) const FILL_COPY_FX_NOTE: &str = "Not used while fills are copied from the original's frames (Copy fills)";
+pub(super) const FILL_COPY_FX_NOTE: &str = tr_mark!("Not used while fills are copied from the original's frames (Copy fills)");
 
 /// Whether opening a track the user chose resets the original's gain and compressor: when it is another file or
 /// audio stream than the one in the slot (or there was none).
@@ -430,7 +434,8 @@ impl PitchApp {
         #[cfg(target_os = "macos")]
         crate::macos_open::set_context(&cc.egui_ctx);
         let cfg = Config::load();
-        let font_problem = icons::install_fonts(&cc.egui_ctx, cfg.font);
+        i18n::set(cfg.language);
+        let font_problem = icons::install_fonts(&cc.egui_ctx, cfg.font, cfg.language);
         cc.egui_ctx.set_zoom_factor(cfg.ui_scale as f32 / 100.0);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let tools = ffmpeg::locate(cfg.tools_mode, &cfg.ffmpeg_path, &cfg.sox_path);
@@ -445,7 +450,7 @@ impl PitchApp {
                 TextureOptions::LINEAR,
             )
         });
-        let (cfg_scale, cfg_font) = (cfg.ui_scale, cfg.font);
+        let (cfg_scale, cfg_font, cfg_language) = (cfg.ui_scale, cfg.font, cfg.language);
         let mut app = Self {
             bracket_keys: vec![(Key::F, true), (Key::G, false)],
             #[cfg(debug_assertions)]
@@ -538,9 +543,11 @@ impl PitchApp {
             show_update: false,
             update: UpdateState::Idle,
             logo,
+            flags: None,
             applied_theme: None,
             applied_scale: cfg_scale,
             applied_font: cfg_font,
+            applied_language: cfg_language,
             zoom_accum: 0.0,
             freq_zoom_accum: 0.0,
             last_area: None,
@@ -744,11 +751,11 @@ impl PitchApp {
     // ---------------------------------------------------------------- files
 
     fn open_dialog(&mut self, slot: usize) {
-        let title = if slot == 0 { "Open original track" } else { "Open second track" };
+        let title = if slot == 0 { tr("Open original track") } else { tr("Open second track") };
         let mut dialog = rfd::FileDialog::new()
             .set_title(title)
-            .add_filter("Audio and video", MEDIA_EXTENSIONS)
-            .add_filter("All files", &["*"]);
+            .add_filter(tr("Audio and video"), MEDIA_EXTENSIONS)
+            .add_filter(tr("All files"), &["*"]);
         if !self.cfg.last_dir.is_empty() && Path::new(&self.cfg.last_dir).is_dir() {
             dialog = dialog.set_directory(&self.cfg.last_dir);
         }
@@ -910,7 +917,7 @@ impl PitchApp {
                 self.pos = p;
             }
         }
-        self.info(format!("Opened {} ({})", track.name, track.stream.describe()));
+        self.info(trf!("Opened {file} ({details})", file = track.name, details = track.stream.describe()));
         self.tracks[slot] = Some(track);
         self.video_probe(slot);
         if slot == 1 {
@@ -922,7 +929,7 @@ impl PitchApp {
         self.ctx.clone()
     }
 
-    /// Restores every setting except the ffmpeg path, last folder and window size.
+    /// Restores every setting except the language, ffmpeg path, last folder and window size.
     fn reset_to_defaults(&mut self) {
         let d = Config::default();
         let keep = (
@@ -930,12 +937,14 @@ impl PitchApp {
             std::mem::take(&mut self.cfg.last_dir),
             self.cfg.window_width,
             self.cfg.window_height,
+            self.cfg.language,
         );
         self.cfg = Config {
             ffmpeg_path: keep.0,
             last_dir: keep.1,
             window_width: keep.2,
             window_height: keep.3,
+            language: keep.4,
             ..d
         };
         self.shown = [true, true];
@@ -949,7 +958,7 @@ impl PitchApp {
             job.cancel.store(true, Ordering::Relaxed);
         }
         self.update_ratio();
-        self.info("Settings reset to defaults");
+        self.info(tr("Settings reset to defaults"));
     }
 
     fn close_all(&mut self) {
@@ -1024,7 +1033,7 @@ impl PitchApp {
                 }
             }
         }
-        self.info(format!("Removed {removed} cached files ({:.1} MB)", freed as f64 / 1e6));
+        self.info(trf!("Removed {count} cached files ({size} MB)", count = removed, size = format!("{:.1}", freed as f64 / 1e6)));
     }
 
     // ---------------------------------------------------------------- cutting
@@ -1100,9 +1109,9 @@ impl PitchApp {
         match self.history.undo(&current) {
             Some((edit, kind)) => {
                 self.restore_edit(edit, kind);
-                self.info(format!("Undo: {}", kind.label()));
+                self.info(trf!("Undo: {step}", step = kind.label()));
             }
-            None => self.info("Nothing to undo"),
+            None => self.info(tr("Nothing to undo")),
         }
     }
 
@@ -1111,9 +1120,9 @@ impl PitchApp {
         match self.history.redo(&current) {
             Some((edit, kind)) => {
                 self.restore_edit(edit, kind);
-                self.info(format!("Redo: {}", kind.label()));
+                self.info(trf!("Redo: {step}", step = kind.label()));
             }
-            None => self.info("Nothing to redo"),
+            None => self.info(tr("Nothing to redo")),
         }
     }
 
@@ -1182,7 +1191,7 @@ impl PitchApp {
     /// Why `pick` cannot be armed now (None: it can).
     fn pick_blocker(&self, pick: Pick) -> Option<&'static str> {
         match pick {
-            Pick::Cut => self.tracks[1].is_none().then_some("Open the second track to cut it."),
+            Pick::Cut => self.tracks[1].is_none().then_some(tr("Open the second track to cut it.")),
             Pick::Search(_) => self.search_blocker(),
             Pick::MatchPitch => self.pitch_blocker(),
             Pick::MatchFx { .. } => self.match_blocker(),
@@ -1270,7 +1279,7 @@ impl PitchApp {
                 self.gap_popup = None;
                 self.last_cut = Some(self.edit.cuts[j]);
                 self.recompute_active();
-                self.info(format!("Cut {} at {}", j + 1, canvas::format_time(t, true)));
+                self.info(trf!("Cut {number} at {time}", number = j + 1, time = canvas::format_time(t, true)));
             }
             Err(e) => self.error(e),
         }
@@ -1285,7 +1294,7 @@ impl PitchApp {
         self.record_new(EditKind::Align);
         self.offset = self.edit.offsets[self.active - 1];
         self.edit.offsets[self.active] = self.offset;
-        self.info(format!("Segment {} lined up with the one before: delay {:+.3} ms", self.active + 1, -self.offset * 1000.0));
+        self.info(trf!("Segment {number} lined up with the one before: delay {delay} ms", number = self.active + 1, delay = format!("{:+.3}", -self.offset * 1000.0)));
     }
 
     /// Backspace: jumps to the start of the segment after the last cut made, and back again.
@@ -1327,9 +1336,9 @@ impl PitchApp {
                     self.jump_back = None;
                 }
                 self.recompute_active();
-                self.info(format!("Removed the cut at {}", canvas::format_time(t, true)));
+                self.info(trf!("Removed the cut at {time}", time = canvas::format_time(t, true)));
             }
-            None => self.error("No cut at the position line."),
+            None => self.error(tr("No cut at the position line.")),
         }
     }
 
@@ -1337,13 +1346,13 @@ impl PitchApp {
     /// gives. Nothing in a gap or before the head / after the tail.
     fn delete_target(edit: &Edit, t: f64) -> Result<usize, &'static str> {
         if edit.len() < 2 {
-            return Err("The only segment cannot be deleted.");
+            return Err(tr("The only segment cannot be deleted."));
         }
         match edit.locate(t) {
-            _ if edit.outside(t) => Err("No segment here to delete."),
+            _ if edit.outside(t) => Err(tr("No segment here to delete.")),
             Place::Inside(k) => Ok(k),
             Place::Overlap { after, .. } => Ok(after),
-            Place::Gap { .. } => Err("No segment here to delete."),
+            Place::Gap { .. } => Err(tr("No segment here to delete.")),
         }
     }
 
@@ -1361,7 +1370,7 @@ impl PitchApp {
     /// `ripple`, moving the later segments earlier by its length. `mouse` is false for menu actions.
     pub(super) fn delete_segment(&mut self, ripple: bool, mouse: bool) {
         if self.tracks[1].is_none() {
-            self.error("Open the second track to cut it.");
+            self.error(tr("Open the second track to cut it."));
             return;
         }
         self.sync_edit();
@@ -1390,7 +1399,12 @@ impl PitchApp {
                 }
                 self.recompute_active();
                 let size = if length.is_finite() { format!(" ({length:.3} s)") } else { String::new() };
-                self.info(format!("Deleted segment {}{size}{}", k + 1, if ripple { " and closed the gap" } else { "" }));
+                let number = k + 1;
+                self.info(if ripple {
+                    trf!("Deleted segment {number}{size} and closed the gap", number, size)
+                } else {
+                    trf!("Deleted segment {number}{size}", number, size)
+                });
             }
             Err(e) => self.error(e),
         }
@@ -1417,9 +1431,9 @@ impl PitchApp {
         };
         if !needed {
             if which == Which::Original && self.original_waiting() {
-                self.error("The original waits for the downmix choice.");
+                self.error(tr("The original waits for the downmix choice."));
             } else {
-                self.error("Open the track to play it.");
+                self.error(tr("Open the track to play it."));
             }
             return None;
         }
@@ -1548,20 +1562,20 @@ impl PitchApp {
         }
         self.sync_edit();
         let Some(track) = self.tracks[1].as_ref() else {
-            self.error("Open the second track to export it.");
+            self.error(tr("Open the second track to export it."));
             return;
         };
         if self.original_waiting() {
-            self.error("The original waits for the downmix choice.");
+            self.error(tr("The original waits for the downmix choice."));
             return;
         }
         if self.tools.is_none() {
-            self.error("ffmpeg was not found.");
+            self.error(tr("ffmpeg was not found."));
             return;
         }
         let needs_sox = self.cfg.stretch_mode != StretchMode::Untouched || pitch::applied_cents(self.cfg.stretch_mode, self.edit.pitch_cents) != 0.0;
         if needs_sox && self.tools.as_ref().is_some_and(|t| t.sox.is_none()) {
-            self.error_download("sox was not found: download it with Tools setup, or put it next to hdsync or add it to PATH.");
+            self.error_download(tr("sox was not found: download it with Tools setup, or put it next to hdsync or add it to PATH."));
             return;
         }
         let mut settings = export::Settings::from_config(&self.cfg);
@@ -1577,11 +1591,11 @@ impl PitchApp {
         }
         self.sync_edit();
         let Some(track) = self.tracks[1].as_ref() else {
-            self.error("Open the second track to export it.");
+            self.error(tr("Open the second track to export it."));
             return;
         };
         let Some(tools) = self.tools.clone() else {
-            self.error("ffmpeg was not found.");
+            self.error(tr("ffmpeg was not found."));
             return;
         };
         let settings = self.export_settings.clone();
@@ -1592,7 +1606,7 @@ impl PitchApp {
         };
         let stem = track.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Export the cut second track")
+            .set_title(tr("Export the cut second track"))
             .add_filter(label, &[ext])
             .set_file_name(format!("{stem}_cut.{ext}"));
         if let Some(dir) = track.path.parent() {
@@ -1606,13 +1620,13 @@ impl PitchApp {
         job.settings = settings;
         let list = export::project_path(&output, &job.input);
         if let Err(e) = std::fs::write(&list, export::project_text(&job, &self.list_meta())) {
-            self.error(format!("Cannot write {}: {e}", list.display()));
+            self.error(trf!("Cannot write {file}: {error}", file = list.display(), error = e));
             return;
         }
         match export::start(&tools, job, self.ctx_handle()) {
             Ok(running) => {
                 self.show_export = false;
-                self.info(format!("Exporting to {}", output.display()));
+                self.info(trf!("Exporting to {file}", file = output.display()));
                 self.exporting = Some(running);
             }
             Err(e) => self.error(e),
@@ -1649,13 +1663,13 @@ impl PitchApp {
     pub(super) fn export_project_dialog(&mut self) {
         self.sync_edit();
         let Some(track) = self.tracks[1].as_ref() else {
-            self.error("Open the second track to write its project.");
+            self.error(tr("Open the second track to write its project."));
             return;
         };
         let default = project::project_path_for(&track.path, Path::new(""));
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Write the project")
-            .add_filter("Project", &[project::PROJECT_EXT])
+            .set_title(tr("Write the project"))
+            .add_filter(tr("Project"), &[project::PROJECT_EXT])
             .set_file_name(default.to_string_lossy().into_owned());
         if let Some(dir) = track.path.parent() {
             dialog = dialog.set_directory(dir);
@@ -1663,15 +1677,15 @@ impl PitchApp {
         let Some(path) = dialog.save_file() else { return };
         let job = self.export_job(path.clone());
         match std::fs::write(&path, export::project_text(&job, &self.list_meta())) {
-            Ok(()) => self.info(format!("Wrote project {}", path.display())),
-            Err(e) => self.error(format!("Cannot write {}: {e}", path.display())),
+            Ok(()) => self.info(trf!("Wrote project {file}", file = path.display())),
+            Err(e) => self.error(trf!("Cannot write {file}: {error}", file = path.display(), error = e)),
         }
     }
 
     // ---------------------------------------------------------------- project files
 
     pub(super) fn open_project_dialog(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Open project").add_filter("Project", &[project::PROJECT_EXT]).add_filter("All files", &["*"]);
+        let mut dialog = rfd::FileDialog::new().set_title(tr("Open project")).add_filter(tr("Project"), &[project::PROJECT_EXT]).add_filter(tr("All files"), &["*"]);
         if !self.cfg.last_dir.is_empty() && Path::new(&self.cfg.last_dir).is_dir() {
             dialog = dialog.set_directory(&self.cfg.last_dir);
         }
@@ -1703,7 +1717,7 @@ impl PitchApp {
         }
         self.refresh_sources();
         if self.tracks[1].is_none() {
-            return Err("the second track could not be opened".into());
+            return Err(tr("the second track could not be opened").into());
         }
         // Opening the second track cleared the cuts: apply the edit now that both tracks are set.
         self.cfg.stretch_mode = project.stretch_mode;
@@ -1731,7 +1745,7 @@ impl PitchApp {
                 self.ctx.request_repaint_after(Duration::from_millis(200));
                 return;
             }
-            Err(crossbeam_channel::TryRecvError::Disconnected) => Err("export thread ended unexpectedly".to_owned()),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Err(tr("export thread ended unexpectedly").to_owned()),
         };
         let output = job.output.clone();
         self.exporting = None;
@@ -1742,23 +1756,26 @@ impl PitchApp {
                 for l in &lines {
                     crate::console::log(l);
                 }
-                self.info(format!("Exported {} ({}). {}", output.display(), canvas::format_time(done.seconds, true), lines[0]));
+                self.info(trf!("Exported {file} ({time}). {summary}", file = output.display(), time = canvas::format_time(done.seconds, true), summary = lines[0]));
                 self.frame_report = Some(report);
             }
             Ok(done) => {
                 let time = canvas::format_time(done.seconds, true);
-                let mut text = format!("Exported {} ({time})", output.display());
+                let mut text = trf!("Exported {file} ({time})", file = output.display(), time);
                 if done.over > 0 {
                     let peak = 20.0 * (done.out_peak as f64).log10();
                     let n = thousands(done.over);
+                    let peak = format!("{peak:+.1}");
+                    text += ", ";
                     if done.clips {
-                        text += &format!(", {n} samples clipped (peak {peak:+.1} dBFS)");
+                        text += &trf!("{count} samples clipped (peak {peak} dBFS)", count = n, peak);
                     } else {
-                        text += &format!(", {n} samples over full scale (peak {peak:+.1} dBFS)");
+                        text += &trf!("{count} samples over full scale (peak {peak} dBFS)", count = n, peak);
                     }
                 }
                 if let Some(note) = done.note {
-                    text += &format!(", normalized: {note}");
+                    text += ", ";
+                    text += &trf!("normalized: {note}", note);
                 }
                 if done.over > 0 {
                     self.error(format!("{text}: {}", done.advice));
@@ -1766,8 +1783,8 @@ impl PitchApp {
                     self.info(text);
                 }
             }
-            Err(e) if e == "cancelled" => self.info("Export cancelled"),
-            Err(e) => self.error(format!("Export failed: {e}")),
+            Err(e) if e == "cancelled" => self.info(tr("Export cancelled")),
+            Err(e) => self.error(trf!("Export failed: {error}", error = e)),
         }
     }
 
@@ -1782,16 +1799,16 @@ impl PitchApp {
     /// Why a search cannot start now (None: it can).
     fn search_blocker(&self) -> Option<&'static str> {
         if self.tracks.iter().any(Option::is_none) {
-            return Some("Open two tracks to search for the delay.");
+            return Some(tr("Open two tracks to search for the delay."));
         }
         if self.original_waiting() {
-            return Some("The original waits for the downmix choice.");
+            return Some(tr("The original waits for the downmix choice."));
         }
         if self.searching.is_some() {
-            return Some("A search is running");
+            return Some(tr("A search is running"));
         }
         if self.pitch_matching.is_some() {
-            return Some("Matching the pitch is running");
+            return Some(tr("Matching the pitch is running"));
         }
         None
     }
@@ -1843,12 +1860,17 @@ impl PitchApp {
                     self.select_segment(self.search_segment);
                     self.record_new(EditKind::Search);
                     self.offset += delta;
-                    let mut snapped = "";
+                    let mut snapped = false;
                     if let Some(grid) = self.frames() {
                         self.offset = grid.snap_offset(self.offset);
-                        snapped = " (snapped to frames)";
+                        snapped = true;
                     }
-                    self.info(format!("Search moved the second track by {:+.3} ms{snapped}", -delta * 1000.0));
+                    let delay = format!("{:+.3}", -delta * 1000.0);
+                    self.info(if snapped {
+                        trf!("Search moved the second track by {delay} ms (snapped to frames)", delay)
+                    } else {
+                        trf!("Search moved the second track by {delay} ms", delay)
+                    });
                 }
                 Err(e) => self.error(e),
             }
@@ -1868,7 +1890,7 @@ impl PitchApp {
     /// Starts reading the frame grid of the track in `slot` (0 the original, 1 the second track) on a thread.
     fn probe_track(&self, slot: usize) -> FrameGridState {
         let Some(track) = &self.tracks[slot] else { return FrameGridState::None };
-        let Some(tools) = self.tools.clone() else { return FrameGridState::Failed("ffmpeg was not found".into()) };
+        let Some(tools) = self.tools.clone() else { return FrameGridState::Failed(tr("ffmpeg was not found").into()) };
         let (path, stream) = (track.path.clone(), track.stream.clone());
         let (tx, rx) = crossbeam_channel::bounded(1);
         let ctx = self.ctx_handle();
@@ -1917,38 +1939,38 @@ impl PitchApp {
     /// Why the fills cannot be copied from the original's frames now (None: they can, as soon as the Copy fills toggle
     /// is on). The original plays at `u = t`, so its frames have to line up with the output's.
     pub(super) fn fill_copy_blocker(&self) -> Option<String> {
-        let Some(grid) = self.frames() else { return Some("Frame-based editing is off".into()) };
+        let Some(grid) = self.frames() else { return Some(tr("Frame-based editing is off").into()) };
         let (Some(orig), Some(second)) = (self.tracks[0].as_ref(), self.tracks[1].as_ref()) else {
-            return Some("Open the original track first".into());
+            return Some(tr("Open the original track first").into());
         };
         if orig.awaiting_downmix {
-            return Some("The original waits for the downmix choice".into());
+            return Some(tr("The original waits for the downmix choice").into());
         }
         let g0 = match &self.orig_frame_grid {
             FrameGridState::Ready(g) => g,
-            FrameGridState::Probing(_) => return Some("Reading the original's frames\u{2026}".into()),
-            FrameGridState::Failed(e) => return Some(format!("The original's frames cannot be used: {e}")),
-            FrameGridState::None => return Some("Open the original track first".into()),
+            FrameGridState::Probing(_) => return Some(tr("Reading the original's frames\u{2026}").into()),
+            FrameGridState::Failed(e) => return Some(trf!("The original's frames cannot be used: {error}", error = e)),
+            FrameGridState::None => return Some(tr("Open the original track first").into()),
         };
         if g0.codec != grid.codec {
-            return Some(format!("The original is {} and the second track {}: the codecs have to be the same", frame_edit::codec_label(g0.codec), frame_edit::codec_label(grid.codec)));
+            return Some(trf!("The original is {original} and the second track {second}: the codecs have to be the same", original = frame_edit::codec_label(g0.codec), second = frame_edit::codec_label(grid.codec)));
         }
         if g0.rate != grid.rate {
-            return Some(format!("The sample rates differ (original {} Hz, second track {} Hz)", g0.rate, grid.rate));
+            return Some(trf!("The sample rates differ (original {original} Hz, second track {second} Hz)", original = g0.rate, second = grid.rate));
         }
         if g0.samples != grid.samples {
-            return Some(format!("The frame lengths differ (original {} samples, second track {})", g0.samples, grid.samples));
+            return Some(trf!("The frame lengths differ (original {original} samples, second track {second})", original = g0.samples, second = grid.samples));
         }
         // The same channels as they are: the original is not downmixed to the second track's layout.
         let (a, b) = (&orig.stream, &second.stream);
         if a.channels != b.channels || a.layout != b.layout {
-            return Some(format!("The channel layouts differ (original {}, second track {}): the original would be downmixed", crate::ffmpeg::layout_label(&a.layout, a.channels), crate::ffmpeg::layout_label(&b.layout, b.channels)));
+            return Some(trf!("The channel layouts differ (original {original}, second track {second}): the original would be downmixed", original = crate::ffmpeg::layout_label(&a.layout, a.channels), second = crate::ffmpeg::layout_label(&b.layout, b.channels)));
         }
         // Both are AAC-LC when both grids were read (the probe refuses other profiles).
         let d = grid.duration();
         let into = g0.phase.rem_euclid(d);
         if into.min(d - into) > 0.5 / g0.rate as f64 {
-            return Some(format!("The original's frames do not line up with the output's (its frames start {:.2} ms into the grid)", into * 1000.0));
+            return Some(trf!("The original's frames do not line up with the output's (its frames start {offset} ms into the grid)", offset = format!("{:.2}", into * 1000.0)));
         }
         None
     }
@@ -1981,7 +2003,7 @@ impl PitchApp {
                 self.history.record_new(EditKind::CopyFillsFromOriginal, &before);
                 self.edit.original_fx.gain_db = 0.0;
                 self.edit.original_fx.drc = false;
-                self.info("The original's gain and compressor are neutral now: its fills are copied from its frames");
+                self.info(tr("The original's gain and compressor are neutral now: its fills are copied from its frames"));
             }
         }
         self.fill_copy_was_active = active;
@@ -1997,7 +2019,7 @@ impl PitchApp {
         let moved = frame_edit::snap_edit(&mut edit, &grid);
         if edit == before {
             if announce {
-                self.info("Already on frames");
+                self.info(tr("Already on frames"));
             }
             return;
         }
@@ -2012,7 +2034,7 @@ impl PitchApp {
             }
         }
         self.recompute_active();
-        self.info(format!("Snapped to frames ({}, {:.2} ms): moved by up to {:.2} ms", frame_edit::codec_label(grid.codec), grid.duration() * 1000.0, moved * 1000.0));
+        self.info(trf!("Snapped to frames ({codec}, {frame} ms): moved by up to {moved} ms", codec = frame_edit::codec_label(grid.codec), frame = format!("{:.2}", grid.duration() * 1000.0), moved = format!("{:.2}", moved * 1000.0)));
     }
 
     /// Moves the active segment by `delta` seconds (a Shift move): in frame mode by whole frames (at least one).
@@ -2036,22 +2058,22 @@ impl PitchApp {
     /// Why "Match pitch to original" cannot run now (None: it can).
     pub(super) fn pitch_blocker(&self) -> Option<&'static str> {
         if self.frames().is_some() {
-            return Some("Pitch is not used in frame-based editing");
+            return Some(tr("Pitch is not used in frame-based editing"));
         }
         if self.cfg.stretch_mode == StretchMode::TimeStretch {
-            return Some("Pitch is not used in Time-stretch mode");
+            return Some(tr("Pitch is not used in Time-stretch mode"));
         }
         if self.tracks.iter().any(Option::is_none) {
-            return Some("Open both tracks first");
+            return Some(tr("Open both tracks first"));
         }
         if self.original_waiting() {
-            return Some("The original waits for the downmix choice");
+            return Some(tr("The original waits for the downmix choice"));
         }
         if self.searching.is_some() {
-            return Some("A search is running");
+            return Some(tr("A search is running"));
         }
         if self.pitch_matching.is_some() {
-            return Some("Matching the pitch is running");
+            return Some(tr("Matching the pitch is running"));
         }
         None
     }
@@ -2089,7 +2111,7 @@ impl PitchApp {
                 let cents = pitch::clamp_cents(found.cents);
                 self.record_new(EditKind::Pitch);
                 self.edit.pitch_cents = cents;
-                self.info(format!("Match pitch: {cents:+.2} cents ({:+.2}%)", pitch::percent(cents)));
+                self.info(trf!("Match pitch: {cents} cents ({percent}%)", cents = format!("{cents:+.2}"), percent = format!("{:+.2}", pitch::percent(cents))));
             }
             Err(e) => self.error(e),
         }
@@ -2098,19 +2120,19 @@ impl PitchApp {
     /// Why "Match to second track" cannot run now (None: it can).
     pub(super) fn match_blocker(&self) -> Option<&'static str> {
         let (Some(orig), Some(second)) = (self.tracks[0].as_ref(), self.tracks[1].as_ref()) else {
-            return Some("Open both tracks first");
+            return Some(tr("Open both tracks first"));
         };
         if orig.awaiting_downmix {
-            return Some("The original waits for the downmix choice");
+            return Some(tr("The original waits for the downmix choice"));
         }
         if self.fill_copy().is_some() {
-            return Some(FILL_COPY_FX_NOTE);
+            return Some(tr(FILL_COPY_FX_NOTE));
         }
         if [orig, second].iter().any(|t| t.progress.as_ref().is_some_and(|p| !p.is_finished())) {
-            return Some("Wait until both tracks are decoded");
+            return Some(tr("Wait until both tracks are decoded"));
         }
         if self.matching.is_some() {
-            return Some("Matching is running");
+            return Some(tr("Matching is running"));
         }
         None
     }
@@ -2180,7 +2202,7 @@ impl PitchApp {
                 Ok((text, latest)) => self.changelog = ChangelogState::Loaded { text, latest },
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    self.changelog = ChangelogState::Failed("fetch thread ended unexpectedly".to_owned());
+                    self.changelog = ChangelogState::Failed(tr("fetch thread ended unexpectedly").to_owned());
                 }
             }
         }
@@ -2192,7 +2214,7 @@ impl PitchApp {
         let result = match rx.try_recv() {
             Ok(r) => r,
             Err(crossbeam_channel::TryRecvError::Empty) => return,
-            Err(crossbeam_channel::TryRecvError::Disconnected) => Err("update thread ended unexpectedly".to_owned()),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Err(tr("update thread ended unexpectedly").to_owned()),
         };
         match result {
             Ok(path) => {
@@ -2232,15 +2254,22 @@ impl PitchApp {
         self.changelog = ChangelogState::Loading(rx);
     }
 
-    /// Applies a changed UI scale or font choice (also after "Reset to defaults").
+    /// Applies a changed UI scale, font choice (also after "Reset to defaults") or language.
     fn apply_view(&mut self, ctx: &egui::Context) {
         if self.applied_scale != self.cfg.ui_scale {
             ctx.set_zoom_factor(self.cfg.ui_scale as f32 / 100.0);
             self.applied_scale = self.cfg.ui_scale;
         }
-        if self.applied_font != self.cfg.font {
+        let language_changed = self.applied_language != self.cfg.language;
+        if language_changed {
+            self.applied_language = self.cfg.language;
+            i18n::set(self.cfg.language);
+            ctx.request_repaint();
+        }
+        // The installed fonts depend on both.
+        if language_changed || self.applied_font != self.cfg.font {
             self.applied_font = self.cfg.font;
-            if let Some(problem) = icons::install_fonts(ctx, self.cfg.font) {
+            if let Some(problem) = icons::install_fonts(ctx, self.cfg.font, self.cfg.language) {
                 self.error(problem);
             }
         }
@@ -2266,9 +2295,9 @@ impl PitchApp {
                 self.cfg.tools_mode = ToolsMode::Manual;
                 self.tools = Some(tools);
                 self.save_config(ctx, true);
-                self.info(format!("Using ffmpeg from {}", dir.display()));
+                self.info(trf!("Using ffmpeg from {folder}", folder = dir.display()));
             }
-            None => self.error(format!("No working ffmpeg and ffprobe in {}", dir.display())),
+            None => self.error(trf!("No working ffmpeg and ffprobe in {folder}", folder = dir.display())),
         }
     }
 
@@ -2286,7 +2315,7 @@ impl PitchApp {
                 if force {
                     eprintln!("cannot save config: {e}");
                 } else {
-                    self.error(format!("Cannot save config.toml: {e}"));
+                    self.error(trf!("Cannot save config.toml: {error}", error = e));
                 }
             }
             self.saved_cfg = self.cfg.clone();

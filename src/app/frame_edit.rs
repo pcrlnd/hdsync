@@ -3,6 +3,7 @@
 
 use crate::cut::Edit;
 use crate::frames::{FrameCodec, FrameGrid};
+use crate::i18n::tr;
 use crossbeam_channel::Receiver;
 
 /// The frame grid of the second track.
@@ -24,7 +25,7 @@ impl FrameGridState {
                 Ok(Ok(grid)) => *self = Self::Ready(grid),
                 Ok(Err(e)) => *self = Self::Failed(e),
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
-                Err(crossbeam_channel::TryRecvError::Disconnected) => *self = Self::Failed("reading the frames stopped unexpectedly".into()),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => *self = Self::Failed(tr("reading the frames stopped unexpectedly").into()),
             }
         }
     }

@@ -4,6 +4,7 @@ use super::canvas::{freq_span, freq_window};
 use super::{Pick, PitchApp, SearchStep};
 use crate::history::Kind as EditKind;
 use crate::config::{Envelope, PlayMode, StepUnit};
+use crate::i18n::{tr, trf};
 use crate::playback::Which;
 use eframe::egui::{self, Key};
 use std::path::PathBuf;
@@ -172,8 +173,8 @@ impl PitchApp {
             s.trim_end_matches('0').trim_end_matches('.').to_owned()
         };
         match self.cfg.step_unit {
-            StepUnit::Columns if v == 1.0 => "1 column".to_owned(),
-            StepUnit::Columns => format!("{} columns", num(v)),
+            StepUnit::Columns if v == 1.0 => tr("1 column").to_owned(),
+            StepUnit::Columns => trf!("{count} columns", count = num(v)),
             StepUnit::Ms if v >= 1000.0 => format!("{} s", num(v / 1000.0)),
             StepUnit::Ms => format!("{} ms", num(v)),
         }

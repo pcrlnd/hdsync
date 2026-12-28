@@ -1,6 +1,7 @@
 //! Finding and running ffmpeg / ffprobe.
 
 use crate::config::ToolsMode;
+use crate::i18n::{tr, tr_mark, trf};
 use crate::tools;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -210,7 +211,7 @@ pub fn codec_label(codec: &str, profile: &str) -> String {
 /// ffmpeg's layout name without the "(side)" / "(back)" / "(wide)" suffix; "N ch" if unknown.
 pub fn layout_label(layout: &str, channels: u32) -> String {
     if layout.is_empty() {
-        return format!("{channels} ch");
+        return trf!("{channels} ch", channels);
     }
     match layout.find('(') {
         Some(i) if i > 0 => layout[..i].to_owned(),
@@ -247,7 +248,7 @@ fn num(v: &Value) -> Option<f64> {
 }
 
 /// The error of `probe` for a file without audio.
-pub const NO_AUDIO: &str = "no audio stream in this file";
+pub const NO_AUDIO: &str = tr_mark!("no audio stream in this file");
 
 pub fn probe(tools: &Tools, file: &Path) -> Result<Vec<AudioStream>, String> {
     let out = command(&tools.ffprobe)
@@ -256,12 +257,12 @@ pub fn probe(tools: &Tools, file: &Path) -> Result<Vec<AudioStream>, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("cannot run ffprobe: {e}"))?;
+        .map_err(|e| trf!("cannot run ffprobe: {error}", error = e))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(err.lines().last().unwrap_or("ffprobe failed").to_owned());
+        return Err(err.lines().last().unwrap_or(tr("ffprobe failed")).to_owned());
     }
-    let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe output: {e}"))?;
+    let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| trf!("ffprobe output: {error}", error = e))?;
     let format_duration = json["format"]["duration"].as_str().and_then(|s| s.parse::<f64>().ok());
     let mut streams = Vec::new();
     for (i, s) in json["streams"].as_array().into_iter().flatten().enumerate() {
@@ -339,12 +340,12 @@ pub fn probe_video(tools: &Tools, file: &Path, audio_index: usize) -> Result<Opt
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("cannot run ffprobe: {e}"))?;
+        .map_err(|e| trf!("cannot run ffprobe: {error}", error = e))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(err.lines().last().unwrap_or("ffprobe failed").to_owned());
+        return Err(err.lines().last().unwrap_or(tr("ffprobe failed")).to_owned());
     }
-    let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe output: {e}"))?;
+    let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| trf!("ffprobe output: {error}", error = e))?;
     Ok(video_from_json(&json, audio_index))
 }
 

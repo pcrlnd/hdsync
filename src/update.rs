@@ -1,5 +1,6 @@
 //! Self-update: downloads the release asset for this platform and swaps it in.
 
+use crate::i18n::{tr, trf};
 use eframe::egui;
 use std::ffi::OsString;
 use std::fs;
@@ -186,9 +187,10 @@ fn run(target: &Target, version: &str, progress: &Progress, ctx: &egui::Context)
     let staging = target.staging();
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| {
-        format!(
-            "Cannot write to {}: the folder isn't writable ({e}). Please download the update manually.",
-            staging.parent().unwrap_or(&staging).display()
+        trf!(
+            "Cannot write to {path}: the folder isn't writable ({error}). Please download the update manually.",
+            path = staging.parent().unwrap_or(&staging).display(),
+            error = e,
         )
     })?;
     let result = install(target, version, &staging, progress, ctx);
@@ -211,7 +213,7 @@ fn install(
         Platform::Windows => install_windows(&target.exe, &file),
         Platform::Linux => install_linux(&target.exe, &file, staging),
         Platform::MacOs => {
-            let bundle = target.bundle.as_deref().ok_or("not running from an app bundle")?;
+            let bundle = target.bundle.as_deref().ok_or(tr("not running from an app bundle"))?;
             install_macos(bundle, &file, staging)
         }
     }
@@ -221,10 +223,10 @@ fn install_windows(exe: &Path, new: &Path) -> Result<PathBuf, String> {
     let old = with_suffix(exe, ".old");
     let _ = fs::remove_file(&old);
     // Windows allows renaming a running exe, but not overwriting it.
-    fs::rename(exe, &old).map_err(|e| format!("Cannot move the current exe aside: {e}"))?;
+    fs::rename(exe, &old).map_err(|e| trf!("Cannot move the current exe aside: {error}", error = e))?;
     if let Err(e) = fs::rename(new, exe) {
         let _ = fs::rename(&old, exe);
-        return Err(format!("Cannot install the new exe: {e}"));
+        return Err(trf!("Cannot install the new exe: {error}", error = e));
     }
     Ok(exe.to_path_buf())
 }
@@ -236,17 +238,17 @@ fn install_linux(exe: &Path, archive: &Path, staging: &Path) -> Result<PathBuf, 
         .arg("-C")
         .arg(staging)
         .output()
-        .map_err(|e| format!("Cannot run tar: {e}"))?;
+        .map_err(|e| trf!("Cannot run tar: {error}", error = e))?;
     if !out.status.success() {
-        return Err(format!("tar failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(trf!("tar failed: {error}", error = String::from_utf8_lossy(&out.stderr).trim()));
     }
     let new = staging.join("hdsync");
     if !new.is_file() {
-        return Err("The downloaded archive does not contain hdsync.".to_owned());
+        return Err(tr("The downloaded archive does not contain hdsync.").to_owned());
     }
-    make_executable(&new).map_err(|e| format!("Cannot set permissions: {e}"))?;
+    make_executable(&new).map_err(|e| trf!("Cannot set permissions: {error}", error = e))?;
     // Atomic replace, fine while the old binary is running.
-    fs::rename(&new, exe).map_err(|e| format!("Cannot replace {}: {e}", exe.display()))?;
+    fs::rename(&new, exe).map_err(|e| trf!("Cannot replace {path}: {error}", path = exe.display(), error = e))?;
     Ok(exe.to_path_buf())
 }
 
@@ -257,20 +259,20 @@ fn install_macos(bundle: &Path, archive: &Path, staging: &Path) -> Result<PathBu
         .arg(archive)
         .arg(staging)
         .output()
-        .map_err(|e| format!("Cannot run ditto: {e}"))?;
+        .map_err(|e| trf!("Cannot run ditto: {error}", error = e))?;
     if !out.status.success() {
-        return Err(format!("ditto failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(trf!("ditto failed: {error}", error = String::from_utf8_lossy(&out.stderr).trim()));
     }
     let new = staging.join("hdsync.app");
     if !new.join("Contents/MacOS/hdsync").is_file() {
-        return Err("The downloaded archive does not contain hdsync.app.".to_owned());
+        return Err(tr("The downloaded archive does not contain hdsync.app.").to_owned());
     }
     let old = bundle.parent().unwrap_or(Path::new(".")).join(OLD_BUNDLE);
     let _ = fs::remove_dir_all(&old);
-    fs::rename(bundle, &old).map_err(|e| format!("Cannot move the current app aside: {e}"))?;
+    fs::rename(bundle, &old).map_err(|e| trf!("Cannot move the current app aside: {error}", error = e))?;
     if let Err(e) = fs::rename(&new, bundle) {
         let _ = fs::rename(&old, bundle);
-        return Err(format!("Cannot install the new app: {e}"));
+        return Err(trf!("Cannot install the new app: {error}", error = e));
     }
     let _ = fs::remove_dir_all(&old);
     Ok(bundle.to_path_buf())
@@ -295,38 +297,38 @@ fn download(url: &str, dest: &Path, version: &str, progress: &Progress, ctx: &eg
         .http_status_as_error(false)
         .build()
         .into();
-    let mut resp = agent.get(url).call().map_err(|e| format!("Download failed: {e}"))?;
+    let mut resp = agent.get(url).call().map_err(|e| trf!("Download failed: {error}", error = e))?;
     let status = resp.status().as_u16();
     if status == 404 {
-        return Err(format!("The {version} release isn't published yet. Try again later."));
+        return Err(trf!("The {version} release isn't published yet. Try again later.", version));
     }
     if status != 200 {
-        return Err(format!("Download failed: HTTP {status}"));
+        return Err(trf!("Download failed: HTTP {status}", status));
     }
     progress.total.store(resp.body().content_length().unwrap_or(0), Ordering::Relaxed);
     let mut reader = resp.body_mut().with_config().limit(MAX_DOWNLOAD).reader();
-    let mut out = fs::File::create(dest).map_err(|e| format!("Cannot create {}: {e}", dest.display()))?;
+    let mut out = fs::File::create(dest).map_err(|e| trf!("Cannot create {path}: {error}", path = dest.display(), error = e))?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut last_repaint = Instant::now();
     loop {
         if progress.cancel.load(Ordering::Relaxed) {
-            return Err("Update cancelled.".to_owned());
+            return Err(tr("Update cancelled.").to_owned());
         }
-        let n = reader.read(&mut buf).map_err(|e| format!("Download failed: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| trf!("Download failed: {error}", error = e))?;
         if n == 0 {
             break;
         }
-        out.write_all(&buf[..n]).map_err(|e| format!("Cannot write the update: {e}"))?;
+        out.write_all(&buf[..n]).map_err(|e| trf!("Cannot write the update: {error}", error = e))?;
         progress.done.fetch_add(n as u64, Ordering::Relaxed);
         if last_repaint.elapsed() > Duration::from_millis(100) {
             ctx.request_repaint();
             last_repaint = Instant::now();
         }
     }
-    out.flush().map_err(|e| format!("Cannot write the update: {e}"))?;
+    out.flush().map_err(|e| trf!("Cannot write the update: {error}", error = e))?;
     let total = progress.total.load(Ordering::Relaxed);
     if total != 0 && progress.done.load(Ordering::Relaxed) != total {
-        return Err("Download failed: the file was incomplete.".to_owned());
+        return Err(tr("Download failed: the file was incomplete.").to_owned());
     }
     Ok(())
 }

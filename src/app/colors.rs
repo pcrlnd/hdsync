@@ -2,6 +2,7 @@
 
 use super::PitchApp;
 use crate::config::{ColorScheme, Rgb};
+use crate::i18n::tr;
 use crate::icons;
 use eframe::egui::ecolor::{hsv_from_rgb, rgb_from_hsv};
 use eframe::egui::{self, Align, Color32, Layout, Mesh, Pos2, RichText, Sense, Shape, Stroke, Vec2};
@@ -96,7 +97,7 @@ impl PitchApp {
             return;
         }
         let mut open = true;
-        super::windows::window_new(ctx, icons::prefixed(icons::PALETTE, "Custom colors"), true)
+        super::windows::window_new(ctx, icons::prefixed(icons::PALETTE, tr("Custom colors")), true)
             .collapsible(false)
             .title_frame(super::windows::title_frame(ctx))
             .resizable(false)
@@ -105,7 +106,7 @@ impl PitchApp {
                 ui.horizontal_top(|ui| {
                     let cfg = &mut self.cfg;
                     let rgbs = [&mut cfg.custom_original, &mut cfg.custom_overlap, &mut cfg.custom_second];
-                    let headings = ["Original", "Overlap", "Second track"];
+                    let headings = [tr("Original"), tr("Overlap"), tr("Second track")];
                     for ((rgb, hsv), heading) in rgbs.into_iter().zip(self.custom_hsv.iter_mut()).zip(headings) {
                         ui.allocate_ui_with_layout(Vec2::new(WHEEL + 4.0, 0.0), Layout::top_down(Align::Center), |ui| {
                             ui.set_width(WHEEL + 4.0);

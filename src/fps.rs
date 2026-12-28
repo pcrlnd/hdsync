@@ -1,5 +1,7 @@
 //! Frame rate presets and parsing for the stretch factor.
 
+use crate::i18n::trf;
+
 pub struct Preset {
     pub name: &'static str,
     pub value: &'static str,
@@ -41,10 +43,14 @@ pub fn warning(text: &str) -> Option<String> {
         if (value - rounded).abs() < 1e-9 {
             let exact_value: f64 = num / 1001.0;
             let drift_ms = (exact_value / rounded - 1.0).abs() * 7200.0 * 1000.0;
-            return Some(format!(
-                "{rounded} is not the same as {exact} ({exact_value:.9}...). \
-                 Over 2 hours the difference adds up to about {drift_ms:.0} ms. \
-                 Use {exact} for NTSC material."
+            return Some(trf!(
+                "{rounded} is not the same as {exact} ({value}...). \
+                 Over 2 hours the difference adds up to about {drift} ms. \
+                 Use {exact} for NTSC material.",
+                rounded,
+                exact,
+                value = format!("{exact_value:.9}"),
+                drift = format!("{drift_ms:.0}"),
             ));
         }
     }

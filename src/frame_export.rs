@@ -22,6 +22,7 @@
 use crate::cut::{Edit, Progress};
 use crate::export::{self, Job, PipeError, Proc, spawn};
 use crate::ffmpeg::{self, Tools};
+use crate::i18n::{tr, tr_mark, trf};
 use crate::frames::{AdtsHeader, DolbyHeader, DtsField, DtsHeader, FrameAction, FrameCodec, FillSource, FrameGrid, dts_layout, parse_adts, parse_dolby, parse_dts, plan_spans, plan_with_fills, set_bits, split_frames};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -53,14 +54,14 @@ fn encoder_delay(codec: FrameCodec) -> i64 {
 const QUIET_DB: f64 = -90.0;
 
 /// The stages of the export, as the progress bar labels them (the index is stored in the stage counter).
-pub const STAGES: [&str; 4] = ["Reading the frames", "Looking for a quiet first frame", "Encoding the changed frames", "Writing"];
+pub const STAGES: [&str; 4] = [tr_mark!("Reading the frames"), tr_mark!("Looking for a quiet first frame"), tr_mark!("Encoding the changed frames"), tr_mark!("Writing")];
 pub const STAGE_READING: u32 = 0;
 pub const STAGE_QUIET: u32 = 1;
 pub const STAGE_ENCODING: u32 = 2;
 pub const STAGE_WRITING: u32 = 3;
 
 /// The note for AC-3 and E-AC-3, and for DTS whose source has embedded dynamic range coefficients.
-pub const DRC_NOTE: &str = "Re-encoded frames carry no DRC (ffmpeg cannot write it)";
+pub const DRC_NOTE: &str = tr_mark!("Re-encoded frames carry no DRC (ffmpeg cannot write it)");
 
 // ------------------------------------------------------------------------------------------------ report
 
@@ -99,34 +100,52 @@ impl Report {
     /// The lines of the result (for the log and the message).
     pub fn lines(&self) -> Vec<String> {
         let pct = |n: usize| if self.total == 0 { 0.0 } else { 100.0 * n as f64 / self.total as f64 };
-        let from_original = if self.fill_lines.is_empty() { String::new() } else { format!(", {} copied from the original ({:.1}%)", self.copied_original, pct(self.copied_original)) };
-        let mut v = vec![format!(
-            "Frame-based export: {} frames, {} copied ({:.1}%){from_original}, {} re-encoded ({:.1}%)",
-            self.total,
-            self.copied,
-            pct(self.copied),
-            self.encoded,
-            pct(self.encoded)
-        )];
+        let (total, copied, encoded) = (self.total, self.copied, self.encoded);
+        let copied_pct = format!("{:.1}", pct(copied));
+        let encoded_pct = format!("{:.1}", pct(encoded));
+        let mut v = vec![if self.fill_lines.is_empty() {
+            trf!(
+                "Frame-based export: {total} frames, {copied} copied ({copied_pct}%), {encoded} re-encoded ({encoded_pct}%)",
+                total,
+                copied,
+                copied_pct,
+                encoded,
+                encoded_pct,
+            )
+        } else {
+            trf!(
+                "Frame-based export: {total} frames, {copied} copied ({copied_pct}%), {original} copied from the original ({original_pct}%), {encoded} re-encoded ({encoded_pct}%)",
+                total,
+                copied,
+                copied_pct,
+                original = self.copied_original,
+                original_pct = format!("{:.1}", pct(self.copied_original)),
+                encoded,
+                encoded_pct,
+            )
+        }];
         v.extend(self.fill_lines.iter().cloned());
         v.push(match &self.first {
-            FirstFrame::AsPlanned => "First frame: copied as planned".to_owned(),
-            FirstFrame::Replaced { frame, peak_db, quiet } => format!(
-                "First frame: frame {frame} of the file ({}, peak {})",
-                if *quiet { "quiet" } else { "the quietest there is" },
-                if peak_db.is_finite() { format!("{peak_db:.1} dBFS") } else { "digital silence".to_owned() }
-            ),
+            FirstFrame::AsPlanned => tr("First frame: copied as planned").to_owned(),
+            FirstFrame::Replaced { frame, peak_db, quiet } => {
+                let peak = if peak_db.is_finite() { format!("{peak_db:.1} dBFS") } else { tr("digital silence").to_owned() };
+                if *quiet {
+                    trf!("First frame: frame {frame} of the file (quiet, peak {peak})", frame, peak)
+                } else {
+                    trf!("First frame: frame {frame} of the file (the quietest there is, peak {peak})", frame, peak)
+                }
+            }
         });
         if self.encoded == 0 {
-            v.push("No frame was encoded".to_owned());
+            v.push(tr("No frame was encoded").to_owned());
         } else if self.diffs.is_empty() {
-            v.push(if matches!(self.codec, FrameCodec::Aac | FrameCodec::Dts) { "Headers of the encoded frames are identical".to_owned() } else { "Headers identical except DRC".to_owned() });
+            v.push(if matches!(self.codec, FrameCodec::Aac | FrameCodec::Dts) { tr("Headers of the encoded frames are identical").to_owned() } else { tr("Headers identical except DRC").to_owned() });
         } else {
-            v.push("Header differences of the encoded frames (source -> encoded):".to_owned());
+            v.push(tr("Header differences of the encoded frames (source -> encoded):").to_owned());
             v.extend(self.diffs.iter().map(|d| format!("  {d}")));
         }
         if self.drc_note && self.encoded > 0 {
-            v.push(DRC_NOTE.to_owned());
+            v.push(tr(DRC_NOTE).to_owned());
         }
         v
     }
@@ -161,7 +180,7 @@ fn extract(tools: &Tools, input: &Path, stream: &ffmpeg::AudioStream, codec: Fra
     cmd.args(["-nostdin", "-hide_banner", "-v", "error", "-y", "-i"]).arg(input);
     cmd.args(["-map", &format!("0:a:{}", stream.audio_index), "-vn", "-sn", "-dn", "-c", "copy", "-f", codec.muxer()]).arg(dest);
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut p = spawn("ffmpeg (reading the frames)", &mut cmd)?;
+    let mut p = spawn(tr("ffmpeg (reading the frames)"), &mut cmd)?;
     loop {
         if progress.cancel.load(Ordering::Relaxed) {
             p.kill();
@@ -172,7 +191,7 @@ fn extract(tools: &Tools, input: &Path, stream: &ffmpeg::AudioStream, codec: Fra
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
             Err(e) => {
                 p.kill();
-                return Err(format!("ffmpeg (reading the frames): {e}"));
+                return Err(trf!("ffmpeg (reading the frames): {error}", error = e));
             }
         }
     }
@@ -222,7 +241,7 @@ fn find_quiet_frame(tools: &Tools, job: &Job, grid: &FrameGrid, frames: usize, p
     cmd.args(["-nostdin", "-hide_banner", "-v", "error", "-drc_scale", "0", "-i"]).arg(&job.input);
     cmd.args(["-map", &format!("0:a:{}", job.stream.audio_index), "-vn", "-sn", "-dn", "-c:a", "pcm_f32le", "-f", "f32le", "-"]);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut p = spawn("ffmpeg (decoding)", &mut cmd)?;
+    let mut p = spawn(tr("ffmpeg (decoding)"), &mut cmd)?;
     let mut out = p.child.stdout.take().unwrap();
 
     let mut slots: Vec<Slot> = Vec::new();
@@ -257,7 +276,7 @@ fn find_quiet_frame(tools: &Tools, job: &Job, grid: &FrameGrid, frames: usize, p
             p.kill();
             return Err("cancelled".into());
         }
-        let n = out.read(&mut buf[filled..]).map_err(|e| format!("ffmpeg (decoding): {e}"))?;
+        let n = out.read(&mut buf[filled..]).map_err(|e| trf!("ffmpeg (decoding): {error}", error = e))?;
         if n == 0 {
             break;
         }
@@ -324,7 +343,7 @@ fn find_quiet_frame(tools: &Tools, job: &Job, grid: &FrameGrid, frames: usize, p
     if let Some(q) = found {
         return Ok(q);
     }
-    best.map(|(_, frame, peak)| Quiet { frame, peak, quiet: false }).ok_or_else(|| "The second track has no frame to start the export with".to_owned())
+    best.map(|(_, frame, peak)| Quiet { frame, peak, quiet: false }).ok_or_else(|| tr("The second track has no frame to start the export with").to_owned())
 }
 
 // ------------------------------------------------------------------------------------------------ encoder settings
@@ -441,7 +460,7 @@ fn encoder_spec(job: &Job, grid: &FrameGrid, data: &[u8], frames: &[(usize, usiz
     let bytes = &data[at..at + len];
     let (bitrate, model) = match grid.codec {
         FrameCodec::Ac3 | FrameCodec::Eac3 => {
-            let h = parse_dolby(bytes).ok_or("Cannot read a frame header of the second track")?;
+            let h = parse_dolby(bytes).ok_or(tr("Cannot read a frame header of the second track"))?;
             let bitrate = match h.bitrate_kbps {
                 Some(kbps) if !h.eac3 => kbps as u64 * 1000,
                 _ => h.frame_len as u64 * 8 * h.sample_rate as u64 / h.samples as u64,
@@ -449,13 +468,13 @@ fn encoder_spec(job: &Job, grid: &FrameGrid, data: &[u8], frames: &[(usize, usiz
             (bitrate, Model::Dolby(h))
         }
         FrameCodec::Aac => {
-            let h = parse_adts(bytes).ok_or("Cannot read a frame header of the second track")?;
+            let h = parse_adts(bytes).ok_or(tr("Cannot read a frame header of the second track"))?;
             let total: usize = frames.iter().map(|f| f.1).sum();
             let seconds = frames.len() as f64 * grid.duration();
             ((total as f64 * 8.0 / seconds).round() as u64, Model::Adts(h))
         }
         FrameCodec::Dts => {
-            let h = parse_dts(bytes).ok_or("Cannot read a frame header of the second track")?;
+            let h = parse_dts(bytes).ok_or(tr("Cannot read a frame header of the second track"))?;
             // ffmpeg's frame size is the bit rate * 512 / rate bits rounded up to a multiple of 32 bits: the bit rate
             // of the largest frame of a whole number of 32 bit words that fits the source's frame (the rest is padded).
             let bits = (h.frame_len / 4 * 32) as u64;
@@ -465,7 +484,7 @@ fn encoder_spec(job: &Job, grid: &FrameGrid, data: &[u8], frames: &[(usize, usiz
     let mut layout = job.stream.layout.clone();
     if let Model::Dts(h) = &model {
         // ffmpeg's encoder takes exactly these layouts (the source's own, as the decoder gives it).
-        layout = dts_layout(h.get(DtsField::Amode), h.get(DtsField::Lff) != 0).ok_or("this DTS channel arrangement cannot be encoded")?.to_owned();
+        layout = dts_layout(h.get(DtsField::Amode), h.get(DtsField::Lff) != 0).ok_or(tr("this DTS channel arrangement cannot be encoded"))?.to_owned();
     }
     Ok(EncoderSpec { codec: grid.codec, rate: grid.rate, channels: job.stream.channels as usize, layout, bitrate, model })
 }
@@ -516,10 +535,10 @@ impl SpanSink {
     fn start_window(&mut self, i: usize) -> std::io::Result<()> {
         let mut cmd = ffmpeg::command(&self.ffmpeg);
         cmd.args(&self.windows[i].args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| std::io::Error::other(format!("cannot run ffmpeg (encoding): {e}")))?;
+        let mut child = cmd.spawn().map_err(|e| std::io::Error::other(trf!("cannot run ffmpeg (encoding): {error}", error = e)))?;
         let stdin = child.stdin.take();
         let mut stdout = child.stdout.take().unwrap();
-        let proc = Proc::new("ffmpeg (encoding)", child);
+        let proc = Proc::new(tr("ffmpeg (encoding)"), child);
         let reader = std::thread::spawn(move || {
             let mut v = Vec::new();
             let _ = stdout.read_to_end(&mut v);
@@ -558,7 +577,7 @@ impl SpanSink {
         let State::Live(mut live) = std::mem::replace(&mut self.states[i], State::Done(Vec::new())) else { return Ok(()) };
         drop(live.stdin.take());
         live.proc.finish_text().map_err(std::io::Error::other)?;
-        let data = live.reader.join().map_err(|_| std::io::Error::other("ffmpeg (encoding): reading its output failed"))?;
+        let data = live.reader.join().map_err(|_| std::io::Error::other(tr("ffmpeg (encoding): reading its output failed")))?;
         self.states[i] = State::Done(data);
         Ok(())
     }
@@ -607,7 +626,7 @@ impl SpanSink {
         for st in std::mem::take(&mut self.states) {
             match st {
                 State::Done(d) => out.push(d),
-                _ => return Err(std::io::Error::other("an encoder did not finish")),
+                _ => return Err(std::io::Error::other(tr("an encoder did not finish"))),
             }
         }
         Ok(out)
@@ -618,7 +637,7 @@ impl Write for SpanSink {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         let fs = self.channels * 4;
         if !data.len().is_multiple_of(fs) {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "partial sample frame"));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, tr("partial sample frame")));
         }
         if self.n < self.first_len {
             let upto = ((self.first_len - self.n) as usize * fs).min(data.len());
@@ -706,7 +725,7 @@ fn check_dts_size(src: &DtsHeader, enc: &DtsHeader) -> Result<(), String> {
     if enc.frame_len == src.frame_len {
         Ok(())
     } else {
-        Err(format!("an encoded frame has {} bytes, the source's have {}: the bit rate of the stream would change", enc.frame_len, src.frame_len))
+        Err(trf!("an encoded frame has {bytes} bytes, the source's have {expected}: the bit rate of the stream would change", bytes = enc.frame_len, expected = src.frame_len))
     }
 }
 
@@ -731,12 +750,12 @@ fn check_dts_size(src: &DtsHeader, enc: &DtsHeader) -> Result<(), String> {
 /// There is no header CRC to recompute: frames with one (CPF set) are refused, since CPF also adds CRC words to the
 /// audio header, the side information and the end of each subframe, which ffmpeg does not write.
 fn patch_dts_frame(src: &DtsHeader, frame: &[u8]) -> Result<Vec<u8>, String> {
-    let enc = parse_dts(frame).ok_or("the encoder wrote a frame without a readable header")?;
+    let enc = parse_dts(frame).ok_or(tr("the encoder wrote a frame without a readable header"))?;
     if enc.crc_present() {
-        return Err("the encoder wrote a frame with CRC words".into());
+        return Err(tr("the encoder wrote a frame with CRC words").into());
     }
     if enc.frame_len > frame.len() || enc.frame_len > src.frame_len || src.frame_len - enc.frame_len >= 4 {
-        return Err(format!("an encoded frame has {} bytes, the source's have {}: the bit rate of the stream would change", enc.frame_len, src.frame_len));
+        return Err(trf!("an encoded frame has {bytes} bytes, the source's have {expected}: the bit rate of the stream would change", bytes = enc.frame_len, expected = src.frame_len));
     }
     let mut out = frame[..enc.frame_len].to_vec();
     out.resize(src.frame_len, 0);
@@ -756,7 +775,7 @@ fn patch_dts_frame(src: &DtsHeader, frame: &[u8]) -> Result<Vec<u8>, String> {
 /// The frame sizes of an AC-3 or E-AC-3 stream stay the source's (else its bit rate would change).
 fn check_size(src: &DolbyHeader, enc: &DolbyHeader) -> Result<(), String> {
     let same = enc.frame_len == src.frame_len || (!src.eac3 && src.fscod == 1 && enc.bitrate_kbps == src.bitrate_kbps);
-    if same { Ok(()) } else { Err(format!("an encoded frame has {} bytes, the source's have {}: the bit rate of the stream would change", enc.frame_len, src.frame_len)) }
+    if same { Ok(()) } else { Err(trf!("an encoded frame has {bytes} bytes, the source's have {expected}: the bit rate of the stream would change", bytes = enc.frame_len, expected = src.frame_len)) }
 }
 
 // ------------------------------------------------------------------------------------------------ copied fills
@@ -773,9 +792,9 @@ fn kbps_text(kbps: f64) -> String {
 fn fill_differences(codec: FrameCodec, orig: &[u8], second: &[u8], kbps: (f64, f64)) -> Vec<String> {
     let mut out = Vec::new();
     if (kbps.0 - kbps.1).abs() > 0.005 * kbps.0.max(kbps.1) {
-        out.push(format!("{} vs {}", kbps_text(kbps.0), kbps_text(kbps.1)));
+        out.push(trf!("{a} vs {b}", a = kbps_text(kbps.0), b = kbps_text(kbps.1)));
     }
-    let vs = |name: &str, a: &str, b: &str| format!("{name} {a} vs {b}");
+    let vs = |name: &str, a: &str, b: &str| trf!("{name} {a} vs {b}", name, a, b);
     match codec {
         FrameCodec::Ac3 | FrameCodec::Eac3 => {
             if let (Some(o), Some(s)) = (parse_dolby(orig), parse_dolby(second)) {
@@ -814,12 +833,12 @@ fn average_kbps(frames: &[(usize, usize)], d: f64) -> f64 {
 /// The report lines about the fills copied from the original.
 fn fill_report(copied: usize, codec: FrameCodec, differences: &[String]) -> Vec<String> {
     if copied == 0 {
-        return vec!["Fills copied from the original: no frame could be copied (a fill needs room between its crossfades, and the original's gain and compressor must be neutral)".to_owned()];
+        return vec![tr("Fills copied from the original: no frame could be copied (a fill needs room between its crossfades, and the original's gain and compressor must be neutral)").to_owned()];
     }
     if differences.is_empty() {
-        return vec![format!("Fills copied from the original: its frames have the same bit rate and header fields as the second track's ({})", codec_name(codec))];
+        return vec![trf!("Fills copied from the original: its frames have the same bit rate and header fields as the second track's ({codec})", codec = codec_name(codec))];
     }
-    vec![format!("Fills copied from the original (original vs second track): {} (allowed; decoders switch per frame)", differences.join(", "))]
+    vec![trf!("Fills copied from the original (original vs second track): {differences} (allowed; decoders switch per frame)", differences = differences.join(", "))]
 }
 
 fn codec_name(codec: FrameCodec) -> &'static str {
@@ -838,12 +857,12 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
     let rate = job.stream.sample_rate;
     let channels = job.stream.channels as usize;
     if grid.rate != rate || channels == 0 {
-        return Err("the frame grid does not belong to the second track".into());
+        return Err(tr("the frame grid does not belong to the second track").into());
     }
     if !export::sox_effects(job.mode, job.factor, job.edit.pitch_cents).is_empty() {
-        return Err("a frame-based export keeps the audio as it is: no stretching or pitch".into());
+        return Err(tr("a frame-based export keeps the audio as it is: no stretching or pitch").into());
     }
-    let len = job.duration.or(job.stream.duration).ok_or("the length of the second track is unknown")?;
+    let len = job.duration.or(job.stream.duration).ok_or(tr("the length of the second track is unknown"))?;
     let edit = &job.edit;
     // As the normal export knows the length: the end of the last segment, at its offset.
     let end = edit.tail.map_or(len, |t| t.min(len)) - edit.offsets.last().copied().unwrap_or(0.0);
@@ -853,12 +872,12 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
     let tmp = Scratch { path: with_suffix(&job.output, ".hdsync-frames.tmp") };
     let part = Scratch { path: with_suffix(&job.output, ".part") };
     extract(tools, &job.input, &job.stream, grid.codec, &tmp.path, progress)?;
-    let file = std::fs::File::open(&tmp.path).map_err(|e| format!("cannot read {}: {e}", tmp.path.display()))?;
+    let file = std::fs::File::open(&tmp.path).map_err(|e| trf!("cannot read {path}: {error}", path = tmp.path.display(), error = e))?;
     // SAFETY: the file is our own scratch file, which nothing else writes while it is mapped.
-    let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot read {}: {e}", tmp.path.display()))?;
+    let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| trf!("cannot read {path}: {error}", path = tmp.path.display(), error = e))?;
     let frames = split_frames(grid.codec, &map);
     if frames.len() <= grid.lead {
-        return Err("Cannot read the frames of the second track".into());
+        return Err(tr("Cannot read the frames of the second track").into());
     }
 
     // The original's frames, for the fills copied from it.
@@ -866,24 +885,24 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
     let orig_map = match (&job.fill_grid, &job.original) {
         (Some(fg), Some((path, stream))) => {
             if fg.codec != grid.codec {
-                return Err("the original's frames are not of the second track's codec".into());
+                return Err(tr("the original's frames are not of the second track's codec").into());
             }
             extract(tools, path, stream, fg.codec, &orig_tmp.path, progress)?;
-            let f = std::fs::File::open(&orig_tmp.path).map_err(|e| format!("cannot read {}: {e}", orig_tmp.path.display()))?;
+            let f = std::fs::File::open(&orig_tmp.path).map_err(|e| trf!("cannot read {path}: {error}", path = orig_tmp.path.display(), error = e))?;
             // SAFETY: the file is our own scratch file, which nothing else writes while it is mapped.
-            Some(unsafe { memmap2::Mmap::map(&f) }.map_err(|e| format!("cannot read {}: {e}", orig_tmp.path.display()))?)
+            Some(unsafe { memmap2::Mmap::map(&f) }.map_err(|e| trf!("cannot read {path}: {error}", path = orig_tmp.path.display(), error = e))?)
         }
         _ => None,
     };
     let orig_frames = orig_map.as_ref().map(|m| split_frames(grid.codec, m)).unwrap_or_default();
     if orig_map.is_some() && orig_frames.len() <= job.fill_grid.map_or(0, |g| g.lead) {
-        return Err("Cannot read the frames of the original".into());
+        return Err(tr("Cannot read the frames of the original").into());
     }
     let fills = job.fill_grid.filter(|_| orig_map.is_some()).map(|g| FillSource { grid: g, frames: orig_frames.len() });
     let mut actions = plan_with_fills(edit, grid, frames.len(), end, fills);
     let total = actions.len();
     if total == 0 {
-        return Err("there is nothing to export".into());
+        return Err(tr("there is nothing to export").into());
     }
 
     // The first frame: silence is not encoded but taken from the file, so its header is the stream's first.
@@ -925,7 +944,7 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
             Err(PipeError::Render(e)) => return Err(e.to_string()),
         }
         if matches!(first, FirstFrame::Replaced { .. }) && sink.first_peak > 1e-6 {
-            return Err(format!("the start of the export is not silent (peak {:.1} dBFS), so its first frame cannot come from the file", to_db(sink.first_peak)));
+            return Err(trf!("the start of the export is not silent (peak {peak} dBFS), so its first frame cannot come from the file", peak = format!("{:.1}", to_db(sink.first_peak))));
         }
         outputs = sink.finish().map_err(|e| e.to_string())?;
         for (i, &(s0, s1)) in spans.iter().enumerate() {
@@ -933,14 +952,14 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
             let encoded = split_frames(grid.codec, out);
             let want = PRE_ROLL + (s1 - s0);
             if encoded.len() < want || encoded.len() > want + 4 {
-                return Err(format!("the encoder made {} frames for the frames {s0} to {}, expected {want} or a few more", encoded.len(), s1 - 1));
+                return Err(trf!("the encoder made {made} frames for the frames {first} to {last}, expected {want} or a few more", made = encoded.len(), first = s0, last = s1 - 1, want));
             }
             let mut run = encoded[PRE_ROLL..want].to_vec();
             let mut patched: Option<Vec<u8>> = None;
             match &specs[i].model {
                 Model::Dolby(src) => {
                     for &(at, l) in &run {
-                        let enc = parse_dolby(&out[at..at + l]).ok_or("the encoder wrote a frame without a readable header")?;
+                        let enc = parse_dolby(&out[at..at + l]).ok_or(tr("the encoder wrote a frame without a readable header"))?;
                         check_size(src, &enc)?;
                         for (field, a, b) in dolby_diffs(src, &enc) {
                             *diffs.entry(format!("{field}: {a} -> {b}")).or_default() += 1;
@@ -949,7 +968,7 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
                 }
                 Model::Adts(src) => {
                     for &(at, l) in &run {
-                        let enc = parse_adts(&out[at..at + l]).ok_or("the encoder wrote a frame without a readable header")?;
+                        let enc = parse_adts(&out[at..at + l]).ok_or(tr("the encoder wrote a frame without a readable header"))?;
                         for (field, a, b) in adts_diffs(src, &enc) {
                             *diffs.entry(format!("{field}: {a} -> {b}")).or_default() += 1;
                         }
@@ -959,7 +978,7 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
                     let (mut fixed, mut spans_of_fixed) = (Vec::new(), Vec::new());
                     for &(at, l) in &run {
                         let frame = patch_dts_frame(src, &out[at..at + l])?;
-                        let enc = parse_dts(&frame).ok_or("the encoder wrote a frame without a readable header")?;
+                        let enc = parse_dts(&frame).ok_or(tr("the encoder wrote a frame without a readable header"))?;
                         check_dts_size(src, &enc)?;
                         for (field, a, b) in dts_diffs(src, &enc) {
                             *diffs.entry(format!("{field}: {a} -> {b}")).or_default() += 1;
@@ -980,7 +999,7 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
 
     // The stream.
     stage.store(STAGE_WRITING, Ordering::Relaxed);
-    let mut w = std::io::BufWriter::new(std::fs::File::create(&part.path).map_err(|e| format!("cannot write {}: {e}", part.path.display()))?);
+    let mut w = std::io::BufWriter::new(std::fs::File::create(&part.path).map_err(|e| trf!("cannot write {path}: {error}", path = part.path.display(), error = e))?);
     let mut next = vec![0usize; spans.len()];
     let mut span = 0usize;
     let (mut copied, mut copied_original, mut encoded) = (0usize, 0usize, 0usize);
@@ -1006,13 +1025,13 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
                 &outputs[span][at..at + l]
             }
         };
-        w.write_all(bytes).map_err(|e| format!("cannot write {}: {e}", part.path.display()))?;
+        w.write_all(bytes).map_err(|e| trf!("cannot write {path}: {error}", path = part.path.display(), error = e))?;
     }
-    w.flush().map_err(|e| format!("cannot write {}: {e}", part.path.display()))?;
+    w.flush().map_err(|e| trf!("cannot write {path}: {error}", path = part.path.display(), error = e))?;
     drop(w);
-    std::fs::rename(&part.path, &job.output).map_err(|e| format!("cannot write {}: {e}", job.output.display()))?;
+    std::fs::rename(&part.path, &job.output).map_err(|e| trf!("cannot write {path}: {error}", path = job.output.display(), error = e))?;
 
-    let mut diffs: Vec<String> = diffs.into_iter().map(|(k, n)| format!("{k} ({n} frames)")).collect();
+    let mut diffs: Vec<String> = diffs.into_iter().map(|(k, n)| trf!("{difference} ({count} frames)", difference = k, count = n)).collect();
     diffs.sort();
     let drc_note = match grid.codec {
         FrameCodec::Ac3 | FrameCodec::Eac3 => true,

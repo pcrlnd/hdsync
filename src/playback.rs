@@ -6,6 +6,7 @@
 use crate::config::StretchMode;
 use crate::cut::{Edit, Voice};
 use crate::drc::GainCurve;
+use crate::i18n::{tr, trf};
 use crate::source::SampleSource;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender};
@@ -830,8 +831,8 @@ fn buffer_frames(rate: u32, reported: &cpal::SupportedBufferSize) -> u32 {
 impl Player {
     pub fn open() -> Result<Self, String> {
         let host = cpal::default_host();
-        let device = host.default_output_device().ok_or("no audio output device")?;
-        let config = device.default_output_config().map_err(|e| format!("audio output: {e}"))?;
+        let device = host.default_output_device().ok_or(tr("no audio output device"))?;
+        let config = device.default_output_config().map_err(|e| trf!("audio output: {error}", error = e))?;
         // On Windows a larger buffer first; the default when that cannot be opened.
         let sizes: &[Option<u32>] = if cfg!(windows) { &[Some(buffer_frames(config.sample_rate(), config.buffer_size())), None] } else { &[None] };
         let mut last = String::new();
@@ -858,9 +859,9 @@ impl Player {
             cpal::SampleFormat::I32 => build::<i32>(device, config, core),
             cpal::SampleFormat::U16 => build::<u16>(device, config, core),
             cpal::SampleFormat::F64 => build::<f64>(device, config, core),
-            f => return Err(format!("unsupported audio output format {f}")),
+            f => return Err(trf!("unsupported audio output format {format}", format = f)),
         }?;
-        stream.play().map_err(|e| format!("audio output: {e}"))?;
+        stream.play().map_err(|e| trf!("audio output: {error}", error = e))?;
         Ok(Self { _stream: stream, control })
     }
 }
@@ -931,7 +932,7 @@ where
             move |e| eprintln!("audio output: {e} (at {:.3} s)", base.elapsed().as_secs_f64()),
             None,
         )
-        .map_err(|e| format!("audio output: {e}"))
+        .map_err(|e| trf!("audio output: {error}", error = e))
 }
 
 #[cfg(test)]
