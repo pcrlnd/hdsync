@@ -2,6 +2,7 @@
 - View > Language: the program is available in Hungarian, German, Spanish (Spain and Latin America), Catalan, French, Italian, Polish, Czech, Slovak, Portuguese (Brazil), Romanian, Turkish, Vietnamese, Russian, Ukrainian, Japanese, Korean, Simplified Chinese and Traditional Chinese besides English (the default), and the menu shows a flag next to each language; it changes at once, without a restart; saved in the config (`language`) and kept by Reset to defaults; the command-line help, project files and the changelog stay in English
 - View > Font: a font without the characters of the chosen language is greyed out and Inter + JetBrains Mono is used meanwhile, your choice being kept; Japanese, Korean and Chinese are shown with bundled Noto Sans CJK subsets (the system's CJK font covers other characters, e.g. in file names), and the Language menu scrolls when the window is low; the README has a table of which font supports which language
 - the stretch modes are called Resample (sox speed), Time-stretch (sox tempo) and Untouched, and each has a tooltip that says what happens to the length and the pitch
+- new developer script `startbuild.py`: starts the release build on GitHub (or follows the one already running), shows its jobs and steps live, and restarts failed jobs and those GitHub found no free machine for
 
 # hdsync 0.23.0 - 2026.12.21.:
 - frame-based editing: while C waits for a click, the cut line under the mouse is drawn where the cut will really be, on the second track's frame boundary, not at the mouse
