@@ -535,7 +535,7 @@ impl SpanSink {
     fn start_window(&mut self, i: usize) -> std::io::Result<()> {
         let mut cmd = ffmpeg::command(&self.ffmpeg);
         cmd.args(&self.windows[i].args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| std::io::Error::other(trf!("cannot run ffmpeg (encoding): {error}", error = e)))?;
+        let mut child = export::own_group(&mut cmd).spawn().map_err(|e| std::io::Error::other(trf!("cannot run ffmpeg (encoding): {error}", error = e)))?;
         let stdin = child.stdin.take();
         let mut stdout = child.stdout.take().unwrap();
         let proc = Proc::new(tr("ffmpeg (encoding)"), child);
@@ -870,7 +870,6 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
 
     stage.store(STAGE_READING, Ordering::Relaxed);
     let tmp = Scratch { path: with_suffix(&job.output, ".hdsync-frames.tmp") };
-    let part = Scratch { path: with_suffix(&job.output, ".part") };
     extract(tools, &job.input, &job.stream, grid.codec, &tmp.path, progress)?;
     let file = std::fs::File::open(&tmp.path).map_err(|e| trf!("cannot read {path}: {error}", path = tmp.path.display(), error = e))?;
     // SAFETY: the file is our own scratch file, which nothing else writes while it is mapped.
@@ -999,11 +998,15 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
 
     // The stream.
     stage.store(STAGE_WRITING, Ordering::Relaxed);
-    let mut w = std::io::BufWriter::new(std::fs::File::create(&part.path).map_err(|e| trf!("cannot write {path}: {error}", path = part.path.display(), error = e))?);
+    let part = export::create_temporary(&job.output).map_err(|e| trf!("cannot write {path}: {error}", path = job.output.display(), error = e))?;
+    let mut w = std::io::BufWriter::new(std::fs::File::create(&part.0).map_err(|e| trf!("cannot write {path}: {error}", path = part.0.display(), error = e))?);
     let mut next = vec![0usize; spans.len()];
     let mut span = 0usize;
     let (mut copied, mut copied_original, mut encoded) = (0usize, 0usize, 0usize);
     for (m, action) in actions.iter().enumerate() {
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
         let bytes: &[u8] = match action {
             FrameAction::Copy(i) => {
                 copied += 1;
@@ -1025,11 +1028,14 @@ pub fn run(tools: &Tools, job: &Job, grid: &FrameGrid, progress: &Progress, stag
                 &outputs[span][at..at + l]
             }
         };
-        w.write_all(bytes).map_err(|e| trf!("cannot write {path}: {error}", path = part.path.display(), error = e))?;
+        w.write_all(bytes).map_err(|e| trf!("cannot write {path}: {error}", path = part.0.display(), error = e))?;
     }
-    w.flush().map_err(|e| trf!("cannot write {path}: {error}", path = part.path.display(), error = e))?;
+    w.flush().map_err(|e| trf!("cannot write {path}: {error}", path = part.0.display(), error = e))?;
     drop(w);
-    std::fs::rename(&part.path, &job.output).map_err(|e| trf!("cannot write {path}: {error}", path = job.output.display(), error = e))?;
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    part.rename_over(&job.output)?;
 
     let mut diffs: Vec<String> = diffs.into_iter().map(|(k, n)| trf!("{difference} ({count} frames)", difference = k, count = n)).collect();
     diffs.sort();
@@ -1292,7 +1298,7 @@ mod tests {
         for l in report.lines() {
             println!("{}: {l}", case.name);
         }
-        assert!(!dir.join(format!("out.{}.part", grid.codec.extension())).exists());
+        assert!(!dir.join(format!("out.{}.hdsync-part", grid.codec.extension())).exists());
         assert!(!dir.join(format!("out.{}.hdsync-frames.tmp", grid.codec.extension())).exists());
 
         // The frames.
@@ -1627,7 +1633,7 @@ mod tests {
         for l in report.lines() {
             println!("{l}");
         }
-        assert!(!dir.join("out.ac3.hdsync-orig-frames.tmp").exists() && !dir.join("out.ac3.hdsync-frames.tmp").exists() && !dir.join("out.ac3.part").exists());
+        assert!(!dir.join("out.ac3.hdsync-orig-frames.tmp").exists() && !dir.join("out.ac3.hdsync-frames.tmp").exists() && !dir.join("out.ac3.hdsync-part").exists());
 
         let (sb, ob, out_b) = (std::fs::read(&second).unwrap(), std::fs::read(&original).unwrap(), std::fs::read(&out).unwrap());
         let (sf, of, out_f) = (split_frames(grid.codec, &sb), split_frames(grid.codec, &ob), split_frames(grid.codec, &out_b));

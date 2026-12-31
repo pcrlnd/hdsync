@@ -2,6 +2,7 @@
 //! file's identity for the cache name, reading a project) runs on a background thread, and the window only polls
 //! the results here. See `Queue` for the order and replacement rules.
 
+use super::pending::{Pending, Replace};
 use super::{PitchApp, StreamPicker};
 use crate::ffmpeg::{self, AudioStream, Tools, VideoInfo};
 use crate::i18n::{tr, trf};
@@ -199,6 +200,11 @@ pub(super) fn plan_batch(kinds: &[Kind], cmdline: bool, original_taken: bool) ->
     plan
 }
 
+/// Whether a file of the batch goes to the second track.
+fn replaces_second(plan: &Plan) -> bool {
+    plan.tracks.iter().any(|t| t.1 == 1)
+}
+
 /// An already known result, as a job result.
 fn ready(result: TrackResult) -> Receiver<TrackResult> {
     let (tx, rx) = crossbeam_channel::bounded(1);
@@ -321,7 +327,6 @@ impl<P, R> Queue<P, R> {
         self.jobs.clear();
     }
 
-    #[cfg(any(test, debug_assertions))]
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty()
     }
@@ -338,7 +343,6 @@ pub(super) struct Opening {
 }
 
 impl Opening {
-    #[cfg(debug_assertions)]
     pub fn busy(&self) -> bool {
         !self.tracks.is_empty() || self.project.is_some() || !self.classify.is_empty()
     }
@@ -420,7 +424,8 @@ impl PitchApp {
 
     /// Called every frame: applies what the background threads finished.
     pub(super) fn poll_opening(&mut self) {
-        while let Some((_, rx)) = self.opening.classify.front() {
+        // While a question is open the results wait in their channels.
+        while self.pending.is_none() && let Some((_, rx)) = self.opening.classify.front() {
             match rx.try_recv() {
                 Ok(c) => {
                     self.opening.classify.pop_front();
@@ -432,6 +437,9 @@ impl PitchApp {
                 }
             }
         }
+        if self.pending.is_some() {
+            return;
+        }
         if let Some((list, rx)) = &self.opening.project {
             let result = match rx.try_recv() {
                 Ok(r) => Some(r),
@@ -441,13 +449,8 @@ impl PitchApp {
             if let Some(result) = result {
                 let list = list.clone();
                 self.opening.project = None;
-                match result.and_then(|load| self.apply_project(load)) {
-                    Ok(warning) => {
-                        self.info(trf!("Opened project {path}", path = list.display()));
-                        if let Some(w) = warning {
-                            self.error(w);
-                        }
-                    }
+                match result {
+                    Ok(load) => self.replace(Replace::Project(Box::new(load), list)),
                     Err(e) => self.error(format!("{}: {e}", list.display())),
                 }
             }
@@ -459,12 +462,12 @@ impl PitchApp {
         });
         // A project that is being read goes first, and the stream picker holds the files behind it.
         loop {
-            let blocked = self.picker.is_some() || self.opening.project.is_some();
+            let blocked = self.pending.is_some() || self.picker.is_some() || self.opening.project.is_some();
             let Some((slot, result)) = self.opening.tracks.next_ready(blocked) else { break };
             match result {
                 Ok(Opened::Track(p)) if p.streams.len() == 1 => {
                     let stream = p.streams.into_iter().next().unwrap();
-                    self.load_track(slot, p.path, p.id, stream);
+                    self.replace(Replace::Track { slot, path: p.path, id: p.id, stream });
                 }
                 Ok(Opened::Video(path, info)) => match file_use(false, true, self.tracks[0].is_some()) {
                     FileUse::Refused(e) => self.error(format!("{}: {e}", path.display())),
@@ -474,19 +477,28 @@ impl PitchApp {
                 Err(e) => self.error(e),
             }
         }
+        if self.pending.is_none() && self.picker.is_none() && !self.opening.busy() {
+            self.replace_ok = false;
+        }
     }
 
-    fn apply_classified(&mut self, c: Classified) {
+    pub(super) fn apply_classified(&mut self, c: Classified) {
         if let Some(list) = c.project {
             self.open_project(&list);
             return;
         }
-        let Some(probed) = c.probed else {
+        let Some(kinds) = c.probed.as_ref().map(|p| p.iter().map(kind_of).collect::<Vec<Kind>>()) else {
             self.error(tr("ffmpeg was not found, so files cannot be opened."));
             return;
         };
-        let kinds: Vec<Kind> = probed.iter().map(kind_of).collect();
         let plan = plan_batch(&kinds, c.cmdline, self.tracks[0].is_some() || self.opening.tracks.busy(0));
+        // Asked before anything of the batch is opened, so cancelling leaves the original alone too.
+        if replaces_second(&plan) && self.asks_for_second_track() {
+            self.pending = Some(Pending::Replace(Replace::Files(c)));
+            self.ctx.request_repaint();
+            return;
+        }
+        let Some(probed) = c.probed else { return };
         let mut results: Vec<Option<TrackResult>> = probed.into_iter().map(Some).collect();
         if let Some(dir) = c.paths.first().and_then(|p| p.parent()) {
             self.cfg.last_dir = dir.to_string_lossy().into_owned();
@@ -638,6 +650,17 @@ mod tests {
         // Two audio files as before; a file that failed takes no slot.
         assert_eq!(plan_batch(&[Audio, Audio], false, true), Plan { tracks: vec![(0, 0), (1, 1)], video: None, refused: vec![] });
         assert_eq!(plan_batch(&[Neither, Audio], false, false).tracks, [(1, 0)]);
+    }
+
+    #[test]
+    fn only_a_batch_with_a_second_track_replaces_the_work() {
+        use Kind::*;
+        // Another original alone, or a video, keeps the cuts.
+        assert!(!replaces_second(&plan_batch(&[Audio], false, false)));
+        assert!(!replaces_second(&plan_batch(&[VideoOnly], false, true)));
+        assert!(!replaces_second(&plan_batch(&[Audio], true, true)));
+        assert!(replaces_second(&plan_batch(&[Audio], false, true)));
+        assert!(replaces_second(&plan_batch(&[Audio, Audio], false, false)));
     }
 
     #[test]

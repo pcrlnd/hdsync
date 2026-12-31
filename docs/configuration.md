@@ -1,6 +1,6 @@
 # Configuration
 
-Settings are stored in `config.toml` next to the binary. Missing keys use the defaults.
+Settings are stored in `config.toml` next to the binary; in the macOS app bundle it is `~/Library/Application Support/hdsync/config.toml`. Missing keys use the defaults. If the file cannot be read, it is copied to `config.toml.bak`, the defaults are used and hdsync shows a message.
 
 | Key | Description | Default |
 | --- | --- | --- |

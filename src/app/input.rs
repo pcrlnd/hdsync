@@ -14,18 +14,26 @@ fn is_shift_cut(m: egui::Modifiers) -> bool {
     m.shift && !m.ctrl && !m.command && !m.mac_cmd
 }
 
+/// Whether the editing keys, Esc included, act: not while a menu or dropdown is open (it takes Esc itself).
+/// Asked before the frame draws, so a menu that this frame's Esc closes still counts as open.
+fn editing_keys_act(ctx: &egui::Context) -> bool {
+    !egui::Popup::is_any_open(ctx)
+}
+
 impl PitchApp {
     pub(super) fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() || self.picker.is_some() || self.downmix_prompt_needed() {
+        // A question on the screen waits for its answer.
+        if ctx.egui_wants_keyboard_input() || self.pending.is_some() || self.picker.is_some() || self.downmix_prompt_needed() {
             return;
         }
+        let editing = editing_keys_act(ctx);
         let events = ctx.input(|i| i.events.clone());
         let [s1, s10, s100, s1000] = self.move_steps();
         let len = self.timeline_len();
         for ev in events {
             // On Windows egui-winit turns Shift+Delete into a Cut event and sends no key event for it.
             if matches!(ev, egui::Event::Cut) {
-                if cfg!(target_os = "windows") && is_shift_cut(ctx.input(|i| i.modifiers)) {
+                if editing && cfg!(target_os = "windows") && is_shift_cut(ctx.input(|i| i.modifiers)) {
                     self.delete_segment(true, true);
                 }
                 continue;
@@ -59,33 +67,33 @@ impl PitchApp {
                 .position(|k| is(*k));
             // Logical keys only: on a QWERTZ keyboard the physical Z key types Y.
             if ctrl && key == Key::Z && !shift {
-                self.undo();
+                if editing { self.undo() }
             } else if ctrl && (key == Key::Y || (key == Key::Z && shift)) {
-                self.redo();
+                if editing { self.redo() }
             } else if ctrl && is(Key::O) {
                 self.open_dialog(if shift { 1 } else { 0 });
             } else if is(Key::ArrowLeft) {
-                if shift { self.begin_move(); self.shift_offset(s1) } else { self.pos += s1 }
+                if shift { if editing { self.begin_move(); self.shift_offset(s1) } } else { self.pos += s1 }
             } else if is(Key::ArrowRight) {
-                if shift { self.begin_move(); self.shift_offset(-s1) } else { self.pos -= s1 }
+                if shift { if editing { self.begin_move(); self.shift_offset(-s1) } } else { self.pos -= s1 }
             } else if is(Key::ArrowUp) {
-                if shift { self.begin_move(); self.shift_offset(-s10) } else { self.pos -= s10 }
+                if shift { if editing { self.begin_move(); self.shift_offset(-s10) } } else { self.pos -= s10 }
             } else if is(Key::ArrowDown) {
-                if shift { self.begin_move(); self.shift_offset(s10) } else { self.pos += s10 }
+                if shift { if editing { self.begin_move(); self.shift_offset(s10) } } else { self.pos += s10 }
             } else if is(Key::PageUp) {
-                if shift { self.begin_move(); self.shift_offset(-s100) } else { self.pos -= s100 }
+                if shift { if editing { self.begin_move(); self.shift_offset(-s100) } } else { self.pos -= s100 }
             } else if is(Key::PageDown) {
-                if shift { self.begin_move(); self.shift_offset(s100) } else { self.pos += s100 }
+                if shift { if editing { self.begin_move(); self.shift_offset(s100) } } else { self.pos += s100 }
             } else if is(Key::OpenBracket) || key == Key::OpenCurlyBracket || altgr_bracket == Some(true) {
-                if shift { self.begin_move(); self.shift_offset(-s1000) } else { self.pos -= s1000 }
+                if shift { if editing { self.begin_move(); self.shift_offset(-s1000) } } else { self.pos -= s1000 }
             } else if is(Key::CloseBracket) || key == Key::CloseCurlyBracket || altgr_bracket == Some(false) {
-                if shift { self.begin_move(); self.shift_offset(s1000) } else { self.pos += s1000 }
+                if shift { if editing { self.begin_move(); self.shift_offset(s1000) } } else { self.pos += s1000 }
             } else if is(Key::Home) {
                 self.pos = 0.0;
             } else if is(Key::End) {
                 self.pos = len.unwrap_or(self.pos);
             } else if is(Key::Num0) {
-                if shift { self.select_segment(self.shift_target()); self.record_new(EditKind::Reset(self.active)); self.reset_offset() } else { self.pos = 0.0 }
+                if !shift { self.pos = 0.0 } else if editing { self.select_segment(self.shift_target()); self.record_new(EditKind::Reset(self.active)); self.reset_offset() }
             } else if let Some(d) = digit {
                 if let Some(len) = len {
                     self.pos = len * 0.1 * (d + 1) as f64;
@@ -95,17 +103,24 @@ impl PitchApp {
             } else if is(Key::Minus) {
                 if ctrl { self.darker() } else { self.key_zoom(ctx, -1) }
             } else if is(Key::R) && !ctrl {
-                self.cfg.stretch_mode = self.cfg.stretch_mode.next();
+                if editing { self.cfg.stretch_mode = self.cfg.stretch_mode.next() }
             } else if is(Key::S) {
-                self.press_pick(Pick::Search(if ctrl { SearchStep::Sample } else if shift { SearchStep::Millisecond } else { SearchStep::View }));
+                if editing { self.press_pick(Pick::Search(if ctrl { SearchStep::Sample } else if shift { SearchStep::Millisecond } else { SearchStep::View })) }
             } else if is(Key::T) && !ctrl && !shift && !modifiers.alt {
-                self.press_pick(Pick::MatchPitch);
+                if editing { self.press_pick(Pick::MatchPitch) }
             } else if is(Key::C) && !ctrl {
-                if shift { self.select_segment(self.shift_target()); self.align_with_previous() } else { self.press_pick(Pick::Cut) }
+                if !editing {
+                } else if shift {
+                    self.select_segment(self.shift_target());
+                    self.align_with_previous()
+                } else {
+                    self.press_pick(Pick::Cut)
+                }
             } else if is(Key::Backspace) {
                 self.jump_to_cut();
             } else if is(Key::Delete) {
-                if ctrl {
+                if !editing {
+                } else if ctrl {
                     self.delete_cut();
                 } else {
                     self.delete_segment(shift, true);
@@ -117,7 +132,8 @@ impl PitchApp {
             } else if is(Key::L) && !ctrl && !shift {
                 self.play_mode(PlayMode::Split);
             } else if is(Key::Escape) {
-                if let Some(d) = &mut self.pane_drag {
+                if !editing {
+                } else if let Some(d) = &mut self.pane_drag {
                     // Escape cancels a pane drag and nothing else.
                     d.cancelled = true;
                 } else {
@@ -127,7 +143,7 @@ impl PitchApp {
             } else if is(Key::Space) {
                 self.space_key(ctx, ctrl || modifiers.alt);
             } else if is(Key::E) && ctrl {
-                if shift { self.export_project_dialog() } else { self.export_dialog() }
+                if shift { self.export_project_dialog(); } else { self.export_dialog() }
             } else if is(Key::E) && !ctrl {
                 // RMS -> Peak -> hidden -> RMS; a level meter that is the only visible pane is never hidden.
                 let cfg = &mut self.cfg;
@@ -270,6 +286,35 @@ impl PitchApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One frame with a menu button, opened on request, asked the way `handle_keys` asks: before the draw. Returns
+    /// whether the editing keys act and whether Esc was left for the menu.
+    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, open: bool) -> (bool, bool) {
+        let raw = egui::RawInput { events, ..Default::default() };
+        let mut seen = (false, false);
+        let mut out = ctx.run_ui(raw, |ui| {
+            seen = (editing_keys_act(ui.ctx()), ui.input(|i| i.key_pressed(Key::Escape)));
+            let button = ui.button("x");
+            let id = egui::Popup::default_response_id(&button);
+            if open {
+                egui::Popup::open_id(ui.ctx(), id);
+            }
+            egui::Popup::menu(&button).show(|ui| ui.label("entry"));
+        });
+        out.textures_delta.clear();
+        seen
+    }
+
+    #[test]
+    fn esc_that_closes_a_menu_is_not_an_editing_key() {
+        let ctx = egui::Context::default();
+        assert!(frame(&ctx, vec![], false).0);
+        frame(&ctx, vec![], true);
+        assert!(!frame(&ctx, vec![], false).0);
+        let esc = egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        assert_eq!(frame(&ctx, vec![esc], false), (false, true));
+        assert!(frame(&ctx, vec![], false).0);
+    }
 
     #[test]
     fn only_shift_delete_counts_as_a_cut_event() {

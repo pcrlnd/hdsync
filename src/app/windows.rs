@@ -42,7 +42,7 @@ impl PitchApp {
             if let Some(i) = chosen {
                 let p = self.picker.take().unwrap();
                 let stream = p.streams[i].clone();
-                self.load_track(p.slot, p.path, p.id, stream);
+                self.replace(super::pending::Replace::Track { slot: p.slot, path: p.path, id: p.id, stream });
             } else if !open {
                 self.picker = None;
             }
@@ -261,6 +261,8 @@ impl PitchApp {
                 self.show_update = false;
             }
         }
+
+        self.pending_ui(ctx);
     }
 }
 

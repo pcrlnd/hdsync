@@ -25,7 +25,9 @@
 #   macOS: /Applications/hdsync.app, or $HOME/Applications/hdsync.app when
 #          /Applications is not writable, with its Contents/MacOS folder added
 #          to PATH in the shell's startup file; the tools go to
-#          $HOME/Library/Application Support/hdsync/tools
+#          $HOME/Library/Application Support/hdsync/tools and config.toml is
+#          $HOME/Library/Application Support/hdsync/config.toml (a config.toml
+#          of an older version inside the app is copied there)
 #
 # config.toml and the tools already there are never removed.
 
@@ -368,6 +370,16 @@ else
     if [ ! -w /Applications ] || { [ -e /Applications/hdsync.app ] && [ ! -w /Applications/hdsync.app ]; }; then
         APPS="$HOME/Applications"
         mkdir -p "$APPS" || die "cannot create $APPS"
+    fi
+    # Older versions kept config.toml inside the app: save it before the app is
+    # removed. Copied through a temporary name, so no half file is left behind.
+    OLD_CONFIG="$APPS/hdsync.app/Contents/MacOS/config.toml"
+    CONFIG_DIR="$HOME/Library/Application Support/hdsync"
+    if [ -f "$OLD_CONFIG" ] && [ ! -e "$CONFIG_DIR/config.toml" ]; then
+        mkdir -p "$CONFIG_DIR" &&
+            cp "$OLD_CONFIG" "$CONFIG_DIR/config.toml.new" &&
+            mv "$CONFIG_DIR/config.toml.new" "$CONFIG_DIR/config.toml" ||
+            die "could not copy $OLD_CONFIG to $CONFIG_DIR; nothing was installed"
     fi
     rm -rf "${APPS:?}/hdsync.app"
     ditto "$TMP/x/hdsync.app" "$APPS/hdsync.app" || die "could not copy the app into $APPS"

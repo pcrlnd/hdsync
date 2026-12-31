@@ -832,3 +832,18 @@
 "ffmpeg delivered no picture" = "ffmpeg이 화면을 전달하지 않았습니다"
 "software" = "소프트웨어"
 "{decoder} gave no picture in {seconds} s" = "{decoder} 디코더가 {seconds} s 동안 화면을 출력하지 않았습니다"
+
+# 0.25.0: saving before closing, exports, config.toml, sound device
+"The output must not be one of the opened files" = "열려 있는 파일에는 출력할 수 없습니다"
+"Waiting for the sound device" = "사운드 장치를 기다리는 중"
+"Save the changes to the project?" = "프로젝트의 변경 사항을 저장할까요?"
+"config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak" = "config.toml을 읽을 수 없습니다({error}). 기본값을 사용하며 파일은 config.toml.bak에 복사했습니다"
+"config.toml could not be read ({error}): the defaults are used" = "config.toml을 읽을 수 없습니다({error}). 기본값을 사용합니다"
+"The project has unsaved changes." = "프로젝트에 저장하지 않은 변경 사항이 있습니다."
+"Save" = "저장"
+"Don't save" = "저장 안 함"
+"An export is running." = "내보내기가 진행 중입니다."
+"Stop the export and quit" = "내보내기를 중지하고 종료"
+"Keep exporting" = "계속 내보내기"
+"The update is installed: it starts the next time" = "업데이트를 설치했습니다. 다음 실행부터 적용됩니다"
+"The file could not be renamed ({error}). It is kept as {name}" = "파일 이름을 바꿀 수 없습니다({error}). {name}(으)로 남겨 두었습니다"

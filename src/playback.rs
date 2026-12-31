@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// An opening of the device that takes longer than this is told about (see [`SoundWait::slow`]).
+pub const SLOW_OPEN: Duration = Duration::from_millis(500);
+
 /// Default playback length in seconds.
 pub const DEFAULT_SECONDS: f64 = 5.0;
 
@@ -348,6 +351,9 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
+    /// The id of the current stream, for the audio callback: a stream that was replaced or stopped goes silent
+    /// even when its command did not fit in the queue.
+    current: AtomicU64,
     /// Frames of the stream the audio callback has taken so far, and the stream it counted them for.
     played: AtomicU64,
     cb_gen: AtomicU64,
@@ -483,17 +489,28 @@ impl Core {
         let _ = self.free_tx.try_send(c);
     }
 
+    /// Forgets the queue and goes on with stream `sid`, when it is newer than the one played.
+    fn switch_to(&mut self, sid: u64) {
+        if sid > self.sid {
+            while let Some(e) = self.queue.pop_front() {
+                self.retire(e.chunk);
+            }
+            self.sid = sid;
+            self.pos = 0;
+            self.finished = false;
+        }
+    }
+
     fn drain_commands(&mut self) {
+        // The newest stream first: what is queued of an older one is not played, whatever commands got through.
+        self.switch_to(self.shared.current.load(Ordering::Acquire));
         while let Ok(cmd) = self.rx.try_recv() {
+            // A command of a newer stream than that (made meanwhile) starts it, also when its Reset was lost.
             match cmd {
-                Cmd::Reset { sid } => {
-                    while let Some(e) = self.queue.pop_front() {
-                        self.retire(e.chunk);
-                    }
-                    self.sid = sid;
-                    self.pos = 0;
-                    self.finished = false;
-                }
+                Cmd::Reset { sid } | Cmd::Push { sid, .. } | Cmd::Cut { sid, .. } | Cmd::Finish { sid } => self.switch_to(sid),
+            }
+            match cmd {
+                Cmd::Reset { .. } => {}
                 Cmd::Push { sid, chunk } if sid == self.sid => {
                     // Not before the end of what is queued; a queue full of chunks drops the new one.
                     if self.queue.len() < QUEUE_CAPACITY {
@@ -588,6 +605,7 @@ pub struct Control {
 pub(crate) fn engine(rate: u32) -> (Control, Core) {
     let shared = Arc::new(Shared {
         state: Mutex::new(State::default()),
+        current: AtomicU64::new(0),
         played: AtomicU64::new(0),
         cb_gen: AtomicU64::new(0),
         volume: AtomicU32::new(1.0f32.to_bits()),
@@ -701,8 +719,10 @@ impl Control {
         self.rate
     }
 
-    fn send(&self, cmd: Cmd) {
-        let _ = self.tx.send_timeout(cmd, Duration::from_millis(200));
+    /// Never waits: it is called by the window's thread. The channel is only full when the device has stopped
+    /// taking sound; false then.
+    fn send(&self, cmd: Cmd) -> bool {
+        self.tx.try_send(cmd).is_ok()
     }
 
     /// Frees what the audio callback is done with (the callback itself frees nothing big).
@@ -716,6 +736,7 @@ impl Control {
         s.sid += 1;
         s.open = open;
         s.total = total;
+        self.shared.current.store(s.sid, Ordering::Release);
         s.sid
     }
 
@@ -724,7 +745,10 @@ impl Control {
         let chunk = Arc::new(Chunk { start: 0, frames });
         let sid = self.new_stream(false, chunk.end());
         self.send(Cmd::Reset { sid });
-        self.send(Cmd::Push { sid, chunk });
+        if !self.send(Cmd::Push { sid, chunk }) {
+            // The sound is lost: nothing plays, instead of a stream that never ends.
+            self.shared.state.lock().unwrap().total = 0;
+        }
         self.send(Cmd::Finish { sid });
     }
 
@@ -801,16 +825,136 @@ impl Control {
     }
 }
 
-/// The audio output: one stream on the default device, kept open once used.
+/// The audio output: one stream on the default device, kept open once used. The stream lives on the thread that
+/// made it (it need not be `Send`, and opening or closing a device can take seconds); this is the control side,
+/// and dropping it ends that thread without waiting.
 pub struct Player {
-    _stream: cpal::Stream,
     control: Control,
+    /// Its end tells the stream's thread to close the device.
+    _keep: Sender<()>,
 }
 
 impl std::ops::Deref for Player {
     type Target = Control;
     fn deref(&self) -> &Control {
         &self.control
+    }
+}
+
+/// An output being opened.
+pub struct Opening {
+    rx: Receiver<Result<Player, String>>,
+    since: Instant,
+}
+
+impl Opening {
+    /// Runs `open` on a thread of its own, which then keeps what it made (the stream) until the [`Player`] is
+    /// dropped. `wake` is called when the result is there.
+    pub fn start<S>(open: impl FnOnce() -> Result<(Control, S), String> + Send + 'static, wake: impl FnOnce() + Send + 'static) -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (keep, kept) = crossbeam_channel::bounded::<()>(0);
+        let spawned = std::thread::Builder::new().name("audio output".into()).spawn(move || {
+            let (result, stream) = match open() {
+                Ok((control, stream)) => (Ok(Player { control, _keep: keep }), Some(stream)),
+                Err(e) => (Err(e), None),
+            };
+            // Nobody waiting any more: the player is dropped here, and the stream with it.
+            let _ = tx.send(result);
+            // With both ends gone, a result nobody took is dropped too.
+            drop(tx);
+            wake();
+            // Without a stream there is nothing to keep (and nobody to drop `keep`).
+            if let Some(stream) = stream {
+                let _ = kept.recv();
+                drop(stream);
+            }
+        });
+        // Without a thread the channel is closed, which `poll` reports.
+        if let Err(e) = spawned {
+            crate::console::log(trf!("audio output: {error}", error = e));
+        }
+        Self { rx, since: Instant::now() }
+    }
+
+    /// When the opening began.
+    pub fn since(&self) -> Instant {
+        self.since
+    }
+
+    /// The result, once it is there. Never waits.
+    pub fn poll(&self) -> Option<Result<Player, String>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Err(tr("no audio output device").to_owned())),
+        }
+    }
+}
+
+/// What a play key asked for while no device was open.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Wanted {
+    /// P, O, L, Shift+P: what is heard, from the timeline time at the key press.
+    Stretch { which: Which, start: f64 },
+    /// Space: until stopped, from the position line.
+    Continuous,
+}
+
+/// Whether to say that the device is slow (see [`SoundWait::slow`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Slow {
+    No,
+    /// Not yet: ask again after this time.
+    Later(Duration),
+    Say,
+}
+
+/// The device being opened, and the play that waits for it. The [`Player`] itself is kept by the caller.
+#[derive(Default)]
+pub struct SoundWait {
+    opening: Option<Opening>,
+    wanted: Option<Wanted>,
+    /// The slowness of this opening has been said.
+    told: bool,
+}
+
+impl SoundWait {
+    /// Remembers `wanted` (instead of an earlier one); `open` begins to open a device when none is coming.
+    pub fn request(&mut self, wanted: Wanted, open: impl FnOnce() -> Opening) {
+        self.wanted = Some(wanted);
+        if self.opening.is_none() {
+            self.told = false;
+            self.opening = Some(open());
+        }
+    }
+
+    /// Stop: nothing starts by itself when the device is there. The opening goes on.
+    pub fn forget(&mut self) {
+        self.wanted = None;
+    }
+
+    /// A play waits for the device.
+    pub fn waiting(&self) -> bool {
+        self.wanted.is_some()
+    }
+
+    /// Takes in the output when it has arrived, with the play that still waits for it. `Some` once per opening.
+    pub fn poll(&mut self) -> Option<Result<(Player, Option<Wanted>), String>> {
+        let result = self.opening.as_ref()?.poll()?;
+        self.opening = None;
+        let wanted = self.wanted.take();
+        Some(result.map(|p| (p, wanted)))
+    }
+
+    /// [`Slow::Say`] once per opening, when a play has waited [`SLOW_OPEN`] after the opening began.
+    pub fn slow(&mut self, now: Instant) -> Slow {
+        let Some(opening) = self.opening.as_ref().filter(|_| self.wanted.is_some() && !self.told) else { return Slow::No };
+        let due = opening.since() + SLOW_OPEN;
+        if now < due {
+            return Slow::Later(due - now);
+        }
+        self.told = true;
+        Slow::Say
     }
 }
 
@@ -829,7 +973,12 @@ fn buffer_frames(rate: u32, reported: &cpal::SupportedBufferSize) -> u32 {
 }
 
 impl Player {
-    pub fn open() -> Result<Self, String> {
+    /// Opens the default device in the background.
+    pub fn open(wake: impl FnOnce() + Send + 'static) -> Opening {
+        Opening::start(Self::open_default, wake)
+    }
+
+    fn open_default() -> Result<(Control, cpal::Stream), String> {
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or(tr("no audio output device"))?;
         let config = device.default_output_config().map_err(|e| trf!("audio output: {error}", error = e))?;
@@ -845,7 +994,7 @@ impl Player {
         Err(last)
     }
 
-    fn open_with(device: &cpal::Device, config: &cpal::SupportedStreamConfig, size: Option<u32>) -> Result<Self, String> {
+    fn open_with(device: &cpal::Device, config: &cpal::SupportedStreamConfig, size: Option<u32>) -> Result<(Control, cpal::Stream), String> {
         let rate = config.sample_rate();
         let (control, core) = engine(rate);
         let format = config.sample_format();
@@ -862,7 +1011,7 @@ impl Player {
             f => return Err(trf!("unsupported audio output format {format}", format = f)),
         }?;
         stream.play().map_err(|e| trf!("audio output: {error}", error = e))?;
-        Ok(Self { _stream: stream, control })
+        Ok((control, stream))
     }
 }
 
@@ -1267,6 +1416,141 @@ mod tests {
         let feed2 = ctl.begin_stream();
         feed2.push(Arc::new(Chunk { start: 0, frames: ramp(7000, 10) }));
         assert_eq!(pull(&mut core, 5)[0], Some(7000.0));
+    }
+
+    #[test]
+    fn a_stop_with_a_full_command_queue_silences_the_old_stream() {
+        let (ctl, mut core) = engine(1000);
+        let feed = ctl.begin_stream();
+        feed.push(Arc::new(Chunk { start: 0, frames: ramp(0, 100) }));
+        assert_eq!(pull(&mut core, 10)[9], Some(9.0));
+        // The device stalls: the queue fills up, and the stop's command does not fit.
+        while ctl.tx.try_send(Cmd::Finish { sid: 0 }).is_ok() {}
+        let t = Instant::now();
+        ctl.stop();
+        assert!(t.elapsed() < Duration::from_millis(100), "the stop waited");
+        assert!(ctl.position().is_none());
+        assert!(pull(&mut core, 20).iter().all(Option::is_none), "the old stream still sounds");
+        // The next play is heard.
+        ctl.play(ramp(500, 10));
+        assert_eq!(pull(&mut core, 5)[0], Some(500.0));
+    }
+
+    #[test]
+    fn a_play_that_does_not_fit_in_the_queue_does_not_stay_playing() {
+        let (ctl, mut core) = engine(1000);
+        while ctl.tx.try_send(Cmd::Finish { sid: 0 }).is_ok() {}
+        ctl.play(ramp(0, 100));
+        pull(&mut core, 10);
+        assert!(ctl.position().is_none());
+    }
+
+    /// Stands for the device's stream: says on which thread it was closed, slowly.
+    struct FakeStream {
+        closed: std::sync::mpsc::Sender<std::thread::ThreadId>,
+        _core: Core,
+    }
+
+    impl Drop for FakeStream {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = self.closed.send(std::thread::current().id());
+        }
+    }
+
+    /// A device that is there only when the returned sender is used; also where its closing is reported.
+    fn slow_device() -> (impl FnOnce() -> Opening, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<std::thread::ThreadId>) {
+        let (closed_tx, closed) = std::sync::mpsc::channel();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let open = move || {
+            Opening::start(
+                move || {
+                    let _ = gate.recv();
+                    let (control, core) = engine(48_000);
+                    Ok((control, FakeStream { closed: closed_tx, _core: core }))
+                },
+                || {},
+            )
+        };
+        (open, go, closed)
+    }
+
+    fn arrival(wait: &mut SoundWait) -> Result<(Player, Option<Wanted>), String> {
+        let started = Instant::now();
+        loop {
+            if let Some(r) = wait.poll() {
+                return r;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "never ready");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_slow_device_holds_nothing_up_and_the_latest_play_waits_for_it() {
+        let (open, go, closed) = slow_device();
+        let again = || -> Opening { panic!("opened twice") };
+        let mut wait = SoundWait::default();
+        let asked = Instant::now();
+        wait.request(Wanted::Continuous, open);
+        assert!(asked.elapsed() < Duration::from_millis(100), "the call waited");
+        let second = Wanted::Stretch { which: Which::Second, start: 3.0 };
+        wait.request(second, again);
+        assert!(wait.waiting());
+        assert!(wait.poll().is_none());
+        // Said once, after half a second.
+        let since = wait.opening.as_ref().unwrap().since();
+        assert_eq!(wait.slow(since), Slow::Later(SLOW_OPEN));
+        assert_eq!(wait.slow(since + SLOW_OPEN), Slow::Say);
+        assert_eq!(wait.slow(since + SLOW_OPEN * 2), Slow::No);
+        go.send(()).unwrap();
+        let (player, wanted) = arrival(&mut wait).unwrap();
+        assert_eq!(wanted, Some(second));
+        assert!(!wait.waiting() && wait.poll().is_none());
+        // Dropping the player is not waited for, and the device is closed on its own thread.
+        let dropped = Instant::now();
+        drop(player);
+        assert!(dropped.elapsed() < Duration::from_millis(100), "the drop waited");
+        let on = closed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(on, std::thread::current().id());
+    }
+
+    #[test]
+    fn a_stop_while_the_device_opens_forgets_the_play() {
+        let (open, go, _closed) = slow_device();
+        let mut wait = SoundWait::default();
+        wait.request(Wanted::Continuous, open);
+        wait.forget();
+        assert!(!wait.waiting());
+        assert_eq!(wait.slow(Instant::now() + SLOW_OPEN * 2), Slow::No);
+        assert!(wait.poll().is_none());
+        go.send(()).unwrap();
+        let (player, wanted) = arrival(&mut wait).unwrap();
+        assert_eq!(wanted, None);
+        assert!(player.position().is_none(), "sound started by itself");
+    }
+
+    #[test]
+    fn an_opening_dropped_before_the_device_is_there_closes_it() {
+        let (open, go, closed) = slow_device();
+        let opening = open();
+        let dropped = Instant::now();
+        drop(opening);
+        assert!(dropped.elapsed() < Duration::from_millis(100), "the drop waited");
+        go.send(()).unwrap();
+        closed.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_opened_is_reported_and_tried_again() {
+        let fail = || Opening::start(|| Err::<(Control, ()), _>("no".to_owned()), || {});
+        let mut wait = SoundWait::default();
+        wait.request(Wanted::Continuous, fail);
+        assert_eq!(arrival(&mut wait).err().as_deref(), Some("no"));
+        assert!(!wait.waiting() && wait.opening.is_none());
+        // The next play opens anew.
+        wait.request(Wanted::Continuous, fail);
+        assert!(wait.opening.is_some());
     }
 
     #[test]

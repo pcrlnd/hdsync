@@ -1,3 +1,15 @@
+# hdsync 0.25.0 - 2026.12.31.:
+- unsaved changes: hdsync asks whether to save the project before it closes, and before another second track, another project, Swap tracks or Close tracks replaces the work; undoing back to the saved state counts as saved
+- closing the window while an export runs asks whether to stop the export or keep exporting
+- export: the file is written under a temporary name (`<output>.hdsync-part`) and renamed when it is complete, so a failed or cancelled export no longer destroys an older file of that name
+- export: choosing one of the opened files as the output is refused (it was overwritten while it was being read); the same goes for the project file
+- macOS: `config.toml` is now in `~/Library/Application Support/hdsync` instead of inside the app, where every update deleted it; the install script keeps the old settings, but updating from 0.24.0 or older with the built-in update still loses them one last time
+- a `config.toml` that cannot be read is copied to `config.toml.bak` and a message says so; before, the settings were silently replaced by the defaults
+- the sound device is opened in the background: a slow or stuck device no longer freezes the window when something is played
+- Linux and macOS: Ctrl+C in the terminal closes the window normally, so the settings are saved and unsaved changes are asked about; a second Ctrl+C ends the program at once
+- keys that change the edit (Delete, C, Shift+arrows, Ctrl+Z, ...) and Esc no longer act on the tracks while a menu or dropdown is open
+- Windows: an empty or unknown `WGPU_BACKEND` is ignored and the default graphics backend is used
+
 # hdsync 0.24.0 - 2026.12.28.:
 - View > Language: the program is available in Hungarian, German, Spanish (Spain and Latin America), Catalan, French, Italian, Polish, Czech, Slovak, Portuguese (Brazil), Romanian, Turkish, Vietnamese, Russian, Ukrainian, Japanese, Korean, Simplified Chinese and Traditional Chinese besides English (the default), and the menu shows a flag next to each language; it changes at once, without a restart; saved in the config (`language`) and kept by Reset to defaults; the command-line help, project files and the changelog stay in English
 - View > Font: a font without the characters of the chosen language is greyed out and Inter + JetBrains Mono is used meanwhile, your choice being kept; Japanese, Korean and Chinese are shown with bundled Noto Sans CJK subsets (the system's CJK font covers other characters, e.g. in file names), and the Language menu scrolls when the window is low; the README has a table of which font supports which language

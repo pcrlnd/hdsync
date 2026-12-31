@@ -160,18 +160,12 @@ impl PitchApp {
                 ui.separator();
                 let both = self.tracks.iter().all(Option::is_some);
                 if ui.add_enabled(both, egui::Button::new(rich(icons::SHUFFLE, icons::VIOLET, tr("Swap tracks"), ui))).clicked() {
-                    self.tracks.swap(0, 1);
-                    self.video_swap();
-                    self.fill_downmix = None;
-                    self.refresh_sources();
-                    self.offset = 0.0;
-                    self.clear_cuts();
-                    self.history.clear();
+                    self.replace(super::pending::Replace::Swap);
                     ui.close();
                 }
                 let any = self.tracks.iter().any(Option::is_some);
                 if ui.add_enabled(any, egui::Button::new(rich(icons::FILE_X, icons::ROSE, tr("Close tracks"), ui))).clicked() {
-                    self.close_all();
+                    self.replace(super::pending::Replace::Close);
                     ui.close();
                 }
                 ui.separator();

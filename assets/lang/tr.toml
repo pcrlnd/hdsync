@@ -832,3 +832,18 @@
 "ffmpeg delivered no picture" = "ffmpeg görüntü vermedi"
 "software" = "yazılım"
 "{decoder} gave no picture in {seconds} s" = "{seconds} s içinde görüntü alınamadı (decoder: {decoder})"
+
+# 0.25.0: saving before closing, exports, config.toml, sound device
+"The output must not be one of the opened files" = "Çıktı, açık dosyalardan biri olamaz"
+"Waiting for the sound device" = "Ses aygıtı bekleniyor"
+"Save the changes to the project?" = "Projedeki değişiklikler kaydedilsin mi?"
+"config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak" = "config.toml okunamadı ({error}): varsayılanlar kullanılıyor ve dosya config.toml.bak olarak kopyalandı"
+"config.toml could not be read ({error}): the defaults are used" = "config.toml okunamadı ({error}): varsayılanlar kullanılıyor"
+"The project has unsaved changes." = "Projede kaydedilmemiş değişiklikler var."
+"Save" = "Kaydet"
+"Don't save" = "Kaydetme"
+"An export is running." = "Dışa aktarma sürüyor."
+"Stop the export and quit" = "Dışa aktarmayı durdur ve çık"
+"Keep exporting" = "Dışa aktarmaya devam et"
+"The update is installed: it starts the next time" = "Güncelleme kuruldu: bir sonraki açılışta başlar"
+"The file could not be renamed ({error}). It is kept as {name}" = "Dosyanın adı değiştirilemedi ({error}). {name} olarak saklandı"

@@ -832,3 +832,18 @@
 "ffmpeg delivered no picture" = "ffmpeg 未產生任何畫面"
 "software" = "軟體"
 "{decoder} gave no picture in {seconds} s" = "{decoder} 在 {seconds} s 內未產生畫面"
+
+# 0.25.0: saving before closing, exports, config.toml, sound device
+"The output must not be one of the opened files" = "輸出檔案不可為已開啟的檔案之一"
+"Waiting for the sound device" = "正在等待音效裝置"
+"Save the changes to the project?" = "要儲存對專案的變更嗎？"
+"config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak" = "無法讀取 config.toml（{error}）：使用預設值，該檔案已複製到 config.toml.bak"
+"config.toml could not be read ({error}): the defaults are used" = "無法讀取 config.toml（{error}）：使用預設值"
+"The project has unsaved changes." = "專案有尚未儲存的變更。"
+"Save" = "儲存"
+"Don't save" = "不儲存"
+"An export is running." = "正在匯出。"
+"Stop the export and quit" = "停止匯出並結束"
+"Keep exporting" = "繼續匯出"
+"The update is installed: it starts the next time" = "更新已安裝：下次啟動時生效"
+"The file could not be renamed ({error}). It is kept as {name}" = "無法重新命名檔案（{error}）。檔案保留為 {name}"

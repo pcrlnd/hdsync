@@ -32,6 +32,8 @@ mod input;
 mod menus;
 mod mpv_bridge;
 mod opening;
+mod pending;
+mod saved;
 mod shown;
 mod tools_window;
 mod video_aspect;
@@ -358,6 +360,8 @@ pub struct PitchApp {
     exporting: Option<export::Running>,
     /// Audio output, opened the first time something is played.
     player: Option<playback::Player>,
+    /// The output while it is being opened, and the play that waits for it.
+    sound: playback::SoundWait,
     /// Master mute (not saved); the player's gain is 0 while set, `cfg.play_volume_db` is kept.
     muted: bool,
     /// Playback being prepared: the frames and the position they start at.
@@ -374,6 +378,18 @@ pub struct PitchApp {
     vid: VideoUi,
     /// The video preview in mpv (see `mpv_bridge.rs`).
     mpv: mpv_bridge::MpvUi,
+    /// The project file that was opened or written with the project dialog.
+    project_path: Option<PathBuf>,
+    /// What counts as saved (see `dirty`).
+    saved: Option<saved::Saved>,
+    /// The question on the screen (see `pending.rs`).
+    pending: Option<pending::Pending>,
+    /// The unsaved changes of the batch of files being opened were already asked about.
+    replace_ok: bool,
+    /// The close that was asked about may happen.
+    allow_close: bool,
+    /// The updated program, started when the window really closes.
+    relaunch: Option<PathBuf>,
 }
 
 /// A running "Match to second track": the result, how to stop it and the sources it measures.
@@ -433,7 +449,7 @@ impl PitchApp {
         crate::console::set_context(&cc.egui_ctx);
         #[cfg(target_os = "macos")]
         crate::macos_open::set_context(&cc.egui_ctx);
-        let cfg = Config::load();
+        let (cfg, broken_config) = Config::load_checked();
         i18n::set(cfg.language);
         let font_problem = icons::install_fonts(&cc.egui_ctx, cfg.font, cfg.language);
         cc.egui_ctx.set_zoom_factor(cfg.ui_scale as f32 / 100.0);
@@ -526,6 +542,7 @@ impl PitchApp {
             jump_back: None,
             exporting: None,
             player: None,
+            sound: playback::SoundWait::default(),
             muted: false,
             play_rx: None,
             play_start: 0.0,
@@ -554,9 +571,23 @@ impl PitchApp {
             shown: [true, true],
             vid: VideoUi::new(),
             mpv: mpv_bridge::MpvUi::default(),
+            project_path: None,
+            saved: None,
+            pending: None,
+            replace_ok: false,
+            allow_close: false,
+            relaunch: None,
         };
         if let Some(problem) = font_problem {
             app.error(problem);
+        }
+        if let Some(broken) = broken_config {
+            let error = broken.error;
+            app.error(if broken.kept {
+                trf!("config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak", error)
+            } else {
+                trf!("config.toml could not be read ({error}): the defaults are used", error)
+            });
         }
         app.update_ratio();
         update::cleanup_leftovers();
@@ -922,6 +953,8 @@ impl PitchApp {
         self.video_probe(slot);
         if slot == 1 {
             self.refresh_sources();
+            self.project_path = None;
+            self.set_baseline(false);
         }
     }
 
@@ -985,6 +1018,20 @@ impl PitchApp {
         self.edit.pitch_cents = 0.0;
         self.pitch_matching = None;
         self.history.clear();
+        self.project_path = None;
+        self.set_baseline(false);
+    }
+
+    fn swap_tracks(&mut self) {
+        self.tracks.swap(0, 1);
+        self.video_swap();
+        self.fill_downmix = None;
+        self.refresh_sources();
+        self.offset = 0.0;
+        self.clear_cuts();
+        self.history.clear();
+        self.project_path = None;
+        self.set_baseline(false);
     }
 
     /// Measure the cache folder on a background thread unless a measurement is running or (when not `force`)
@@ -1419,9 +1466,10 @@ impl PitchApp {
         self.play(Which::Both);
     }
 
-    /// The tracks a play key needs (a message when they are not there) and the output, opened if it is not yet.
-    /// `which` as given, with "both" turned into the second track alone in that play mode.
-    fn play_setup(&mut self, which: Which) -> Option<(Which, render::Tracks, u32)> {
+    /// The tracks a play key needs (a message when they are not there) and the output's rate. `which` as given,
+    /// with "both" turned into the second track alone in that play mode. Without an output, None: it is opened
+    /// in the background and the play (of a stretch from `start`, or until stopped) waits for it.
+    fn play_setup(&mut self, which: Which, start: Option<f64>) -> Option<(Which, render::Tracks, u32)> {
         let which = continuous::resolve_which(which, self.cfg.play_mode);
         let tracks = self.sources();
         let needed = match which {
@@ -1437,32 +1485,57 @@ impl PitchApp {
             }
             return None;
         }
-        if self.player.is_none() {
-            match playback::Player::open() {
-                Ok(p) => {
-                    if self.muted {
-                        p.set_silent();
-                    } else {
-                        p.set_volume_db(self.cfg.play_volume_db);
-                    }
-                    self.player = Some(p);
-                }
-                Err(e) => {
-                    self.error(e);
-                    return None;
-                }
-            }
-        }
-        let out_rate = self.player.as_ref().map_or(48_000, |p| p.rate());
+        let Some(out_rate) = self.player.as_ref().map(|p| p.rate()) else {
+            let wanted = match start {
+                Some(start) => playback::Wanted::Stretch { which, start },
+                None => playback::Wanted::Continuous,
+            };
+            let ctx = self.ctx_handle();
+            self.sound.request(wanted, move || playback::Player::open(move || ctx.request_repaint()));
+            self.ctx.request_repaint_after(playback::SLOW_OPEN);
+            return None;
+        };
         Some((which, tracks, out_rate))
     }
 
+    /// Takes in the output when it has been opened, and starts the play that waited for it.
+    fn poll_sound(&mut self) {
+        match self.sound.poll() {
+            Some(Ok((p, wanted))) => {
+                if self.muted {
+                    p.set_silent();
+                } else {
+                    p.set_volume_db(self.cfg.play_volume_db);
+                }
+                self.player = Some(p);
+                match wanted {
+                    Some(playback::Wanted::Stretch { which, start }) => self.play_at(which, start),
+                    Some(playback::Wanted::Continuous) => self.play_continuous(),
+                    None => {}
+                }
+            }
+            Some(Err(e)) => self.error(e),
+            None => {}
+        }
+        match self.sound.slow(Instant::now()) {
+            playback::Slow::Say => self.info(tr("Waiting for the sound device")),
+            playback::Slow::Later(after) => self.ctx.request_repaint_after(after),
+            playback::Slow::No => {}
+        }
+    }
+
     fn play(&mut self, which: Which) {
+        self.play_at(which, self.hover_t.unwrap_or(self.pos));
+    }
+
+    /// Plays a stretch of `play_seconds` from timeline time `start` (or, while playing until stopped, changes
+    /// what is heard).
+    fn play_at(&mut self, which: Which, start: f64) {
         self.sync_edit();
         if self.play_rx.is_some() || self.vid.play_wait.is_some() {
             return;
         }
-        let Some((which, tracks, out_rate)) = self.play_setup(which) else { return };
+        let Some((which, tracks, out_rate)) = self.play_setup(which, Some(start)) else { return };
         if let Some(c) = self.cont.as_mut() {
             // Playing until stopped: what is heard changes, the playing goes on.
             c.which = which;
@@ -1470,7 +1543,7 @@ impl PitchApp {
         }
         let req = playback::Request {
             tracks,
-            start: self.hover_t.unwrap_or(self.pos),
+            start,
             seconds: self.cfg.play_seconds,
             out_rate,
             which,
@@ -1487,12 +1560,12 @@ impl PitchApp {
             let _ = tx.send((frames, req.start));
             ctx.request_repaint();
         });
-        let start = self.hover_t.unwrap_or(self.pos);
         self.play_range = Some((start, start + self.cfg.play_seconds));
         self.play_rx = Some(rx);
     }
 
     fn poll_play(&mut self) {
+        self.poll_sound();
         self.poll_cont();
         let Some(rx) = &self.play_rx else { return };
         match rx.try_recv() {
@@ -1532,9 +1605,9 @@ impl PitchApp {
         }
     }
 
-    /// Something plays, or is being prepared (rendered, or waiting for the first picture).
+    /// Something plays, or is being prepared (waiting for the output, rendered, or waiting for the first picture).
     pub(super) fn preparing_or_playing(&self) -> bool {
-        self.play_position().is_some() || self.play_rx.is_some() || self.vid.play_wait.is_some() || self.cont.is_some()
+        self.play_position().is_some() || self.play_rx.is_some() || self.vid.play_wait.is_some() || self.cont.is_some() || self.sound.waiting()
     }
 
     /// Seconds played, while something plays.
@@ -1545,6 +1618,8 @@ impl PitchApp {
     fn stop_play(&mut self) {
         self.play_range = None;
         self.play_rx = None;
+        // A play that waits for the output does not start any more.
+        self.sound.forget();
         // Dropping the handle ends the rendering thread.
         self.cont = None;
         self.video_stop();
@@ -1619,10 +1694,19 @@ impl PitchApp {
         let mut job = self.export_job(output.clone());
         job.settings = settings;
         let list = export::project_path(&output, &job.input);
+        // Nothing that is read may be written over, neither by the export nor by the project file.
+        let mut inputs = vec![job.input.as_path()];
+        inputs.extend(job.original.as_ref().map(|o| o.0.as_path()));
+        inputs.extend(self.video_external_path());
+        if export::overwrites_input(&output, &list, &inputs) {
+            self.error(tr("The output must not be one of the opened files"));
+            return;
+        }
         if let Err(e) = std::fs::write(&list, export::project_text(&job, &self.list_meta())) {
             self.error(trf!("Cannot write {file}: {error}", file = list.display(), error = e));
             return;
         }
+        self.set_baseline(true);
         match export::start(&tools, job, self.ctx_handle()) {
             Ok(running) => {
                 self.show_export = false;
@@ -1659,26 +1743,60 @@ impl PitchApp {
         export::ListMeta { fps_in: self.cfg.input_fps.clone(), fps_out: self.cfg.output_fps.clone(), pos: self.pos, video: self.video_external_path().map(Path::to_path_buf) }
     }
 
-    /// Ctrl+Shift+E: writes only the project file.
-    pub(super) fn export_project_dialog(&mut self) {
+    /// Ctrl+Shift+E: writes only the project file. Returns whether it was written.
+    pub(super) fn export_project_dialog(&mut self) -> bool {
         self.sync_edit();
         let Some(track) = self.tracks[1].as_ref() else {
             self.error(tr("Open the second track to write its project."));
-            return;
+            return false;
         };
-        let default = project::project_path_for(&track.path, Path::new(""));
+        let known = self.project_path.as_deref();
+        let default = known
+            .and_then(|p| p.file_name())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project::project_path_for(&track.path, Path::new("")));
         let mut dialog = rfd::FileDialog::new()
             .set_title(tr("Write the project"))
             .add_filter(tr("Project"), &[project::PROJECT_EXT])
             .set_file_name(default.to_string_lossy().into_owned());
-        if let Some(dir) = track.path.parent() {
+        if let Some(dir) = known.and_then(Path::parent).filter(|d| d.is_dir()).or_else(|| track.path.parent()) {
             dialog = dialog.set_directory(dir);
         }
-        let Some(path) = dialog.save_file() else { return };
+        let Some(path) = dialog.save_file() else { return false };
+        self.write_project(path)
+    }
+
+    /// Writes the project to its own file, or asks for one. Returns whether it was written.
+    pub(super) fn save_project(&mut self) -> bool {
+        match self.project_path.clone() {
+            Some(path) => self.write_project(path),
+            None => self.export_project_dialog(),
+        }
+    }
+
+    fn write_project(&mut self, path: PathBuf) -> bool {
+        self.sync_edit();
+        if self.tracks[1].is_none() {
+            self.error(tr("Open the second track to write its project."));
+            return false;
+        }
+        let video = self.video_external_path();
+        if self.tracks.iter().flatten().map(|t| t.path.as_path()).chain(video).any(|p| export::same_file(&path, p)) {
+            self.error(tr("The output must not be one of the opened files"));
+            return false;
+        }
         let job = self.export_job(path.clone());
         match std::fs::write(&path, export::project_text(&job, &self.list_meta())) {
-            Ok(()) => self.info(trf!("Wrote project {file}", file = path.display())),
-            Err(e) => self.error(trf!("Cannot write {file}: {error}", file = path.display(), error = e)),
+            Ok(()) => {
+                self.info(trf!("Wrote project {file}", file = path.display()));
+                self.project_path = Some(path);
+                self.set_baseline(true);
+                true
+            }
+            Err(e) => {
+                self.error(trf!("Cannot write {file}: {error}", file = path.display(), error = e));
+                false
+            }
         }
     }
 
@@ -1697,7 +1815,7 @@ impl PitchApp {
     /// The part of opening a project that changes the app, once its files are read and probed (see
     /// `opening::load_project`): both tracks with their stored streams, the stretch settings, the cuts and the position.
     /// Returns a warning (the stored external video could not be opened) when the rest was opened.
-    fn apply_project(&mut self, load: opening::ProjectLoad) -> Result<Option<String>, String> {
+    fn apply_project(&mut self, load: opening::ProjectLoad, list: &Path) -> Result<Option<String>, String> {
         let project = load.project;
         // The downmix choice comes from the file (none: asked when needed). The second track goes first, and an
         // old original is dropped, so the original is decoded once, matched to the new second track.
@@ -1734,6 +1852,8 @@ impl PitchApp {
         if let (Some((path, info)), true) = (load.video, self.tracks[0].is_some()) {
             self.video_set_external(path, info);
         }
+        self.project_path = Some(list.to_path_buf());
+        self.set_baseline(true);
         Ok(load.video_error)
     }
 
@@ -2218,9 +2338,8 @@ impl PitchApp {
         };
         match result {
             Ok(path) => {
-                // Save first so the new process reads the current settings.
-                self.save_config(ctx, true);
-                update::relaunch(&path);
+                // Started on exit: unsaved changes or a running export can still stop the close.
+                self.relaunch = Some(path);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 self.update = UpdateState::Idle;
             }
@@ -2326,6 +2445,14 @@ impl PitchApp {
 
 
 impl eframe::App for PitchApp {
+    // Not in `ui`, which is not called while the window is hidden (minimized).
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if crate::console::quit_requested() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.guard_close(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         #[cfg(debug_assertions)]
         let _timer = SlowFrame(Instant::now());
@@ -2343,9 +2470,6 @@ impl eframe::App for PitchApp {
         self.poll_changelog();
         self.poll_update(&ctx);
         self.poll_tools_window(&ctx);
-        if crate::console::quit_requested() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
         self.handle_dropped_files(&ctx);
         #[cfg(target_os = "macos")]
         self.open_dropped(crate::macos_open::take());
@@ -2376,8 +2500,12 @@ impl eframe::App for PitchApp {
 
     fn on_exit(&mut self) {
         self.mpv_shutdown();
+        self.stop_export();
         let ctx = self.ctx.clone();
         self.save_config(&ctx, true);
+        if let Some(path) = self.relaunch.take() {
+            update::relaunch(&path);
+        }
     }
 }
 

@@ -832,3 +832,18 @@
 "ffmpeg delivered no picture" = "ffmpeg nu a furnizat nicio imagine"
 "software" = "software"
 "{decoder} gave no picture in {seconds} s" = "decoderul {decoder} nu a furnizat nicio imagine în {seconds} s"
+
+# 0.25.0: saving before closing, exports, config.toml, sound device
+"The output must not be one of the opened files" = "Fișierul de ieșire nu poate fi unul dintre fișierele deschise"
+"Waiting for the sound device" = "Se așteaptă dispozitivul de sunet"
+"Save the changes to the project?" = "Salvați modificările proiectului?"
+"config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak" = "config.toml nu a putut fi citit ({error}): se folosesc valorile implicite, iar fișierul a fost copiat în config.toml.bak"
+"config.toml could not be read ({error}): the defaults are used" = "config.toml nu a putut fi citit ({error}): se folosesc valorile implicite"
+"The project has unsaved changes." = "Proiectul are modificări nesalvate."
+"Save" = "Salvează"
+"Don't save" = "Nu salva"
+"An export is running." = "Un export este în curs."
+"Stop the export and quit" = "Oprește exportul și ieși"
+"Keep exporting" = "Continuă exportul"
+"The update is installed: it starts the next time" = "Actualizarea este instalată: va porni data viitoare"
+"The file could not be renamed ({error}). It is kept as {name}" = "Fișierul nu a putut fi redenumit ({error}). A fost păstrat ca {name}"

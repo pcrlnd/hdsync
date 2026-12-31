@@ -832,3 +832,18 @@
 "ffmpeg delivered no picture" = "ffmpeg n'a fourni aucune image"
 "software" = "logiciel"
 "{decoder} gave no picture in {seconds} s" = "le décodeur {decoder} n'a fourni aucune image en {seconds} s"
+
+# 0.25.0: saving before closing, exports, config.toml, sound device
+"The output must not be one of the opened files" = "Le fichier de sortie ne doit pas être l'un des fichiers ouverts"
+"Waiting for the sound device" = "En attente du périphérique audio"
+"Save the changes to the project?" = "Enregistrer les modifications du projet ?"
+"config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak" = "Impossible de lire config.toml ({error}) : les valeurs par défaut sont utilisées et le fichier a été copié dans config.toml.bak"
+"config.toml could not be read ({error}): the defaults are used" = "Impossible de lire config.toml ({error}) : les valeurs par défaut sont utilisées"
+"The project has unsaved changes." = "Le projet contient des modifications non enregistrées."
+"Save" = "Enregistrer"
+"Don't save" = "Ne pas enregistrer"
+"An export is running." = "Une exportation est en cours."
+"Stop the export and quit" = "Arrêter l'exportation et quitter"
+"Keep exporting" = "Continuer l'exportation"
+"The update is installed: it starts the next time" = "La mise à jour est installée : elle démarrera la prochaine fois"
+"The file could not be renamed ({error}). It is kept as {name}" = "Le fichier n'a pas pu être renommé ({error}). Il est conservé sous le nom {name}"

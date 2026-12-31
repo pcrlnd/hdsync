@@ -832,3 +832,18 @@
 "ffmpeg delivered no picture" = "l'ffmpeg no ha lliurat cap imatge"
 "software" = "programari"
 "{decoder} gave no picture in {seconds} s" = "el descodificador {decoder} no ha donat cap imatge en {seconds} s"
+
+# 0.25.0: saving before closing, exports, config.toml, sound device
+"The output must not be one of the opened files" = "La sortida no pot ser cap dels fitxers oberts"
+"Waiting for the sound device" = "S'està esperant el dispositiu de so"
+"Save the changes to the project?" = "Voleu desar els canvis del projecte?"
+"config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak" = "No s'ha pogut llegir config.toml ({error}): s'usen els valors per defecte i el fitxer s'ha copiat a config.toml.bak"
+"config.toml could not be read ({error}): the defaults are used" = "No s'ha pogut llegir config.toml ({error}): s'usen els valors per defecte"
+"The project has unsaved changes." = "El projecte té canvis sense desar."
+"Save" = "Desa"
+"Don't save" = "No desis"
+"An export is running." = "Hi ha una exportació en curs."
+"Stop the export and quit" = "Atura l'exportació i surt"
+"Keep exporting" = "Continua exportant"
+"The update is installed: it starts the next time" = "L'actualització està instal·lada: s'iniciarà la pròxima vegada"
+"The file could not be renamed ({error}). It is kept as {name}" = "No s'ha pogut canviar el nom del fitxer ({error}). Es conserva com a {name}"

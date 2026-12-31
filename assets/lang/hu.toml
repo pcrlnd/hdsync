@@ -832,3 +832,18 @@
 "ffmpeg delivered no picture" = "az ffmpeg nem adott képet"
 "software" = "szoftver"
 "{decoder} gave no picture in {seconds} s" = "{decoder}: {seconds} s alatt nem érkezett kép"
+
+# 0.25.0: saving before closing, exports, config.toml, sound device
+"The output must not be one of the opened files" = "A kimenet nem lehet a megnyitott fájlok egyike"
+"Waiting for the sound device" = "Várakozás a hangeszközre"
+"Save the changes to the project?" = "Menti a projekt módosításait?"
+"config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak" = "A config.toml nem olvasható ({error}): az alapértékek érvényesek, a fájl másolata a config.toml.bak"
+"config.toml could not be read ({error}): the defaults are used" = "A config.toml nem olvasható ({error}): az alapértékek érvényesek"
+"The project has unsaved changes." = "A projektben mentetlen módosítások vannak."
+"Save" = "Mentés"
+"Don't save" = "Mentés nélkül"
+"An export is running." = "Export van folyamatban."
+"Stop the export and quit" = "Export leállítása és kilépés"
+"Keep exporting" = "Export folytatása"
+"The update is installed: it starts the next time" = "A frissítés telepítve: a következő indításkor lép életbe"
+"The file could not be renamed ({error}). It is kept as {name}" = "A fájlt nem sikerült átnevezni ({error}). Ezen a néven maradt meg: {name}"

@@ -1597,13 +1597,14 @@ dependencies = [
 
 [[package]]
 name = "hdsync"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "cpal",
  "crossbeam-channel",
  "eframe",
  "fontique",
  "image",
+ "libc",
  "lzma-rust2",
  "memmap2",
  "objc2 0.5.3",

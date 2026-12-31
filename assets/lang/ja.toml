@@ -832,3 +832,18 @@
 "ffmpeg delivered no picture" = "ffmpegから映像が出力されませんでした"
 "software" = "ソフトウェア"
 "{decoder} gave no picture in {seconds} s" = "{decoder}は{seconds}s以内に映像を出力しませんでした"
+
+# 0.25.0: saving before closing, exports, config.toml, sound device
+"The output must not be one of the opened files" = "開いているファイルには出力できません"
+"Waiting for the sound device" = "音声デバイスを待っています"
+"Save the changes to the project?" = "プロジェクトの変更を保存しますか?"
+"config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak" = "config.toml を読み込めません（{error}）。既定値を使います。ファイルは config.toml.bak にコピーしました"
+"config.toml could not be read ({error}): the defaults are used" = "config.toml を読み込めません（{error}）。既定値を使います"
+"The project has unsaved changes." = "プロジェクトに未保存の変更があります。"
+"Save" = "保存"
+"Don't save" = "保存しない"
+"An export is running." = "書き出しを実行中です。"
+"Stop the export and quit" = "書き出しを中止して終了"
+"Keep exporting" = "書き出しを続ける"
+"The update is installed: it starts the next time" = "更新をインストールしました。次回の起動から有効になります"
+"The file could not be renamed ({error}). It is kept as {name}" = "ファイル名を変更できませんでした（{error}）。{name} として残してあります"

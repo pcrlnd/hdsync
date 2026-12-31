@@ -586,6 +586,13 @@ pub struct Running {
 }
 
 impl Running {
+    /// Cancels the export and waits (at most 5 seconds) until its processes are ended and its temporary files removed:
+    /// for quitting the program.
+    pub fn stop_and_wait(self) {
+        self.progress.cancel.store(true, Ordering::Relaxed);
+        let _ = self.rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
+
     /// Fraction of the current pass.
     fn pass_fraction(&self) -> Option<f64> {
         (self.estimate > 0).then(|| (self.progress.frames.load(Ordering::Relaxed) as f64 / self.estimate as f64).min(1.0))
@@ -629,6 +636,69 @@ impl Running {
         } else {
             let e = self.started.elapsed().as_secs_f64();
             (e >= 2.0).then(|| e * (2.0 - f) / f)
+        }
+    }
+}
+
+/// Whether both paths are the same file, also through links and other spellings. A path that does not exist is only the
+/// same as itself.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    let full = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return (x.dev(), x.ino()) == (y.dev(), y.ino());
+        }
+    }
+    full(a) == full(b)
+}
+
+/// Whether writing the export to `output` and its project file to `list` would write over one of the files in `inputs`,
+/// or one over the other.
+pub(crate) fn overwrites_input(output: &Path, list: &Path, inputs: &[&Path]) -> bool {
+    same_file(output, list) || inputs.iter().any(|i| same_file(output, i) || same_file(list, i))
+}
+
+/// A file made by `create_temporary`: removed when dropped, unless it was renamed away.
+pub(crate) struct Temporary(pub(crate) PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Temporary {
+    /// Renames the finished file to `output`, replacing what is there. If that fails (the target may be open in a
+    /// player) the file is whole, so it is kept and the error says where.
+    pub(crate) fn rename_over(mut self, output: &Path) -> Result<(), String> {
+        if let Err(e) = std::fs::rename(&self.0, output) {
+            let kept = std::mem::take(&mut self.0);
+            return Err(trf!("The file could not be renamed ({error}). It is kept as {name}", error = e, name = kept.display()));
+        }
+        // The name is free again: nothing to remove.
+        self.0 = PathBuf::new();
+        Ok(())
+    }
+}
+
+/// A new, empty `<name>.hdsync-part` next to the output (numbered when that is there): only a file made here is written
+/// and removed.
+pub(crate) fn create_temporary(output: &Path) -> std::io::Result<Temporary> {
+    let name = output.file_name().map(std::ffi::OsStr::to_owned).unwrap_or_default();
+    let mut number = 0;
+    loop {
+        let mut name = name.clone();
+        if number > 0 {
+            name.push(format!(".{number}"));
+        }
+        name.push(".hdsync-part");
+        let path = output.with_file_name(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(Temporary(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && number < 1000 => number += 1,
+            Err(e) => return Err(e),
         }
     }
 }
@@ -718,8 +788,16 @@ impl Read for SharedPipe {
     }
 }
 
+/// Keeps Ctrl+C in the terminal from ending an export's child while the window asks what to do: unix sends it to
+/// the whole process group, so the child gets one of its own.
+pub(crate) fn own_group(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    cmd
+}
+
 pub(crate) fn spawn(name: &'static str, cmd: &mut std::process::Command) -> Result<Proc, String> {
-    cmd.spawn().map(|c| Proc::new(name, c)).map_err(|e| trf!("cannot run {name}: {error}", name, error = e))
+    own_group(cmd).spawn().map(|c| Proc::new(name, c)).map_err(|e| trf!("cannot run {name}: {error}", name, error = e))
 }
 
 /// The sox effects (name and arguments) that stretch and pitch the second track: Resample `speed <factor>`, Time-stretch
@@ -782,12 +860,7 @@ pub fn start(tools: &Tools, job: Job, ctx: eframe::egui::Context) -> Result<Runn
     let pass_started = Arc::new(Mutex::new(None));
     let state = (pass.clone(), pass_started.clone());
     std::thread::spawn(move || {
-        let mut encoding = false;
-        let result = run(&tools, sox.as_deref(), &stretch, &job, channels, &prog, &state, &mut encoding);
-        // The output is only touched by the encoding pass (a failed measurement leaves an existing file alone).
-        if result.is_err() && encoding {
-            let _ = std::fs::remove_file(&job.output);
-        }
+        let result = run(&tools, sox.as_deref(), &stretch, &job, channels, &prog, &state);
         let clips = job.settings.clips();
         let advice = match job.settings.normalize {
             Normalize::Off => tr("lower the original's gain or use Peak/LUFS normalization"),
@@ -863,7 +936,6 @@ fn run(
     channels: usize,
     progress: &Progress,
     state: &(Arc<AtomicU32>, Arc<Mutex<Option<std::time::Instant>>>),
-    encoding: &mut bool,
 ) -> Result<(u64, Option<String>, u64, f32), String> {
     let rate = job.stream.sample_rate;
     let s = &job.settings;
@@ -897,10 +969,17 @@ fn run(
         *state.1.lock().unwrap() = Some(std::time::Instant::now());
         state.0.store(2, Ordering::Relaxed);
     }
+    // The encoder writes to a temporary file, so an existing output stays as it is until the new one is complete (the
+    // format is given with `-f`: the temporary name has no useful extension).
+    let temporary = create_temporary(&job.output).map_err(|e| trf!("cannot write {path}: {error}", path = job.output.display(), error = e))?;
     let mut cmd = ffmpeg::command(&tools.ffmpeg);
-    cmd.args(encoder_args(s, channels, layout, rate)).arg(&job.output);
-    *encoding = true;
+    cmd.args(encoder_args(s, channels, layout, rate)).arg(&temporary.0);
     let r = run_pass(tools, sox, stretch, job, channels, progress, Sink::Process(tr("ffmpeg (encoding)"), cmd), gain)?;
+    // The last chance to leave what is at the target as it was.
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    temporary.rename_over(&job.output)?;
     Ok((r.frames, note, r.over, r.out_peak))
 }
 
@@ -1181,6 +1260,18 @@ mod tests {
     use super::*;
     use crate::cut::{GapFill, GapMode};
     use std::time::{Duration, Instant};
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_child_has_a_process_group_of_its_own() {
+        let mut p = spawn("sleep", std::process::Command::new("sleep").arg("10")).unwrap();
+        // SAFETY: getpgid only reads; 0 is this process.
+        let (ours, theirs) = unsafe { (libc::getpgid(0), libc::getpgid(p.child.id() as libc::pid_t)) };
+        let _ = p.child.kill();
+        let _ = p.child.wait();
+        assert_eq!(theirs, p.child.id() as libc::pid_t);
+        assert_ne!(theirs, ours);
+    }
 
     /// A 10 s 5.1 test signal made with ffmpeg, or None when ffmpeg is missing.
     fn make_input(dir: &Path) -> Option<(Tools, PathBuf, AudioStream)> {
@@ -1545,6 +1636,128 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=74.4x elapsed=0:00:00.06
         export(&tools, job(None, "silent.wav"));
         let silent = rms(&tools, &dir.join("silent.wav"), 4.3, 0.6);
         assert!(silent < 1e-4, "silent gap: {silent}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty directory of its own for one test.
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hdsync-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The names of the files in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn same_file_sees_through_spellings_and_links() {
+        let dir = test_dir("same-file");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let (a, b) = (dir.join("sub/a"), dir.join("sub/b"));
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(&b, "x").unwrap();
+        assert!(same_file(&a, &a));
+        assert!(same_file(&a, &dir.join("sub/../sub/a")));
+        assert!(!same_file(&a, &b));
+        // Files that are not there.
+        assert!(same_file(&dir.join("new"), &dir.join("new")));
+        assert!(!same_file(&dir.join("new"), &a));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&a, &link).unwrap();
+            assert!(same_file(&a, &link) && !same_file(&b, &link));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writing_over_an_opened_file_is_refused() {
+        let dir = test_dir("refusal");
+        let (second, original, video) = (dir.join("second.wav"), dir.join("original.wav"), dir.join("video.mkv"));
+        for f in [&second, &original, &video] {
+            std::fs::write(f, "x").unwrap();
+        }
+        let inputs = [second.as_path(), original.as_path(), video.as_path()];
+        let (out, list) = (dir.join("out.wav"), dir.join("second.project"));
+        assert!(!overwrites_input(&out, &list, &inputs));
+        for f in inputs {
+            assert!(overwrites_input(f, &list, &inputs), "output {f:?}");
+            assert!(overwrites_input(&out, f, &inputs), "project file {f:?}");
+        }
+        assert!(overwrites_input(&list, &list, &inputs));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_temporary_leaves_existing_files_alone() {
+        let dir = test_dir("temporary");
+        let output = dir.join("out.wav");
+        std::fs::write(dir.join("out.wav.hdsync-part"), "theirs").unwrap();
+        let first = create_temporary(&output).unwrap();
+        let second = create_temporary(&output).unwrap();
+        assert_eq!((&first.0, &second.0), (&dir.join("out.wav.1.hdsync-part"), &dir.join("out.wav.2.hdsync-part")));
+        drop((first, second));
+        assert_eq!(names(&dir), ["out.wav.hdsync-part"]);
+        assert_eq!(std::fs::read(dir.join("out.wav.hdsync-part")).unwrap(), b"theirs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_rename_keeps_the_finished_file() {
+        let dir = test_dir("rename");
+        // A directory with something in it cannot be replaced by a file.
+        let output = dir.join("out.wav");
+        std::fs::create_dir_all(output.join("inside")).unwrap();
+        let temporary = create_temporary(&output).unwrap();
+        let path = temporary.0.clone();
+        std::fs::write(&path, "finished").unwrap();
+        let error = temporary.rename_over(&output).unwrap_err();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"finished");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A WAV export of the whole of `input` to `output`.
+    fn whole_job(input: &Path, stream: &AudioStream, output: PathBuf) -> Job {
+        Job { input: input.to_path_buf(), stream: stream.clone(), mode: StretchMode::Untouched, factor: 1.0, edit: Edit::new(0.0), output, duration: Some(10.0), original: None, fill_downmix: None, original_mix: None, settings: Settings::default(), frames: None, frame_based: false, fill_grid: None, frame_copy_fills: false }
+    }
+
+    #[test]
+    fn an_existing_output_is_only_replaced_by_a_complete_export() {
+        let dir = test_dir("export-replace");
+        let Some((tools, input, stream)) = make_input(&dir) else {
+            println!("skipped: ffmpeg not found");
+            return;
+        };
+        let output = dir.join("out.wav");
+        std::fs::write(&output, "old").unwrap();
+
+        // Failed: the decoder cannot read its input.
+        let broken = dir.join("broken.flac");
+        std::fs::write(&broken, "not audio").unwrap();
+        let running = start(&tools, whole_job(&broken, &stream, output.clone()), eframe::egui::Context::default()).unwrap();
+        assert!(running.rx.recv_timeout(Duration::from_secs(120)).unwrap().is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"old");
+        assert_eq!(names(&dir), ["broken.flac", "in.flac", "out.wav"]);
+
+        // Cancelled in the encoding pass.
+        let progress = Progress::default();
+        progress.cancel.store(true, Ordering::Relaxed);
+        let state = (Arc::new(AtomicU32::new(1)), Arc::new(Mutex::new(None)));
+        let result = run(&tools, None, &[], &whole_job(&input, &stream, output.clone()), 6, &progress, &state);
+        assert_eq!(result.unwrap_err(), "cancelled");
+        assert_eq!(std::fs::read(&output).unwrap(), b"old");
+        assert_eq!(names(&dir), ["broken.flac", "in.flac", "out.wav"]);
+
+        // Successful.
+        export(&tools, whole_job(&input, &stream, output.clone()));
+        assert_eq!(names(&dir), ["broken.flac", "in.flac", "out.wav"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

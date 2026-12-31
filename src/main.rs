@@ -75,7 +75,7 @@ fn main() -> eframe::Result {
         // remote desktop tools such as RustDesk; DX12 works. WGPU_BACKEND and -wb override.
         if let Some(backends) = args.backends {
             setup.instance_descriptor.backends = backends;
-        } else if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+        } else if cfg!(windows) && std::env::var("WGPU_BACKEND").map_or(true, |v| eframe::wgpu::Backends::from_comma_list(&v).is_empty()) {
             setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
         }
         if let Some(power) = args.power {

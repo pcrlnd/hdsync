@@ -832,3 +832,18 @@
 "ffmpeg delivered no picture" = "ffmpeg nedodal žádný obraz"
 "software" = "software"
 "{decoder} gave no picture in {seconds} s" = "{decoder} nedodal obraz během {seconds} s"
+
+# 0.25.0: saving before closing, exports, config.toml, sound device
+"The output must not be one of the opened files" = "Výstupem nesmí být žádný z otevřených souborů"
+"Waiting for the sound device" = "Čeká se na zvukové zařízení"
+"Save the changes to the project?" = "Uložit změny projektu?"
+"config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak" = "Soubor config.toml nelze přečíst ({error}): použijí se výchozí hodnoty a soubor byl zkopírován do config.toml.bak"
+"config.toml could not be read ({error}): the defaults are used" = "Soubor config.toml nelze přečíst ({error}): použijí se výchozí hodnoty"
+"The project has unsaved changes." = "Projekt obsahuje neuložené změny."
+"Save" = "Uložit"
+"Don't save" = "Neukládat"
+"An export is running." = "Probíhá export."
+"Stop the export and quit" = "Zastavit export a ukončit"
+"Keep exporting" = "Pokračovat v exportu"
+"The update is installed: it starts the next time" = "Aktualizace je nainstalována: spustí se příště"
+"The file could not be renamed ({error}). It is kept as {name}" = "Soubor nešlo přejmenovat ({error}). Zůstává jako {name}"

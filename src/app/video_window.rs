@@ -1002,7 +1002,7 @@ impl PitchApp {
                     } else {
                         self.play(which);
                     }
-                    if self.player.is_none() {
+                    if self.player.is_none() && !self.sound.waiting() {
                         eprintln!("debug video: no audio output, cannot play");
                         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
                     }
@@ -1033,7 +1033,7 @@ impl PitchApp {
                     }
                 }
                 Some(t0) => {
-                    let still_going = self.play_position().is_some() || self.play_rx.is_some() || self.vid.play_wait.is_some();
+                    let still_going = self.play_position().is_some() || self.play_rx.is_some() || self.vid.play_wait.is_some() || self.sound.waiting();
                     if !still_going && t0.elapsed() > Duration::from_millis(500) && !self.vid.debug.shot_requested {
                         let d = std::mem::take(&mut self.vid.debug.diffs);
                         if !d.is_empty() {

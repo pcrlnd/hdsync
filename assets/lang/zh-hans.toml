@@ -832,3 +832,18 @@
 "ffmpeg delivered no picture" = "ffmpeg 未输出画面"
 "software" = "软件"
 "{decoder} gave no picture in {seconds} s" = "{decoder} 在 {seconds} s 内未输出画面"
+
+# 0.25.0: saving before closing, exports, config.toml, sound device
+"The output must not be one of the opened files" = "输出文件不能是已打开的文件之一"
+"Waiting for the sound device" = "正在等待声音设备"
+"Save the changes to the project?" = "是否保存对项目的更改？"
+"config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak" = "无法读取 config.toml（{error}）：使用默认值，该文件已复制到 config.toml.bak"
+"config.toml could not be read ({error}): the defaults are used" = "无法读取 config.toml（{error}）：使用默认值"
+"The project has unsaved changes." = "项目有未保存的更改。"
+"Save" = "保存"
+"Don't save" = "不保存"
+"An export is running." = "正在导出。"
+"Stop the export and quit" = "停止导出并退出"
+"Keep exporting" = "继续导出"
+"The update is installed: it starts the next time" = "更新已安装：下次启动时生效"
+"The file could not be renamed ({error}). It is kept as {name}" = "无法重命名文件（{error}）。文件保留为 {name}"

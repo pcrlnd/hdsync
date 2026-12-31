@@ -1,8 +1,9 @@
-//! `config.toml`, stored next to the executable.
+//! `config.toml`, stored next to the executable; inside a macOS app bundle in
+//! `~/Library/Application Support/hdsync` (an update replaces the bundle).
 
 use crate::i18n::{tr, trf, Lang};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -572,7 +573,33 @@ pub fn valid_pane_order(order: &[String]) -> bool {
 
 pub fn path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    path_for(cfg!(target_os = "macos"), &exe, home.as_deref())
+}
+
+fn path_for(mac: bool, exe: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if mac && crate::update::bundle_from_exe(exe).is_some() {
+        return Some(home?.join("Library/Application Support/hdsync/config.toml"));
+    }
     Some(exe.parent()?.join("config.toml"))
+}
+
+/// Copies a config that is still at the `old` place when there is none at the `new` one.
+fn take_over(old: &Path, new: &Path) {
+    if old == new || new.exists() || !old.is_file() {
+        return;
+    }
+    let result = new.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::copy(old, new));
+    if let Err(e) = result {
+        eprintln!("cannot take over {}: {e}", old.display());
+    }
+}
+
+/// A config.toml that could not be read.
+pub struct Broken {
+    pub error: String,
+    /// It was copied to config.toml.bak.
+    pub kept: bool,
 }
 
 /// The FFT window lengths (ms) of the View menu.
@@ -644,93 +671,113 @@ impl Config {
         }
     }
 
+    /// The config of `text`, with the values of older versions migrated and those out of range brought back.
+    fn parse(text: &str) -> Result<Self, toml::de::Error> {
+        let mut c: Self = toml::from_str(text)?;
+        // Configs of older versions have no `tools_mode`: a set ffmpeg_path meant manual.
+        let has_mode = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("tools_mode"));
+        if !has_mode && !c.ffmpeg_path.trim().is_empty() {
+            c.tools_mode = ToolsMode::Manual;
+        }
+        // Configs of older versions have `icon_colors` instead of `icons`: false meant monochrome.
+        if let Ok(t) = text.parse::<toml::Table>() {
+            if !t.contains_key("icons") && t.get("icon_colors").and_then(|v| v.as_bool()) == Some(false) {
+                c.icons = IconStyle::Monochrome;
+            }
+        }
+        // `envelope = "off"` of older versions: the level meter is hidden now.
+        if c.envelope == Envelope::Off {
+            c.envelope = Envelope::Rms;
+            c.show_level_meter = false;
+        }
+        let has_order = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("pane_order"));
+        c.migrate_pane_order(has_order);
+        if !(c.show_spectrogram || c.show_level_meter || c.show_waveform) {
+            c.show_spectrogram = true;
+        }
+        for (f, d) in [(&mut c.meter_fraction, 0.15), (&mut c.waveform_fraction, 0.20)] {
+            *f = if f.is_finite() { f.clamp(0.05, 0.6) } else { d };
+        }
+        c.fft_window_ms = nearest_fft_window(c.fft_window_ms);
+        c.ui_scale = ((c.ui_scale + 5) / 10 * 10).clamp(80, 150);
+        c.freq_zoom = c.freq_zoom.clamp(0, 10);
+        c.freq_scroll = if c.freq_scroll.is_finite() { c.freq_scroll.clamp(0.0, 1.0) } else { 0.0 };
+        for (s, d) in c.move_steps.iter_mut().zip(DEFAULT_MOVE_STEPS) {
+            if !(s.is_finite() && *s > 0.0) {
+                *s = d;
+            }
+        }
+        c.play_seconds = if c.play_seconds.is_finite() { c.play_seconds.clamp(0.5, 60.0) } else { crate::playback::DEFAULT_SECONDS };
+        for (v, d) in [(&mut c.video_width, 640.0), (&mut c.video_height, 360.0)] {
+            *v = if v.is_finite() { v.clamp(160.0, 8000.0) } else { d };
+        }
+        if !(c.video_x.is_some_and(f32::is_finite) && c.video_y.is_some_and(f32::is_finite)) {
+            (c.video_x, c.video_y) = (None, None);
+        }
+        c.play_volume_db = if c.play_volume_db.is_finite() { c.play_volume_db.clamp(-40.0, 0.0) } else { 0.0 };
+        let d = Self::default();
+        c.export_wav_bits = if [16, 24, 32].contains(&c.export_wav_bits) { c.export_wav_bits } else { d.export_wav_bits };
+        c.export_flac_bits = if [16, 24].contains(&c.export_flac_bits) { c.export_flac_bits } else { d.export_flac_bits };
+        c.export_flac_level = c.export_flac_level.min(12);
+        c.export_dialnorm = c.export_dialnorm.clamp(-31, -1);
+        // Bitrates are matched to the channel count when the export window opens; 0 is the default.
+        for b in [&mut c.export_ac3_bitrate, &mut c.export_eac3_bitrate, &mut c.export_aac_bitrate, &mut c.export_opus_bitrate] {
+            if *b > 6144 {
+                *b = 0;
+            }
+        }
+        let clamp64 = |v: f64, lo: f64, hi: f64, default: f64| if v.is_finite() { v.clamp(lo, hi) } else { default };
+        // Up to 0.20.0 the peak target was -1 by default and the config has `export_true_peak`.
+        let had_true_peak = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("export_true_peak"));
+        c.migrate_peak_target(had_true_peak);
+        c.export_peak_db = clamp64(c.export_peak_db, -20.0, 0.0, d.export_peak_db);
+        c.export_lufs = clamp64(c.export_lufs, -40.0, -5.0, d.export_lufs);
+        c.export_tp_ceiling = clamp64(c.export_tp_ceiling, -10.0, 0.0, d.export_tp_ceiling);
+        let clamp = |v: f32, lo: f32, hi: f32, default: f32| if v.is_finite() { v.clamp(lo, hi) } else { default };
+        // Up to 0.15.0 the fades were 5 ms by default; the config has no `gap_repeat_crossfade_ms` then.
+        let has_repeat_crossfade = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("gap_repeat_crossfade_ms"));
+        c.migrate_gap_fades(has_repeat_crossfade);
+        c.gap_fade_ms = clamp(c.gap_fade_ms, 0.0, 500.0, d.gap_fade_ms);
+        c.gap_crossfade_ms = clamp(c.gap_crossfade_ms, 0.0, 2000.0, d.gap_crossfade_ms);
+        c.gap_repeat_crossfade_ms = clamp(c.gap_repeat_crossfade_ms, 0.0, 2000.0, d.gap_repeat_crossfade_ms);
+        c.gap_repeats = c.gap_repeats.clamp(1, crate::cut::MAX_REPEATS);
+        if let Some(l) = &mut c.gap_last {
+            l.repeats = l.repeats.clamp(1, crate::cut::MAX_REPEATS);
+            l.fade_ms = clamp(l.fade_ms, 0.0, 500.0, d.gap_fade_ms);
+            l.crossfade_ms = clamp(l.crossfade_ms, 0.0, 2000.0, d.gap_crossfade_ms);
+            l.repeat_crossfade_ms = clamp(l.repeat_crossfade_ms, 0.0, 2000.0, d.gap_repeat_crossfade_ms);
+        }
+        Ok(c)
+    }
+
     pub fn load() -> Self {
+        Self::load_checked().0
+    }
+
+    /// Like `load`, also telling about a file that could not be read (the defaults are used then).
+    pub fn load_checked() -> (Self, Option<Broken>) {
         let Some(path) = path() else {
-            return Self::default();
+            return (Self::default(), None);
         };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str::<Self>(&text)
-                .map(|mut c| {
-                    // Configs of older versions have no `tools_mode`: a set ffmpeg_path meant manual.
-                    let has_mode = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("tools_mode"));
-                    if !has_mode && !c.ffmpeg_path.trim().is_empty() {
-                        c.tools_mode = ToolsMode::Manual;
-                    }
-                    // Configs of older versions have `icon_colors` instead of `icons`: false meant monochrome.
-                    if let Ok(t) = text.parse::<toml::Table>() {
-                        if !t.contains_key("icons") && t.get("icon_colors").and_then(|v| v.as_bool()) == Some(false) {
-                            c.icons = IconStyle::Monochrome;
-                        }
-                    }
-                    // `envelope = "off"` of older versions: the level meter is hidden now.
-                    if c.envelope == Envelope::Off {
-                        c.envelope = Envelope::Rms;
-                        c.show_level_meter = false;
-                    }
-                    let has_order = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("pane_order"));
-                    c.migrate_pane_order(has_order);
-                    if !(c.show_spectrogram || c.show_level_meter || c.show_waveform) {
-                        c.show_spectrogram = true;
-                    }
-                    for (f, d) in [(&mut c.meter_fraction, 0.15), (&mut c.waveform_fraction, 0.20)] {
-                        *f = if f.is_finite() { f.clamp(0.05, 0.6) } else { d };
-                    }
-                    c.fft_window_ms = nearest_fft_window(c.fft_window_ms);
-                    c.ui_scale = ((c.ui_scale + 5) / 10 * 10).clamp(80, 150);
-                    c.freq_zoom = c.freq_zoom.clamp(0, 10);
-                    c.freq_scroll = if c.freq_scroll.is_finite() { c.freq_scroll.clamp(0.0, 1.0) } else { 0.0 };
-                    for (s, d) in c.move_steps.iter_mut().zip(DEFAULT_MOVE_STEPS) {
-                        if !(s.is_finite() && *s > 0.0) {
-                            *s = d;
-                        }
-                    }
-                    c.play_seconds = if c.play_seconds.is_finite() { c.play_seconds.clamp(0.5, 60.0) } else { crate::playback::DEFAULT_SECONDS };
-                    for (v, d) in [(&mut c.video_width, 640.0), (&mut c.video_height, 360.0)] {
-                        *v = if v.is_finite() { v.clamp(160.0, 8000.0) } else { d };
-                    }
-                    if !(c.video_x.is_some_and(f32::is_finite) && c.video_y.is_some_and(f32::is_finite)) {
-                        (c.video_x, c.video_y) = (None, None);
-                    }
-                    c.play_volume_db = if c.play_volume_db.is_finite() { c.play_volume_db.clamp(-40.0, 0.0) } else { 0.0 };
-                    let d = Self::default();
-                    c.export_wav_bits = if [16, 24, 32].contains(&c.export_wav_bits) { c.export_wav_bits } else { d.export_wav_bits };
-                    c.export_flac_bits = if [16, 24].contains(&c.export_flac_bits) { c.export_flac_bits } else { d.export_flac_bits };
-                    c.export_flac_level = c.export_flac_level.min(12);
-                    c.export_dialnorm = c.export_dialnorm.clamp(-31, -1);
-                    // Bitrates are matched to the channel count when the export window opens; 0 is the default.
-                    for b in [&mut c.export_ac3_bitrate, &mut c.export_eac3_bitrate, &mut c.export_aac_bitrate, &mut c.export_opus_bitrate] {
-                        if *b > 6144 {
-                            *b = 0;
-                        }
-                    }
-                    let clamp64 = |v: f64, lo: f64, hi: f64, default: f64| if v.is_finite() { v.clamp(lo, hi) } else { default };
-                    // Up to 0.20.0 the peak target was -1 by default and the config has `export_true_peak`.
-                    let had_true_peak = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("export_true_peak"));
-                    c.migrate_peak_target(had_true_peak);
-                    c.export_peak_db = clamp64(c.export_peak_db, -20.0, 0.0, d.export_peak_db);
-                    c.export_lufs = clamp64(c.export_lufs, -40.0, -5.0, d.export_lufs);
-                    c.export_tp_ceiling = clamp64(c.export_tp_ceiling, -10.0, 0.0, d.export_tp_ceiling);
-                    let clamp = |v: f32, lo: f32, hi: f32, default: f32| if v.is_finite() { v.clamp(lo, hi) } else { default };
-                    // Up to 0.15.0 the fades were 5 ms by default; the config has no `gap_repeat_crossfade_ms` then.
-                    let has_repeat_crossfade = text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("gap_repeat_crossfade_ms"));
-                    c.migrate_gap_fades(has_repeat_crossfade);
-                    c.gap_fade_ms = clamp(c.gap_fade_ms, 0.0, 500.0, d.gap_fade_ms);
-                    c.gap_crossfade_ms = clamp(c.gap_crossfade_ms, 0.0, 2000.0, d.gap_crossfade_ms);
-                    c.gap_repeat_crossfade_ms = clamp(c.gap_repeat_crossfade_ms, 0.0, 2000.0, d.gap_repeat_crossfade_ms);
-                    c.gap_repeats = c.gap_repeats.clamp(1, crate::cut::MAX_REPEATS);
-                    if let Some(l) = &mut c.gap_last {
-                        l.repeats = l.repeats.clamp(1, crate::cut::MAX_REPEATS);
-                        l.fade_ms = clamp(l.fade_ms, 0.0, 500.0, d.gap_fade_ms);
-                        l.crossfade_ms = clamp(l.crossfade_ms, 0.0, 2000.0, d.gap_crossfade_ms);
-                        l.repeat_crossfade_ms = clamp(l.repeat_crossfade_ms, 0.0, 2000.0, d.gap_repeat_crossfade_ms);
-                    }
-                    c
-                })
-                .unwrap_or_else(|e| {
-                    eprintln!("config.toml: {e}; using defaults");
-                    Self::default()
-                }),
-            Err(_) => Self::default(),
+        if let Ok(exe) = std::env::current_exe() {
+            take_over(&exe.with_file_name("config.toml"), &path);
+        }
+        Self::load_from(&path)
+    }
+
+    fn load_from(path: &Path) -> (Self, Option<Broken>) {
+        let text = match std::fs::read(path) {
+            Ok(bytes) => String::from_utf8(bytes).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => Err(e.to_string()),
+        };
+        match text.and_then(|t| Self::parse(&t).map_err(|e| e.message().to_owned())) {
+            Ok(config) => (config, None),
+            Err(error) => {
+                eprintln!("config.toml: {error}; using defaults");
+                let kept = std::fs::copy(path, path.with_file_name("config.toml.bak")).is_ok();
+                (Self::default(), Some(Broken { error, kept }))
+            }
         }
     }
 
@@ -802,6 +849,9 @@ impl Config {
     pub fn save(&self) -> Result<(), String> {
         let path = path().ok_or(tr("cannot find the program folder"))?;
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
@@ -1044,5 +1094,48 @@ mod tests {
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(!text.contains("meter_on_top"));
         assert_eq!(toml::from_str::<Config>(&text).unwrap().pane_order_indices(), [1, 2, 0]);
+    }
+
+    #[test]
+    fn inside_a_bundle_the_config_is_outside_it() {
+        let exe = Path::new("/Applications/hdsync.app/Contents/MacOS/hdsync");
+        let home = Some(Path::new("/Users/a"));
+        assert_eq!(path_for(true, exe, home), Some(PathBuf::from("/Users/a/Library/Application Support/hdsync/config.toml")));
+        assert_eq!(path_for(false, exe, home), Some(exe.with_file_name("config.toml")));
+        assert_eq!(path_for(true, Path::new("/opt/hdsync"), home), Some(PathBuf::from("/opt/config.toml")));
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_and_an_old_one_taken_over() {
+        let dir = std::env::temp_dir().join(format!("hdsync-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.toml"), dir.join("new/config.toml"));
+        std::fs::write(&old, "ui_scale = 120").unwrap();
+        take_over(&old, &new);
+        assert_eq!(Config::load_from(&new).0.ui_scale, 120);
+        std::fs::write(&new, "ui_scale = ").unwrap();
+        take_over(&old, &new);
+        let (config, broken) = Config::load_from(&new);
+        assert_eq!(config, Config::default());
+        assert!(broken.is_some_and(|b| b.kept));
+        assert_eq!(std::fs::read_to_string(new.with_file_name("config.toml.bak")).unwrap(), "ui_scale = ");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_kept_and_a_missing_one_is_silent() {
+        let dir = std::env::temp_dir().join(format!("hdsync-config-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let (config, broken) = Config::load_from(&path);
+        assert_eq!(config, Config::default());
+        assert!(broken.is_none());
+        let bytes = b"ui_scale = 120\n# \xff\n";
+        std::fs::write(&path, bytes).unwrap();
+        let (config, broken) = Config::load_from(&path);
+        assert_eq!(config, Config::default());
+        assert!(broken.is_some_and(|b| b.kept));
+        assert_eq!(std::fs::read(path.with_file_name("config.toml.bak")).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

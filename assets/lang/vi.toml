@@ -832,3 +832,18 @@
 "ffmpeg delivered no picture" = "ffmpeg không trả về hình nào"
 "software" = "phần mềm"
 "{decoder} gave no picture in {seconds} s" = "decoder {decoder} không trả về hình nào trong {seconds} s"
+
+# 0.25.0: saving before closing, exports, config.toml, sound device
+"The output must not be one of the opened files" = "Tệp đầu ra không được trùng với một trong các tệp đang mở"
+"Waiting for the sound device" = "Đang chờ thiết bị âm thanh"
+"Save the changes to the project?" = "Lưu các thay đổi của dự án?"
+"config.toml could not be read ({error}): the defaults are used and the file was copied to config.toml.bak" = "Không đọc được config.toml ({error}): dùng giá trị mặc định và tệp đã được sao chép sang config.toml.bak"
+"config.toml could not be read ({error}): the defaults are used" = "Không đọc được config.toml ({error}): dùng giá trị mặc định"
+"The project has unsaved changes." = "Dự án có thay đổi chưa lưu."
+"Save" = "Lưu"
+"Don't save" = "Không lưu"
+"An export is running." = "Đang xuất tệp."
+"Stop the export and quit" = "Dừng xuất và thoát"
+"Keep exporting" = "Tiếp tục xuất"
+"The update is installed: it starts the next time" = "Đã cài đặt bản cập nhật: sẽ chạy vào lần khởi động sau"
+"The file could not be renamed ({error}). It is kept as {name}" = "Không đổi tên được tệp ({error}). Tệp được giữ lại với tên {name}"

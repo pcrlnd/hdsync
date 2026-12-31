@@ -81,7 +81,7 @@ impl PitchApp {
         }
         let sources = self.sources();
         let which = continuous_which(self.cfg.play_mode, [sources[0].is_some(), sources[1].is_some()]);
-        let Some((which, _, out_rate)) = self.play_setup(which) else { return };
+        let Some((which, _, out_rate)) = self.play_setup(which, None) else { return };
         let Some(params) = self.play_params(which) else { return };
         let start = self.pos;
         self.video_prepare_play(start);

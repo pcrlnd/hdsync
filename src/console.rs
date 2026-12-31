@@ -10,7 +10,10 @@ use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// A Ctrl+C that the window has not acted on yet.
 static QUIT: AtomicBool = AtomicBool::new(false);
+/// Ctrl+C was pressed: the next one ends the program at once.
+static PRESSED: AtomicBool = AtomicBool::new(false);
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 
 /// Prints one line to the console, if there is one.
@@ -20,19 +23,46 @@ pub fn log(text: impl std::fmt::Display) {
     let _ = out.flush();
 }
 
-/// True once Ctrl+C was pressed in the console: the window should close (and save the settings).
+/// True once for each Ctrl+C in the console: the window should close (and save the settings).
 pub fn quit_requested() -> bool {
-    QUIT.load(Ordering::Relaxed)
+    QUIT.swap(false, Ordering::Relaxed)
+}
+
+/// The user kept the window open: the next Ctrl+C asks again.
+pub fn rearm() {
+    PRESSED.store(false, Ordering::Relaxed);
 }
 
 /// Lets Ctrl+C close the window; called once the window exists.
 pub fn set_context(ctx: &egui::Context) {
     let _ = CTX.set(ctx.clone());
+    // A signal handler may only set the flags, so a thread wakes the window.
+    #[cfg(unix)]
+    {
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            loop {
+                if QUIT.load(Ordering::Relaxed) {
+                    ctx.request_repaint();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn on_sigint(_signal: libc::c_int) {
+    // Only async-signal-safe calls here.
+    if PRESSED.swap(true, Ordering::Relaxed) {
+        unsafe { libc::_exit(130) }
+    }
+    QUIT.store(true, Ordering::Relaxed);
 }
 
 #[cfg(windows)]
 mod win {
-    use super::{CTX, QUIT};
+    use super::{CTX, PRESSED, QUIT};
     use std::sync::atomic::Ordering;
 
     #[link(name = "kernel32")]
@@ -93,9 +123,10 @@ mod win {
 
     unsafe extern "system" fn on_ctrl(_kind: u32) -> i32 {
         // The first Ctrl+C closes the window normally; a second one ends the program at once.
-        if QUIT.swap(true, Ordering::Relaxed) {
+        if PRESSED.swap(true, Ordering::Relaxed) {
             return 0;
         }
+        QUIT.store(true, Ordering::Relaxed);
         match CTX.get() {
             Some(ctx) => {
                 ctx.request_repaint();
@@ -151,4 +182,8 @@ pub fn enable_vt() -> bool {
 pub fn init() {
     #[cfg(windows)]
     win::init();
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, on_sigint as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    }
 }
